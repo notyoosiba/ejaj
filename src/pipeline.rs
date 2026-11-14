@@ -180,6 +180,11 @@ pub struct Pipeline {
     /// queue and returned `Step::Retry` without committing its working-tree
     /// changes.
     dirty_from_retry: bool,
+    /// The one successful typed specification handoff retained for a later
+    /// exactly-equal plan on an eligible clean retry, together with the plan
+    /// that produced it. Private to this pipeline instance: it is never
+    /// persisted or shared.
+    specification_cache: Option<(Plan, Specification)>,
     /// The monotonic source every measured run interval reads.
     clock: Box<dyn Clock>,
     /// The first plan ask's clock reading after preflight, or `None` when no
@@ -265,6 +270,7 @@ impl Pipeline {
             root: root.as_ref().to_path_buf(),
             plan_agent: plan::Session::new(config, scope),
             dirty_from_retry: false,
+            specification_cache: None,
             clock,
             run_started: None,
             plan_elapsed: Duration::ZERO,
@@ -537,8 +543,44 @@ impl Pipeline {
         }
     }
 
+    /// The cached specification to reuse for this invocation, if any.
+    ///
+    /// Reuse is eligible only on a clean retry whose typed plan is exactly the
+    /// plan that produced the retained handoff. A dirty retry could have
+    /// changed the tree the specification describes, and a different plan
+    /// needs a fresh pass, so either case discards the single-entry cache
+    /// before the caller runs the ordinary fresh pass. A fresh handoff replaces
+    /// the pair only after its artifact is written.
+    fn reusable_specification(&mut self, plan: &Plan) -> Option<Specification> {
+        let eligible = !self.dirty_from_retry
+            && self
+                .specification_cache
+                .as_ref()
+                .is_some_and(|(cached_plan, _)| cached_plan == plan);
+        if !eligible {
+            self.specification_cache = None;
+            return None;
+        }
+        self.specification_cache
+            .as_ref()
+            .map(|(_, specification)| specification.clone())
+    }
+
     /// Run the one fresh specification pass and write its artifact.
     fn spec_pass(&mut self, plan: &Plan, dir: &Path) -> Result<Specification, Step> {
+        if let Some(specification) = self.reusable_specification(plan) {
+            // A reuse is not a spec pass: no model request, no metrics record
+            // and no trajectory. It still writes this run's canonical artifact
+            // through the same writer a fresh handoff uses.
+            write_artifact(
+                dir,
+                "spec.md",
+                &specification.to_markdown(),
+                "spec",
+                "spec written to",
+            )?;
+            return Ok(specification);
+        }
         let invocation = InvocationContext::new(&self.root, dir);
         // Unattended, once, in its own transcript: the spec agent turns the plan
         // the user just confirmed into a self-contained technical specification.
@@ -588,6 +630,10 @@ impl Pipeline {
                     "spec",
                     "spec written to",
                 )?;
+                // Only a fresh handoff whose artifact was written becomes the
+                // reusable pair; a write failure cannot leave a specification
+                // no run ever recorded.
+                self.specification_cache = Some((plan.clone(), specification.clone()));
                 Ok(specification)
             }
             // No specification was produced, so there is nothing to slice: the
@@ -1311,15 +1357,25 @@ impl Pipeline {
     fn finish(&mut self, run: RunReview, plan: &Plan, text: &str) -> Step {
         let _ = emit_summary(&mut status::shared(), text);
 
+        // A completed run ends the cached handoff's lifetime: a later ask on
+        // this same pipeline must start a fresh specification pass for its own
+        // plan rather than reuse the specification the completed run used.
         if matches!(
             &run.termination,
             RunTermination::Queue(orchestrator::Outcome::Resolved)
         ) {
             self.dirty_from_retry = false;
+            self.specification_cache = None;
             return Step::Complete;
         }
 
+        // A downstream retry makes the pipeline dirty: the working tree the
+        // cached specification described may already have changed, so discard
+        // it at the same transition that marks the retry dirty. The next ask
+        // runs repository preflight first and can only reuse a handoff that a
+        // later clean run retains again.
         self.dirty_from_retry = true;
+        self.specification_cache = None;
         let (phase, detail) = retry_termination_detail(&run.termination, &run.report);
         self.downstream_retry(plan, phase, detail)
     }

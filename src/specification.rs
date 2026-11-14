@@ -106,7 +106,7 @@ const SUBSECTION_PREFIX: &str = "### ";
 /// from this object by [`Specification::to_markdown`] -- the model writes the document and the
 /// harness parses it back with [`Specification::from_markdown`], so the headings stay with the
 /// harness. Only the deferred items may be empty, and an empty deferred value renders no heading.
-#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Specification {
     /// The change in one line; rendered as the document title.
     pub feature_name: String,
@@ -125,7 +125,7 @@ pub struct Specification {
 }
 
 /// One user-facing requirement: the expected behaviour and how to verify it.
-#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UserStory {
     /// A short label for the requirement.
     pub title: String,
@@ -136,7 +136,7 @@ pub struct UserStory {
 }
 
 /// How the change is built.
-#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ImplementationDecisions {
     /// New and modified components, their interfaces and their responsibilities.
     pub module_architecture: String,
@@ -148,7 +148,7 @@ pub struct ImplementationDecisions {
 }
 
 /// How the change is verified.
-#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TestingDecisions {
     /// Where the boundaries are drawn for unit, integration and contract tests.
     pub test_seams: String,
@@ -164,7 +164,7 @@ pub struct TestingDecisions {
 /// Both fields are optional in the document, because neither kind of deferred content always
 /// applies. An absent `###` subsection parses as an empty string, and an empty value renders no
 /// heading.
-#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DeferredItems {
     /// Production risks, migration concerns and monitoring requirements.
     pub operational_risks: String,

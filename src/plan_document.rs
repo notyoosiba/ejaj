@@ -31,7 +31,7 @@ pub const NONE: &str = "None.";
 /// Every field below is required, and the markdown document the spec agent receives is derived
 /// from this object by [`Plan::to_markdown`] -- the agent never authors the document's headings
 /// itself.
-#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Plan {
     /// The change in one line; rendered as the document title.
     pub goal: String,
@@ -46,7 +46,7 @@ pub struct Plan {
 }
 
 /// One agreed decision: a short label and the decision itself.
-#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PlanDecision {
     /// A short label for the decision.
     pub title: String,

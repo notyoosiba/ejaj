@@ -462,6 +462,28 @@ fn handoff_reply_at(turns: &[HandoffReply], turn: usize) -> HandoffReply {
     })
 }
 
+/// Render the next item of a scripted sequence, keeping the last item for every
+/// later request. Rendering in place means an owned type such as `Plan` needs no
+/// `Clone` in the harness itself.
+fn scripted_sequence_text<T>(
+    sequence: &Mutex<VecDeque<T>>,
+    render: impl Fn(&T) -> String,
+) -> String {
+    let mut sequence = sequence.lock().unwrap();
+    if sequence.len() > 1 {
+        let next = sequence
+            .pop_front()
+            .expect("a scripted sequence has a next item");
+        render(&next)
+    } else {
+        render(
+            sequence
+                .front()
+                .expect("a scripted sequence has at least one item"),
+        )
+    }
+}
+
 /// One tool-free assistant turn.
 fn turn_end_response(outgoing: &api::Outgoing, text: &str) -> RawResponse {
     let body = if outgoing.url.contains("responses") {
@@ -952,6 +974,14 @@ pub struct ScriptedTransport {
     plan_script: Option<String>,
     /// How many plan requests this transport has seen.
     plan_turn: Mutex<usize>,
+    /// An ordered list of plans served in response to plan requests, so one
+    /// transport can drive several asks whose plans are equal or changed. The
+    /// last plan repeats.
+    plan_handoffs: Option<Mutex<VecDeque<Plan>>>,
+    /// An ordered list of specification markdown payloads served on successful
+    /// spec handoffs, so a changed plan can be given a replacement
+    /// specification. The last payload repeats.
+    spec_handoffs: Option<Mutex<VecDeque<String>>>,
 }
 
 impl ScriptedTransport {
@@ -979,6 +1009,8 @@ impl ScriptedTransport {
             repeating_handoffs: false,
             plan_script: None,
             plan_turn: Mutex::new(0),
+            plan_handoffs: None,
+            spec_handoffs: None,
         }
     }
 
@@ -1049,6 +1081,22 @@ impl ScriptedTransport {
     /// spilled, while spec, tickets and the queue advance exactly as before.
     pub fn with_plan_script(mut self, code: impl Into<String>) -> Self {
         self.plan_script = Some(code.into());
+        self
+    }
+
+    /// Serve the given plans to successive plan requests, so one transport can
+    /// drive several asks with equal or changed plans. The last plan repeats.
+    pub fn with_plan_handoffs(mut self, plans: Vec<Plan>) -> Self {
+        assert!(!plans.is_empty(), "a plan sequence has at least one plan");
+        self.plan_handoffs = Some(Mutex::new(plans.into()));
+        self
+    }
+
+    /// Serve the given specification markdown to successive successful spec
+    /// handoffs. The last payload repeats.
+    pub fn with_spec_handoffs(mut self, specs: Vec<String>) -> Self {
+        assert!(!specs.is_empty(), "a spec sequence has at least one spec");
+        self.spec_handoffs = Some(Mutex::new(specs.into()));
         self
     }
 
@@ -1630,6 +1678,24 @@ impl Transport for ScriptedTransport {
             }
         }
 
+        // A plan sequence answers every plan request -- not just the first
+        // ask's step zero -- with the next plan. The last plan repeats, so an
+        // equal retry sees the same typed plan while a changed retry sees a
+        // revision.
+        if let Some(plans) = &self.plan_handoffs
+            && outgoing.body.to_string().contains(PLAN_MARKER)
+        {
+            let plan_markdown = scripted_sequence_text(plans, Plan::to_markdown);
+            *self.step.lock().unwrap() = 1;
+            let arguments = serde_json::json!({ "plan": plan_markdown }).to_string();
+            return Ok(function_call_response(
+                outgoing,
+                "finish_plan",
+                arguments,
+                "call_plan_sequence",
+            ));
+        }
+
         // The spec and tickets passes are answered on their own terms, so a
         // stopped first attempt and its fresh retry see the same pass script.
         if outgoing.body.to_string().contains(SPEC_MARKER) {
@@ -1642,7 +1708,11 @@ impl Transport for ScriptedTransport {
             let reply = self.spec_script.reply(turn);
             if reply == HandoffReply::Handoff {
                 *self.step.lock().unwrap() = 2;
-                let arguments = serde_json::json!({ "spec": harmless_spec_markdown() }).to_string();
+                let spec_markdown = match &self.spec_handoffs {
+                    Some(specs) => scripted_sequence_text(specs, String::clone),
+                    None => harmless_spec_markdown().to_string(),
+                };
+                let arguments = serde_json::json!({ "spec": spec_markdown }).to_string();
                 return Ok(function_call_response(
                     outgoing,
                     "finish_spec",

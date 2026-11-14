@@ -22,7 +22,7 @@ use ejaj::Config;
 use ejaj::api::{CallError, Outgoing, RawResponse, Transport};
 use ejaj::loops::plan::{Outcome as PlanOutcome, Session};
 use ejaj::pipeline::{Pipeline, Step};
-use ejaj::plan_document::Plan;
+use ejaj::plan_document::{Plan, PlanDecision};
 use ejaj::specification::Specification;
 use ejaj::tickets::TicketSet;
 use ejaj::triage::TriageState;
@@ -14924,5 +14924,773 @@ fn when_recovering_given_eligible_stop_then_logs_reason_and_keeps_one_timing_int
         malformed.matches("triage pass elapsed:").count(),
         1,
         "both attempts share one timing interval: {malformed}"
+    );
+}
+
+// -- Specification reuse across equal clean retries -------------------------
+
+/// The metrics document a run directory persisted.
+fn persisted_metrics(dir: &Path) -> serde_json::Value {
+    let text = fs::read_to_string(dir.join("metrics.json"))
+        .unwrap_or_else(|e| common::failed("the persisted run metrics", &e.to_string()));
+    serde_json::from_str(&text).expect("the persisted run metrics are JSON")
+}
+
+/// The canonical specification artifact a run directory holds, as the exact
+/// file text and the model parsed from it.
+fn specification_artifact(dir: &Path) -> (String, Specification) {
+    let text = fs::read_to_string(dir.join("spec.md"))
+        .unwrap_or_else(|e| common::failed("the specification artifact", &e.to_string()));
+    let specification = Specification::from_markdown(&text)
+        .unwrap_or_else(|e| common::failed("the specification artifact", &e.to_string()));
+    (text, specification)
+}
+
+#[test]
+fn when_retrying_given_equal_plan_after_clean_downstream_retry_then_reuses_specification() {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.commit_baseline();
+
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::Handoff,
+            ]))
+            .with_triage(common::TriageScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+            ])),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the tickets stop leaves a clean retry: {first:?}"
+    );
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the retry reuses the specification and stops in triage: {second:?}"
+    );
+
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "both asks share exactly one specification-phase model request"
+    );
+
+    let expected = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    assert!(
+        first_dir.join("spec.md").is_file(),
+        "the fresh pass writes its own specification artifact"
+    );
+    assert!(
+        second_dir.join("spec.md").is_file(),
+        "the reuse invocation writes its own specification artifact"
+    );
+    let (first_text, first_specification) = specification_artifact(&first_dir);
+    assert_eq!(first_specification, expected);
+    assert_eq!(first_text, expected.to_markdown());
+    let (second_text, second_specification) = specification_artifact(&second_dir);
+    assert_eq!(second_specification, expected);
+    assert_eq!(
+        second_text,
+        expected.to_markdown(),
+        "the reused artifact is the canonical specification rendering"
+    );
+    assert!(
+        second_text.ends_with('\n') && !second_text.ends_with("\n\n"),
+        "the canonical rendering keeps one terminal newline: {second_text:?}"
+    );
+
+    let first_metrics = persisted_metrics(&first_dir);
+    assert_eq!(first_metrics["terminal_outcome"], "retry");
+    assert_eq!(first_metrics["spec_pass"]["succeeded"], true);
+    assert_eq!(first_metrics["spec_pass"]["outcome"], "handoff");
+    let second_metrics = persisted_metrics(&second_dir);
+    assert_eq!(second_metrics["terminal_outcome"], "retry");
+    assert!(
+        second_metrics.get("spec_pass").is_none(),
+        "the reuse invocation records no specification pass: {second_metrics}"
+    );
+    assert_eq!(second_metrics["tickets_pass"]["succeeded"], true);
+
+    assert!(
+        first_dir.join("trajectories/spec.traj.json").is_file(),
+        "the fresh pass keeps its own specification trajectory"
+    );
+    assert!(
+        !second_dir.join("trajectories/spec.traj.json").exists(),
+        "the reuse invocation runs no specification pass and writes no trajectory"
+    );
+    assert!(second_dir.join("trajectories/tickets.traj.json").is_file());
+}
+
+#[test]
+fn when_reusing_given_spec_artifact_write_fails_then_returns_spec_write_failure_without_tickets() {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    // A directory where the reuse invocation's spec artifact belongs makes the
+    // real filesystem writer fail, without touching the first run's artifact.
+    fs::create_dir_all(second_dir.join("spec.md"))
+        .expect("the blocking spec artifact directory is creatable");
+    repository.commit_baseline();
+
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::Handoff,
+            ])),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the first ask ends in a clean downstream retry: {first:?}"
+    );
+    let spec_requests_after_first = unattended_requests(&transport, common::SPEC_MARKER).len();
+    let tickets_requests_after_first =
+        unattended_requests(&transport, common::TICKETS_MARKER).len();
+    assert_eq!(spec_requests_after_first, 1);
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    match second {
+        Step::WriteFailed { artifact, .. } => assert_eq!(artifact, "spec"),
+        other => panic!("the reuse invocation reports its spec artifact write failure: {other:?}"),
+    }
+
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        spec_requests_after_first,
+        "the failed reuse write is not retried as a specification pass"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::TICKETS_MARKER).len(),
+        tickets_requests_after_first,
+        "no tickets request runs after the spec artifact write fails"
+    );
+    assert!(
+        !second_dir.join("tickets").exists(),
+        "no ticket artifact is written after the spec artifact write fails"
+    );
+    assert!(
+        !second_dir.join("trajectories/spec.traj.json").exists(),
+        "the reuse invocation runs no specification pass and writes no trajectory"
+    );
+
+    let first_metrics = persisted_metrics(&first_dir);
+    assert_eq!(first_metrics["spec_pass"]["succeeded"], true);
+    let second_metrics = persisted_metrics(&second_dir);
+    assert_eq!(second_metrics["terminal_outcome"], "write_failed");
+    assert_eq!(second_metrics["terminal_detail"], "spec");
+    assert!(
+        second_metrics.get("spec_pass").is_none(),
+        "a reuse write failure is neither a specification model failure nor success: {second_metrics}"
+    );
+}
+
+/// A replacement specification the changed-plan asks must hand through the
+/// boundary instead of the first ask's specification.
+fn replacement_specification() -> Specification {
+    let mut specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    specification.feature_name = "Replacement specification".to_string();
+    // The changed-plan cases revise decisions too; the replacement must still
+    // cover every decision's substance to be a valid handoff.
+    specification
+        .implementation_decisions
+        .module_architecture
+        .push_str(" Second decision: a distinct second decision. Revised decision detail.");
+    specification
+}
+
+type PlanMutation = fn(Plan) -> Plan;
+
+fn revised_goal(mut plan: Plan) -> Plan {
+    plan.goal.push_str(" revised");
+    plan
+}
+
+fn revised_decision_content(mut plan: Plan) -> Plan {
+    plan.decisions[0]
+        .detail
+        .push_str(" Revised decision detail.");
+    plan
+}
+
+fn reordered_decisions(mut plan: Plan) -> Plan {
+    plan.decisions.push(PlanDecision {
+        title: "Second decision".to_string(),
+        detail: "A distinct second decision.".to_string(),
+    });
+    plan.decisions.swap(0, 1);
+    plan
+}
+
+fn revised_defaults_content(mut plan: Plan) -> Plan {
+    plan.defaults[0].push_str(" Use the canonical rendering.");
+    plan
+}
+
+fn reordered_defaults(mut plan: Plan) -> Plan {
+    plan.defaults
+        .push("A second default, ordered before the first.".to_string());
+    plan.defaults.swap(0, 1);
+    plan
+}
+
+fn revised_constraints_content(mut plan: Plan) -> Plan {
+    plan.constraints[0].push_str(" Do not stage anything.");
+    plan
+}
+
+fn reordered_constraints(mut plan: Plan) -> Plan {
+    plan.constraints
+        .push("A second constraint, ordered before the first.".to_string());
+    plan.constraints.swap(0, 1);
+    plan
+}
+
+fn reordered_open_questions(mut plan: Plan) -> Plan {
+    plan.open_questions = vec![
+        "First unanswered question.".to_string(),
+        "Second unanswered question.".to_string(),
+    ];
+    plan.open_questions.swap(0, 1);
+    plan
+}
+
+#[test]
+fn when_retrying_given_changed_plan_then_generates_and_reuses_replacement_specification() {
+    let cases: &[(&str, PlanMutation, &str)] = &[
+        ("goal-content", revised_goal, "revised"),
+        (
+            "decision-content",
+            revised_decision_content,
+            "Revised decision detail.",
+        ),
+        ("decision-order", reordered_decisions, "Second decision"),
+        (
+            "defaults-content",
+            revised_defaults_content,
+            "canonical rendering",
+        ),
+        ("defaults-order", reordered_defaults, "second default"),
+        (
+            "constraints-content",
+            revised_constraints_content,
+            "Do not stage anything.",
+        ),
+        (
+            "constraints-order",
+            reordered_constraints,
+            "second constraint",
+        ),
+        (
+            "open-questions-order",
+            reordered_open_questions,
+            "Second unanswered question.",
+        ),
+    ];
+
+    for (case, mutate, plan_marker) in cases {
+        let repository = common::TempRepo::new();
+        let first_dir = repository.path().join(".ejaj/run-1");
+        let second_dir = repository.path().join(".ejaj/run-2");
+        let third_dir = repository.path().join(".ejaj/run-3");
+        for dir in [&first_dir, &second_dir, &third_dir] {
+            fs::create_dir_all(dir).expect("the run directory is creatable");
+        }
+        repository.commit_baseline();
+
+        let first_plan = common::harmless_plan_fixture();
+        let revised_plan = mutate(common::harmless_plan_fixture());
+        assert_ne!(
+            revised_plan, first_plan,
+            "case {case}: the mutation must change the typed plan"
+        );
+        let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+            .expect("the harmless spec fixture is valid");
+        let replacement = replacement_specification();
+        assert_ne!(replacement, first_specification);
+
+        let transport = Arc::new(
+            common::ScriptedTransport::new()
+                .with_plan_handoffs(vec![first_plan, revised_plan.clone()])
+                .with_spec_handoffs(vec![
+                    first_specification.to_markdown(),
+                    replacement.to_markdown(),
+                ])
+                .with_tickets_handoff(common::HandoffScript::Turns(&[
+                    common::HandoffReply::TurnEnd,
+                    common::HandoffReply::TurnEnd,
+                    common::HandoffReply::Handoff,
+                ]))
+                .with_triage(common::TriageScript::Turns(&[
+                    common::HandoffReply::TurnEnd,
+                ])),
+        );
+        let config = common::scripted_pipeline_with_transport(transport.clone());
+        let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+        let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+        assert!(
+            matches!(first, Step::Retry),
+            "case {case}: the first ask ends in a clean retry: {first:?}"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::SPEC_MARKER).len(),
+            1,
+            "case {case}: the first plan gets one fresh specification"
+        );
+
+        let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+        assert!(
+            matches!(second, Step::Retry),
+            "case {case}: the changed plan ends in a clean retry: {second:?}"
+        );
+        let spec_requests = unattended_requests(&transport, common::SPEC_MARKER);
+        assert_eq!(
+            spec_requests.len(),
+            2,
+            "case {case}: the changed plan gets exactly one fresh specification request"
+        );
+        let revised_spec_request = spec_requests[1].to_string();
+        assert!(
+            revised_spec_request.contains(plan_marker),
+            "case {case}: the fresh pass receives the revised plan: {revised_spec_request}"
+        );
+
+        let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+        assert_eq!(
+            tickets_requests.len(),
+            3,
+            "case {case}: two failed tickets attempts and one replaced handoff"
+        );
+        let replaced_tickets_request = tickets_requests[2].to_string();
+        assert!(
+            replaced_tickets_request.contains("# Replacement specification"),
+            "case {case}: tickets receive the replacement specification: {replaced_tickets_request}"
+        );
+        assert!(
+            !replaced_tickets_request
+                .contains("# Report one command's output without changing the repository"),
+            "case {case}: tickets never receive the old specification"
+        );
+
+        let (second_text, second_specification) = specification_artifact(&second_dir);
+        assert_eq!(
+            second_specification, replacement,
+            "case {case}: the new run's artifact parses to the replacement"
+        );
+        assert_eq!(second_text, replacement.to_markdown());
+        assert_eq!(
+            fs::read_to_string(second_dir.join("plan.md")).expect("the revised plan artifact"),
+            revised_plan.to_markdown()
+        );
+        assert_eq!(
+            persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
+            true,
+            "case {case}: the changed plan runs a fresh successful specification pass"
+        );
+
+        let third = pipeline.ask(&common::harmless_plan_request(), &third_dir);
+        assert!(
+            matches!(third, Step::Retry),
+            "case {case}: the matching clean retry reuses the replacement: {third:?}"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::SPEC_MARKER).len(),
+            2,
+            "case {case}: the matching clean retry sends no specification request"
+        );
+        let (third_text, third_specification) = specification_artifact(&third_dir);
+        assert_eq!(third_specification, replacement);
+        assert_eq!(third_text, replacement.to_markdown());
+        assert!(
+            persisted_metrics(&third_dir).get("spec_pass").is_none(),
+            "case {case}: the matching clean retry records no specification pass"
+        );
+    }
+}
+
+#[test]
+fn when_retrying_given_unsuccessful_specification_handoff_then_does_not_cache_it() {
+    const ABSENT: &[common::HandoffReply] = &[common::HandoffReply::TurnEnd];
+    const INVALID: &[common::HandoffReply] = &[common::HandoffReply::Malformed];
+    const FAILED: &[common::HandoffReply] = &[common::HandoffReply::ApiError];
+    let cases: &[(&str, &[common::HandoffReply], usize)] = &[
+        // An absent handoff and an invalid handoff are retried once by the
+        // pass, so each ask sends two specification requests. An API refusal
+        // is not retried, so each ask sends one.
+        ("absent", ABSENT, 2),
+        ("invalid", INVALID, 2),
+        ("failed", FAILED, 1),
+    ];
+
+    for (case, replies, requests_per_ask) in cases {
+        let repository = common::TempRepo::new();
+        let first_dir = repository.path().join(".ejaj/run-1");
+        let second_dir = repository.path().join(".ejaj/run-2");
+        for dir in [&first_dir, &second_dir] {
+            fs::create_dir_all(dir).expect("the run directory is creatable");
+        }
+        repository.commit_baseline();
+
+        let transport = Arc::new(
+            common::ScriptedTransport::new()
+                .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+                .with_spec(common::HandoffScript::Turns(replies)),
+        );
+        let config = common::scripted_pipeline_with_transport(transport.clone());
+        let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+        let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+        assert!(
+            matches!(first, Step::Retry),
+            "case {case}: an unsuccessful handoff is a clean retry: {first:?}"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::SPEC_MARKER).len(),
+            *requests_per_ask,
+            "case {case}: the first ask runs only the fresh specification pass"
+        );
+        assert!(
+            !first_dir.join("spec.md").exists(),
+            "case {case}: no unsuccessful handoff writes a specification artifact"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::TICKETS_MARKER).len(),
+            0,
+            "case {case}: tickets never start without a specification"
+        );
+
+        let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+        assert!(
+            matches!(second, Step::Retry),
+            "case {case}: the equal retry also stops before tickets: {second:?}"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::SPEC_MARKER).len(),
+            requests_per_ask * 2,
+            "case {case}: the equal retry sends the specification request again instead of \
+             reusing an unsuccessful handoff"
+        );
+        assert!(
+            !second_dir.join("spec.md").exists(),
+            "case {case}: no cached specification artifact appears on the second run"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::TICKETS_MARKER).len(),
+            0,
+            "case {case}: tickets still never start without a specification"
+        );
+
+        for dir in [&first_dir, &second_dir] {
+            let metrics = persisted_metrics(dir);
+            assert_eq!(
+                metrics["spec_pass"]["succeeded"], false,
+                "case {case}: the invocation records its own failed specification pass: {metrics}"
+            );
+            assert_ne!(
+                metrics["spec_pass"]["outcome"], "handoff",
+                "case {case}: an unsuccessful handoff can never be recorded as a success"
+            );
+        }
+    }
+}
+
+/// A run that reaches a downstream queue retry leaves its own uncommitted
+/// working-tree changes behind. The next ask on the same pipeline hands over an
+/// exactly equal plan; the dirty retry must not reuse the earlier handoff, so
+/// the fresh specification pass runs again after the repository preflight.
+#[test]
+fn when_retrying_given_dirty_queue_changes_and_equal_plan_then_generates_fresh_specification_after_preflight()
+ {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.write("tracked.txt", "committed baseline\n");
+    repository.commit_baseline();
+
+    let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    let replacement = replacement_specification();
+    let dirty_command = format!(
+        "printf 'uncommitted retry work\\n' > '{}'",
+        repository.path().join("tracked.txt").display()
+    );
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_spec_handoffs(vec![
+                first_specification.to_markdown(),
+                replacement.to_markdown(),
+            ])
+            .with_gate(common::GateScript::Failing)
+            .with_bash_command(dirty_command),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the failing queue gate leaves a dirty retry: {first:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the first run performs exactly one successful specification pass"
+    );
+    assert!(
+        repository.status().contains("tracked.txt"),
+        "the incomplete queue retry leaves the working tree dirty"
+    );
+    let (first_text, first_artifact) = specification_artifact(&first_dir);
+    assert_eq!(first_artifact, first_specification);
+    assert_eq!(first_text, first_specification.to_markdown());
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the repository preflight succeeds and the dirty retry runs: {second:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        2,
+        "the equal plan on a dirty retry gets exactly one fresh specification request"
+    );
+
+    let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+    assert_eq!(
+        tickets_requests.len(),
+        2,
+        "one tickets handoff per run, each after its own specification"
+    );
+    let regenerated_tickets_request = tickets_requests
+        .last()
+        .expect("the dirty retry reaches tickets")
+        .to_string();
+    assert!(
+        regenerated_tickets_request.contains("# Replacement specification"),
+        "the new run's tickets receive the regenerated specification: {regenerated_tickets_request}"
+    );
+    assert!(
+        !regenerated_tickets_request
+            .contains("# Report one command's output without changing the repository"),
+        "the new run's tickets never receive the earlier cached specification"
+    );
+
+    let (second_text, second_artifact) = specification_artifact(&second_dir);
+    assert_eq!(
+        second_artifact, replacement,
+        "the dirty retry writes the regenerated specification to its own canonical artifact"
+    );
+    assert_eq!(second_text, replacement.to_markdown());
+    assert_eq!(
+        persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
+        true,
+        "the dirty retry records its own successful specification pass"
+    );
+}
+
+/// A successful run ends the handoff's lifetime: a later ask on the same
+/// pipeline cannot reuse the completed run's specification, even for the exact
+/// same plan.
+#[test]
+fn when_asking_given_pipeline_completed_with_cached_specification_then_performs_fresh_specification_pass()
+ {
+    let repository = committed_repository();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+
+    let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    let replacement = replacement_specification();
+    let run_work = format!(
+        "printf 'completed run work\\n' > '{}'",
+        repository.path().join("run-work.txt").display()
+    );
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_spec_handoffs(vec![
+                first_specification.to_markdown(),
+                replacement.to_markdown(),
+            ])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::Handoff,
+                common::HandoffReply::TurnEnd,
+            ]))
+            .with_bash_command(run_work),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let completed = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(completed, Step::Complete),
+        "the first run resolves every ticket and completes: {completed:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the completed run performs exactly one specification pass"
+    );
+    let (first_text, first_artifact) = specification_artifact(&first_dir);
+    assert_eq!(first_artifact, first_specification);
+    assert_eq!(first_text, first_specification.to_markdown());
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the later run reaches its own tickets retry: {second:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        2,
+        "the later equal plan performs a fresh specification pass instead of reusing the completed handoff"
+    );
+
+    let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+    assert_eq!(tickets_requests.len(), 3);
+    let later_tickets_request = tickets_requests
+        .last()
+        .expect("the later run reaches its tickets handoff")
+        .to_string();
+    assert!(
+        later_tickets_request.contains("# Replacement specification"),
+        "the later run's tickets receive the fresh specification: {later_tickets_request}"
+    );
+    assert!(
+        !later_tickets_request
+            .contains("# Report one command's output without changing the repository"),
+        "the later run's tickets never receive the completed run's specification"
+    );
+
+    let (second_text, second_artifact) = specification_artifact(&second_dir);
+    assert_eq!(second_artifact, replacement);
+    assert_eq!(second_text, replacement.to_markdown());
+    assert_eq!(
+        persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
+        true,
+        "the later run records its own fresh specification pass"
+    );
+}
+
+/// A retained specification never bypasses the repository preflight: when the
+/// status read fails after a cached handoff exists, the ask returns the staged
+/// Git failure before any plan or specification request and before any artifact
+/// write.
+#[test]
+fn when_asking_given_preflight_fails_after_cached_handoff_then_requests_no_plan_or_specification_and_writes_no_artifacts()
+ {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.commit_baseline();
+
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::Handoff,
+            ]))
+            .with_triage(common::TriageScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+            ])),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the tickets stop leaves a clean retry with a retained handoff: {first:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the first run performs exactly one successful specification pass"
+    );
+    assert!(
+        first_dir.join("spec.md").is_file(),
+        "the fresh specification artifact establishes the cached handoff"
+    );
+
+    let plan_requests_before = unattended_requests(&transport, common::PLAN_MARKER).len();
+    let spec_requests_before = unattended_requests(&transport, common::SPEC_MARKER).len();
+    let tickets_requests_before = unattended_requests(&transport, common::TICKETS_MARKER).len();
+    let all_requests_before = transport.requests.lock().unwrap().len();
+
+    // Remove the repository metadata: the real Git status read now fails, so
+    // the preflight cannot prove the root usable.
+    fs::remove_dir_all(repository.path().join(".git"))
+        .expect("the repository metadata is removable");
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    match &second {
+        Step::GitFailed { stage, reason } => {
+            assert_eq!(*stage, "preflight", "the failure belongs to the preflight");
+            assert!(
+                !reason.trim().is_empty(),
+                "the preflight failure keeps a readable diagnostic"
+            );
+        }
+        other => panic!("the failed preflight returns the existing Git failure: {other:?}"),
+    }
+
+    assert_eq!(
+        unattended_requests(&transport, common::PLAN_MARKER).len(),
+        plan_requests_before,
+        "the failed preflight sends no plan request"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        spec_requests_before,
+        "the cached handoff never makes a specification request skip the preflight"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::TICKETS_MARKER).len(),
+        tickets_requests_before,
+        "no tickets request follows the failed preflight"
+    );
+    assert_eq!(
+        transport.requests.lock().unwrap().len(),
+        all_requests_before,
+        "the failed preflight sends no agent request at all"
+    );
+    assert!(
+        fs::read_dir(&second_dir)
+            .expect("the second run directory is readable")
+            .next()
+            .is_none(),
+        "the failed preflight writes no artifact"
     );
 }
