@@ -210,7 +210,8 @@ impl Config {
                 | tools::Phase::Spec
                 | tools::Phase::Tickets
                 | tools::Phase::Triage
-                | tools::Phase::Review => llm::factory::responses_provider(self.giga_settings()),
+                | tools::Phase::Review
+                | tools::Phase::Diagnose => llm::factory::responses_provider(self.giga_settings()),
                 tools::Phase::Summary => {
                     unreachable!("Summary is routed before the mode is consulted")
                 }
@@ -235,6 +236,7 @@ impl Config {
             tools::Phase::Code,
             tools::Phase::Review,
             tools::Phase::Summary,
+            tools::Phase::Diagnose,
         ];
         let mut active: Vec<(&'static str, &str)> = Vec::new();
         for phase in phases {
@@ -287,7 +289,8 @@ impl Config {
                 | tools::Phase::Spec
                 | tools::Phase::Tickets
                 | tools::Phase::Triage
-                | tools::Phase::Review => "giga",
+                | tools::Phase::Review
+                | tools::Phase::Diagnose => "giga",
                 tools::Phase::Summary => {
                     unreachable!("Summary is routed before the mode is consulted")
                 }
@@ -319,7 +322,8 @@ impl Config {
                 | tools::Phase::Spec
                 | tools::Phase::Tickets
                 | tools::Phase::Triage
-                | tools::Phase::Review => self.giga_model(),
+                | tools::Phase::Review
+                | tools::Phase::Diagnose => self.giga_model(),
                 tools::Phase::Summary => {
                     unreachable!("Summary is routed before the mode is consulted")
                 }
@@ -530,7 +534,7 @@ mod tests {
     const SMOLL_URL: &str = "https://smoll.test/v1/messages";
     const SMOLL_MODEL: &str = "smoll-model";
 
-    const PHASES: [Phase; 7] = [
+    const PHASES: [Phase; 8] = [
         Phase::Plan,
         Phase::Spec,
         Phase::Tickets,
@@ -538,6 +542,7 @@ mod tests {
         Phase::Code,
         Phase::Review,
         Phase::Summary,
+        Phase::Diagnose,
     ];
 
     fn mid_config() -> Config {
@@ -632,6 +637,42 @@ mod tests {
             assert_eq!(config.provider(phase).name(), provider, "phase {phase:?}");
             assert_eq!(config.provider_role(phase), role, "phase {phase:?}");
         }
+    }
+
+    /// Regression: every all-phase helper in this module walks one shared,
+    /// literal eight-phase list, so the diagnostic pass cannot silently drop
+    /// out of the route, model or price sweeps.
+    #[test]
+    fn when_phase_coverage_is_enumerated_given_all_phases_then_includes_diagnose() {
+        assert_eq!(
+            PHASES,
+            [
+                Phase::Plan,
+                Phase::Spec,
+                Phase::Tickets,
+                Phase::Triage,
+                Phase::Code,
+                Phase::Review,
+                Phase::Summary,
+                Phase::Diagnose,
+            ],
+            "the shared phase table must keep all eight phases, diagnose last"
+        );
+        assert!(PHASES.contains(&Phase::Diagnose));
+
+        // Every phase in the shared table is a distinct variant the public
+        // routing answers for, diagnose included.
+        let config = giga_config().with_mode(Mode::Hybrid);
+        let mut seen = Vec::new();
+        for phase in PHASES {
+            assert!(!seen.contains(&phase), "{phase:?} must appear once");
+            seen.push(phase);
+            let (provider, role) = expected_route(Mode::Hybrid, phase);
+            assert_eq!(config.provider(phase).name(), provider, "phase {phase:?}");
+            assert_eq!(config.provider_role(phase), role, "phase {phase:?}");
+        }
+        assert_eq!(seen.len(), 8);
+        assert_eq!(config.provider_role(Phase::Diagnose), "giga");
     }
 
     /// Assert the Smoll contract through the public surface only: the Summary
@@ -779,6 +820,99 @@ mod tests {
         }
     }
 
+    /// Core entry-point behavior: Diagnose resolves exactly like Plan. Mid mode
+    /// serves it on the configured Chat Completions provider, Giga mode and
+    /// Hybrid mode on the configured Responses provider with the giga model, and
+    /// Hybrid in particular does not send it down the Mid Code route or the
+    /// Smoll Summary route. The request is observed at the transport boundary,
+    /// so the endpoint and encoded model pin the same route the accessors name.
+    #[test]
+    fn when_routing_given_diagnose_phase_in_each_mode_then_matches_plan_route() {
+        let configurations = [
+            (
+                Mode::Mid,
+                mid_config(),
+                "chat-completions",
+                "mid",
+                MID_MODEL,
+                MID_URL,
+            ),
+            (
+                Mode::Giga,
+                giga_config().with_mode(Mode::Giga),
+                "responses",
+                "giga",
+                GIGA_MODEL,
+                GIGA_URL,
+            ),
+            (
+                Mode::Hybrid,
+                giga_config().with_mode(Mode::Hybrid),
+                "responses",
+                "giga",
+                GIGA_MODEL,
+                GIGA_URL,
+            ),
+        ];
+
+        for (mode, config, protocol, role, model, url) in configurations {
+            assert_eq!(
+                expected_route(mode, Phase::Diagnose),
+                (protocol, role),
+                "mode {mode:?} documented diagnose route"
+            );
+            assert_phase_route(&config, Phase::Diagnose, protocol, role, model, None);
+            assert_phase_route(&config, Phase::Plan, protocol, role, model, None);
+
+            let recording = Arc::new(RecordingTransport::default());
+            let config = config.with_transport(recording.clone());
+            let prepared = config
+                .provider(Phase::Diagnose)
+                .prepare(&[Message::user("inspect the run")], Phase::Diagnose);
+            assert_eq!(
+                prepared.outgoing.url, url,
+                "mode {mode:?} diagnose endpoint"
+            );
+            config
+                .send(&prepared.outgoing)
+                .unwrap_or_else(|error| panic!("mode {mode:?} diagnose must send: {error}"));
+
+            let sent = recording
+                .sent
+                .lock()
+                .expect("the recording transport is never poisoned");
+            assert_eq!(sent.len(), 1, "mode {mode:?} sends exactly one request");
+            assert_eq!(sent[0].0, url, "mode {mode:?} recorded endpoint");
+            assert_eq!(
+                sent[0].2["model"],
+                json!(model),
+                "mode {mode:?} recorded wire model"
+            );
+        }
+
+        let hybrid = giga_config().with_mode(Mode::Hybrid);
+        assert_ne!(
+            hybrid.provider(Phase::Diagnose).name(),
+            "chat-completions",
+            "diagnose is not the mid Code route"
+        );
+        assert_ne!(
+            hybrid.provider_role(Phase::Diagnose),
+            "mid",
+            "diagnose is not the mid Code role"
+        );
+        assert_ne!(
+            hybrid.provider(Phase::Diagnose).name(),
+            "anthropic-messages",
+            "diagnose is not the smoll Summary route"
+        );
+        assert_ne!(
+            hybrid.provider_role(Phase::Diagnose),
+            "smoll",
+            "diagnose is not the smoll Summary role"
+        );
+    }
+
     /// Giga and hybrid modes without a giga block are a programming error with
     /// one fixed message.
     #[test]
@@ -914,6 +1048,7 @@ mod tests {
             Phase::Triage,
             Phase::Code,
             Phase::Review,
+            Phase::Diagnose,
         ] {
             assert_eq!(config.provider(phase).name(), "chat-completions");
             assert_eq!(config.provider_role(phase), "mid");
@@ -943,6 +1078,7 @@ mod tests {
             Phase::Triage,
             Phase::Code,
             Phase::Review,
+            Phase::Diagnose,
         ] {
             assert_eq!(config.provider(phase).name(), "chat-completions");
             assert_eq!(config.provider_role(phase), "mid");
@@ -1113,6 +1249,7 @@ mod tests {
             Phase::Tickets,
             Phase::Code,
             Phase::Review,
+            Phase::Diagnose,
         ] {
             assert_eq!(
                 mid.provider(phase).name(),
@@ -1133,6 +1270,7 @@ mod tests {
             Phase::Tickets,
             Phase::Code,
             Phase::Review,
+            Phase::Diagnose,
         ] {
             assert_eq!(giga.provider(phase).name(), "responses", "phase {phase:?}");
             assert_eq!(giga.provider_role(phase), "giga", "phase {phase:?}");
@@ -2045,6 +2183,7 @@ mod tests {
             Phase::Tickets,
             Phase::Triage,
             Phase::Review,
+            Phase::Diagnose,
         ] {
             assert_phase_route(&retry, phase, "responses", "giga", GIGA_MODEL, Some(2.5));
             let derived = retry
@@ -2193,6 +2332,115 @@ mod tests {
         assert_eq!(hybrid.output_price(Phase::Summary), Some(15.0));
     }
 
+    /// Edge-case table: Diagnose selects the serving provider's own configured
+    /// rates, verbatim and kind by kind -- Mid's triple in mid mode, Giga's in
+    /// giga and hybrid modes -- never a sibling's. Zero is a configured rate at
+    /// the minimum valid boundary, a very large rate is returned unchanged at
+    /// the upper boundary, and an unpriced serving provider yields `None` for
+    /// all three kinds without substituting another provider's rate.
+    #[test]
+    fn when_pricing_given_diagnose_phase_and_distinct_provider_rates_then_selects_serving_rate() {
+        for (mode, expected) in [
+            (Mode::Mid, MID_RATES),
+            (Mode::Giga, GIGA_RATES),
+            (Mode::Hybrid, GIGA_RATES),
+        ] {
+            let config = fully_priced_config(mode, MID_RATES, GIGA_RATES, SMOLL_RATES);
+            assert_eq!(
+                phase_rates(&config, Phase::Diagnose),
+                expected,
+                "mode {mode:?} diagnose rates"
+            );
+            for kind in RateKind::ALL {
+                assert_eq!(
+                    kind.select(&config, Phase::Diagnose),
+                    kind.of(expected),
+                    "mode {mode:?} diagnose {kind:?}"
+                );
+            }
+            assert_eq!(
+                phase_rates(&config, Phase::Diagnose),
+                phase_rates(&config, Phase::Plan),
+                "mode {mode:?} diagnose prices exactly like plan"
+            );
+        }
+
+        let hybrid = fully_priced_config(Mode::Hybrid, MID_RATES, GIGA_RATES, SMOLL_RATES);
+        assert_eq!(hybrid.input_price(Phase::Diagnose), Some(2.5));
+        assert_eq!(hybrid.cached_input_price(Phase::Diagnose), Some(0.62));
+        assert_eq!(hybrid.output_price(Phase::Diagnose), Some(10.0));
+        assert_ne!(hybrid.input_price(Phase::Diagnose), Some(1.25));
+        assert_ne!(hybrid.input_price(Phase::Diagnose), Some(3.75));
+
+        // Minimum valid boundary: zero is configured, not absent.
+        let zero = Rates {
+            input: Some(0.0),
+            cached_input: Some(0.0),
+            output: Some(0.0),
+        };
+        let hybrid_zero = fully_priced_config(Mode::Hybrid, MID_RATES, zero, SMOLL_RATES);
+        assert_eq!(phase_rates(&hybrid_zero, Phase::Diagnose), zero);
+        assert_eq!(hybrid_zero.input_price(Phase::Diagnose), Some(0.0));
+        assert_eq!(hybrid_zero.cached_input_price(Phase::Diagnose), Some(0.0));
+        assert_eq!(hybrid_zero.output_price(Phase::Diagnose), Some(0.0));
+
+        // Upper boundary: a finite configured rate is returned unchanged.
+        let large = Rates {
+            input: Some(f64::MAX),
+            cached_input: Some(f64::MAX),
+            output: Some(f64::MAX),
+        };
+        let hybrid_large = fully_priced_config(Mode::Hybrid, MID_RATES, large, SMOLL_RATES);
+        assert_eq!(phase_rates(&hybrid_large, Phase::Diagnose), large);
+        assert_eq!(hybrid_large.input_price(Phase::Diagnose), Some(f64::MAX));
+        assert_eq!(
+            hybrid_large.cached_input_price(Phase::Diagnose),
+            Some(f64::MAX)
+        );
+        assert_eq!(hybrid_large.output_price(Phase::Diagnose), Some(f64::MAX));
+
+        // Empty/nil boundary: the serving provider is unpriced, so every kind
+        // stays None and neither sibling rate is substituted.
+        let unpriced_cases = [
+            (
+                "mid mode, unpriced mid",
+                fully_priced_config(Mode::Mid, Rates::NONE, GIGA_RATES, SMOLL_RATES),
+            ),
+            (
+                "giga mode, unpriced giga",
+                fully_priced_config(Mode::Giga, MID_RATES, Rates::NONE, SMOLL_RATES),
+            ),
+            (
+                "hybrid, unpriced giga",
+                fully_priced_config(Mode::Hybrid, MID_RATES, Rates::NONE, SMOLL_RATES),
+            ),
+        ];
+        for (label, config) in unpriced_cases {
+            assert_eq!(
+                phase_rates(&config, Phase::Diagnose),
+                Rates::NONE,
+                "{label} diagnose"
+            );
+            for kind in RateKind::ALL {
+                assert_eq!(
+                    kind.select(&config, Phase::Diagnose),
+                    None,
+                    "{label} diagnose {kind:?}"
+                );
+            }
+            assert_eq!(
+                config.input_price(Phase::Diagnose),
+                config.input_price(Phase::Plan),
+                "{label} diagnose price equals plan price"
+            );
+            assert_eq!(
+                phase_rates(&config, Phase::Summary),
+                SMOLL_RATES,
+                "{label} summary keeps its own rates"
+            );
+        }
+    }
+
     /// Edge-case table: when the selected role has no cached-input or output
     /// rate, that rate stays `None`. The other providers' configured rates are
     /// never substituted, whichever role is the unpriced one and whichever rate
@@ -2249,6 +2497,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Contract: the active (role, model) list Diagnose contributes is the same
+    /// pair Plan contributes, exactly once, and adding it never duplicates a
+    /// role. A role the mode does not route stays absent for Diagnose exactly as
+    /// for Plan, whether the missing block is Giga in hybrid mode or Smoll in an
+    /// explicit Mid configuration.
+    #[test]
+    fn when_listing_active_models_given_diagnose_phase_then_includes_each_role_once() {
+        let cases = [
+            (
+                "mid",
+                mid_config(),
+                vec![("mid", MID_MODEL), ("smoll", SMOLL_MODEL)],
+            ),
+            (
+                "giga",
+                giga_config().with_mode(Mode::Giga),
+                vec![("giga", GIGA_MODEL), ("smoll", SMOLL_MODEL)],
+            ),
+            (
+                "hybrid",
+                giga_config().with_mode(Mode::Hybrid),
+                vec![
+                    ("giga", GIGA_MODEL),
+                    ("mid", MID_MODEL),
+                    ("smoll", SMOLL_MODEL),
+                ],
+            ),
+        ];
+
+        for (label, config, expected) in cases {
+            let active = config.active_provider_models();
+            assert_eq!(active, expected, "{label}: active roles and models");
+
+            let diagnose = (
+                config.provider_role(Phase::Diagnose),
+                config.provider_model(Phase::Diagnose),
+            );
+            let plan = (
+                config.provider_role(Phase::Plan),
+                config.provider_model(Phase::Plan),
+            );
+            assert_eq!(diagnose, plan, "{label}: diagnose lists like plan");
+            assert!(
+                active.contains(&diagnose),
+                "{label}: diagnose's resolved pair is listed"
+            );
+
+            let mut roles: Vec<&str> = active.iter().map(|(role, _)| *role).collect();
+            let listed = roles.len();
+            roles.sort_unstable();
+            roles.dedup();
+            assert_eq!(roles.len(), listed, "{label}: each role appears once");
+            assert_eq!(
+                active
+                    .iter()
+                    .filter(|(role, model)| *role == diagnose.0 && *model == diagnose.1)
+                    .count(),
+                1,
+                "{label}: diagnose's pair appears exactly once"
+            );
+        }
+
+        // The giga block is absent in this hybrid configuration, so the giga
+        // role is not advertised even though Plan and Diagnose both resolve to
+        // it.
+        let hybrid_without_giga = mid_config().with_mode(Mode::Hybrid);
+        let active = hybrid_without_giga.active_provider_models();
+        assert_eq!(
+            active,
+            vec![("mid", MID_MODEL), ("smoll", SMOLL_MODEL)],
+            "hybrid without giga advertises only the configured roles"
+        );
+        for phase in [Phase::Plan, Phase::Diagnose] {
+            assert_eq!(hybrid_without_giga.provider_role(phase), "giga");
+            assert!(
+                !active.iter().any(|(role, _)| *role == "giga"),
+                "{phase:?} leaves the unconfigured giga role absent"
+            );
+        }
+
+        // No Smoll block at all: the summary role stays absent, and Diagnose
+        // still lists only Mid, exactly like Plan.
+        let mid_without_smoll = Config::new(MID_URL, MID_MODEL, Some("mid-key".to_string()));
+        assert_eq!(
+            mid_without_smoll.active_provider_models(),
+            vec![("mid", MID_MODEL)],
+            "mid without smoll advertises only mid"
+        );
+        assert_eq!(
+            mid_without_smoll.provider_role(Phase::Diagnose),
+            mid_without_smoll.provider_role(Phase::Plan)
+        );
     }
 
     /// Contract and invariant check: deriving the Hybrid Code retry keeps every

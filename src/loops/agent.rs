@@ -1318,6 +1318,9 @@ fn premature_turn_continuation_instruction(phase: Phase) -> &'static str {
         Phase::Summary => {
             unreachable!("the summary phase has no control-tool continuation prompt")
         }
+        Phase::Diagnose => {
+            unreachable!("the diagnose phase has no control-tool continuation prompt")
+        }
     }
 }
 

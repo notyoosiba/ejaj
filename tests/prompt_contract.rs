@@ -155,6 +155,26 @@ fn when_starting_given_preplanned_task_then_plan_prompt_treats_documented_choice
     ]);
 }
 
+/// Core entry-point behavior: when the user asks to implement the next item or
+/// an unnamed tracker item, the plan agent picks the first dependency-ready
+/// unchecked item in document order (even across parallel branches), follows
+/// its linked proposal, and asks only meaningful trade-off questions rather
+/// than rubber-stamp confirmations.
+#[test]
+fn when_starting_given_next_tracker_item_request_then_plan_prompt_selects_first_ready_item_without_rubber_stamp_question()
+ {
+    assert_plan_prompt_contains(&[
+        "When the user asks to implement the next item or an unnamed item",
+        "select the first unchecked item in document order whose listed dependencies are already satisfied",
+        "even when parallel branches also have ready items",
+        "follow the task or proposal link on that selected item",
+        "without asking whether to implement it or which ready item to pick",
+        "never parallel ready items when the user asked for the next or unnamed item",
+        "Every question you ask must resolve a meaningful architectural, product, or behavioural trade-off",
+        "never ask obvious or rubber-stamp confirmation questions",
+    ]);
+}
+
 /// Core entry-point behavior: a settled choice is digested into the Plan's own
 /// prose, a task-document path never becomes a requirement pointer, verification
 /// shell commands stay out of the Plan, and a task or tracker file is inspected
