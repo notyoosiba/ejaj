@@ -178,6 +178,7 @@ impl LlmProvider for ResponsesProvider {
 
         let content = (!text.is_empty()).then_some(text);
         let tool_calls = (!calls.is_empty()).then_some(calls);
+        let commentary = is_commentary_only_output(&output);
         // An explicit empty assistant message is itself a complete turn: the
         // assistant answered with nothing, which the loop ends like any other
         // tool-free turn. Every other shape that yields neither text nor calls
@@ -195,6 +196,7 @@ impl LlmProvider for ResponsesProvider {
             extra: Map::new(),
             usage,
             truncated,
+            commentary,
         })
     }
 }
@@ -258,6 +260,24 @@ fn is_empty_assistant_message(item: &Value) -> bool {
             .get("content")
             .and_then(Value::as_array)
             .is_some_and(|parts| parts.is_empty())
+}
+
+/// Whether `output` carries at least one `message` item marked with exact
+/// `"commentary"` phase metadata and no `message` item with any other or
+/// absent phase.
+fn is_commentary_only_output(output: &[Value]) -> bool {
+    let mut saw_commentary = false;
+    for item in output {
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        if item.get("phase").and_then(Value::as_str) == Some("commentary") {
+            saw_commentary = true;
+        } else {
+            return false;
+        }
+    }
+    saw_commentary
 }
 
 /// The one malformed-response message, shared by a missing `output` and an
@@ -447,6 +467,7 @@ mod tests {
             extra: Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }
     }
 
@@ -477,6 +498,7 @@ mod tests {
             extra: Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }];
         let prepared = provider(None).prepare(&messages, Phase::Code);
 
@@ -563,6 +585,7 @@ mod tests {
             extra: serde_json::from_value(json!({"foo": "bar", "tool_call_id": "nope"})).unwrap(),
             usage: None,
             truncated: false,
+            commentary: false,
         };
         let prepared = provider(None).prepare(&[assistant], Phase::Code);
         let serialized = serde_json::to_string(&prepared.outgoing.body["input"]).unwrap();
@@ -1392,5 +1415,34 @@ mod tests {
     #[test]
     fn the_provider_names_the_responses_provider() {
         assert_eq!(provider(Some("high")).name(), "responses");
+    }
+
+    /// Only an output whose message items all carry exact `"commentary"` phase
+    /// metadata marks `Message::commentary`, and that internal flag never leaks
+    /// onto `extra` or `input`.
+    #[test]
+    fn when_decoding_given_commentary_or_final_message_phases_then_flags_only_commentary_turns() {
+        let pure_commentary = r#"{"output":[{"type":"reasoning","summary":[]},{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Recon complete."}]}]}"#;
+        let commentary_msg = decoded(&provider(None), raw(200, pure_commentary));
+        assert!(commentary_msg.commentary);
+        assert_eq!(commentary_msg.content.as_deref(), Some("Recon complete."));
+        assert!(commentary_msg.extra.is_empty());
+
+        let reprojected = provider(None).prepare(&[commentary_msg], Phase::Plan);
+        assert_eq!(
+            reprojected.outgoing.body["input"],
+            json!([{"role": "assistant", "content": "Recon complete."}])
+        );
+
+        for non_commentary in [
+            r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}"#,
+            r#"{"output":[{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"done"}]}]}"#,
+            r#"{"output":[{"type":"message","role":"assistant","phase":"COMMENTARY","content":[{"type":"output_text","text":"done"}]}]}"#,
+            r#"{"output":[{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"step"}]},{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"done"}]}]}"#,
+            r#"{"output":[{"type":"function_call","call_id":"call-1","name":"bash","arguments":"{}"}]}"#,
+        ] {
+            let msg = decoded(&provider(None), raw(200, non_commentary));
+            assert!(!msg.commentary, "body {non_commentary}");
+        }
     }
 }

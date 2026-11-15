@@ -75,6 +75,10 @@ const MAX_TRUNCATION_RECOVERIES: usize = 2;
 /// complete either its intended prose or the tool call it meant to make.
 const TRUNCATION_RECOVERY_INSTRUCTION: &str = "The assistant reply above was cut off. Continue from that partial reply and complete the intended response or tool call. Do not repeat completed content.";
 
+/// How many consecutive commentary-only tool-free turns one invocation may
+/// nudge before accepting a further tool-free reply as the turn's end.
+const MAX_COMMENTARY_CONTINUATIONS: usize = 2;
+
 /// How many consecutive assistant turns may issue the same ordered tool calls
 /// before the loop appends a redirect notice to the newest turn's last result.
 const REPEATED_TOOL_CALL_WARN_THRESHOLD: usize = 3;
@@ -1076,6 +1080,11 @@ fn run_agent_loop_inner(
     // loop starts a new conversation state, and any tool-call reply proves the
     // model resumed, so the count begins again from zero.
     let mut consecutive_recoveries = 0usize;
+    // How many premature-commentary continuation prompts this invocation has
+    // appended since the last reply that carried a tool call, and whether this
+    // invocation has completed at least one tool-call step.
+    let mut consecutive_continuations = 0usize;
+    let mut ran_tool_in_invocation = false;
     // The signature and consecutive count of the newest tool-call turn. It is
     // invocation-local, and a tool-free turn clears it.
     let mut repeated_tool_turns: Option<(Vec<(String, String)>, usize)> = None;
@@ -1225,40 +1234,25 @@ fn run_agent_loop_inner(
         let assistant_index = messages.len() - 1;
 
         if tool_calls.is_empty() {
-            // A tool-free reply that the provider stopped at its output limit
-            // is not a finished turn: append one concise instruction after the
-            // partial assistant message and continue in the same transcript.
-            // At most two consecutive prompts are allowed; after that the
-            // still-truncated reply is accepted as the phase's own end. At the
-            // final available step the appended prompt is never sent, so the
-            // existing step limit still governs.
-            if messages[assistant_index].truncated
-                && consecutive_recoveries < MAX_TRUNCATION_RECOVERIES
-            {
-                messages.push(Message::user(TRUNCATION_RECOVERY_INSTRUCTION));
-                telemetry.truncation_recoveries = telemetry.truncation_recoveries.saturating_add(1);
-                consecutive_recoveries += 1;
-                continue;
+            if let Some(stop) = resolve_tool_free_turn(
+                messages,
+                assistant_index,
+                phase,
+                waiting,
+                ran_tool_in_invocation,
+                &mut consecutive_recoveries,
+                &mut consecutive_continuations,
+                telemetry,
+            ) {
+                return (stop, step);
             }
-            // The summary phase has no control tool to end it, so the model's
-            // own last turn is the answer: its text -- absent when the turn
-            // carried none -- is handed to the caller exactly as it was
-            // written, and normalized and validated there.
-            if phase == Phase::Summary {
-                let answer = messages[assistant_index].content.clone();
-                return (Stop::Summary(answer), step);
-            }
-            if waiting {
-                telemetry.plan_turns_suspended_for_user_answers = telemetry
-                    .plan_turns_suspended_for_user_answers
-                    .saturating_add(1);
-            }
-            return (Stop::TurnEnd, step);
+            continue;
         }
 
         // Any tool-call reply -- truncated or not -- shows the model resumed
-        // its work, so the consecutive recovery count starts over.
+        // its work, so the consecutive recovery counts start over.
         consecutive_recoveries = 0;
+        consecutive_continuations = 0;
 
         let mut runner = CallRunner {
             phase,
@@ -1292,10 +1286,136 @@ fn run_agent_loop_inner(
                 .saturating_add(1);
             return (Stop::TurnEnd, step);
         }
+        ran_tool_in_invocation = true;
     }
 
     let _ = status::shared().stderr_log("[WARN] step limit reached; the task may be incomplete");
     (Stop::Failed(FailureKind::StepLimit), MAX_STEPS)
+}
+
+/// The phase-appropriate continuation prompt appended when a control-tool phase
+/// emits mid-turn status commentary without calling a tool or asking the user.
+fn premature_turn_continuation_instruction(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Plan => {
+            "The assistant reply above ended with status commentary without calling `finish_plan` or asking the user a question. Do not reply with status commentary alone: if no blocking decision remains, call `finish_plan` now with the complete plan; otherwise ask the user your blocking question explicitly and wait."
+        }
+        Phase::Spec => {
+            "The assistant reply above ended without calling `finish_spec`. Do not reply with status commentary alone: call `finish_spec` now to hand over the complete specification, or call `execute_script` if further read-only inspection is needed."
+        }
+        Phase::Tickets => {
+            "The assistant reply above ended without calling `finish_tickets`. Do not reply with status commentary alone: call `finish_tickets` now to hand over the complete ticket set, or call `execute_script` if further read-only inspection is needed."
+        }
+        Phase::Triage => {
+            "The assistant reply above ended without calling `finish_triage`. Do not reply with status commentary alone: call `finish_triage` now to hand over the complete triage report, or call `execute_script` if further read-only inspection is needed."
+        }
+        Phase::Review => {
+            "The assistant reply above ended without calling `finish_review`. Do not reply with status commentary alone: call `finish_review` now to hand over the complete review report, or call `execute_script` if further read-only inspection is needed."
+        }
+        Phase::Code => {
+            "The assistant reply above ended with status commentary without calling a tool. Do not reply with status commentary alone: continue working with `bash` or `execute_script`, or call `task_complete` once the verification gate exits 0."
+        }
+        Phase::Summary => {
+            unreachable!("the summary phase has no control-tool continuation prompt")
+        }
+    }
+}
+
+/// Whether a non-truncated, non-question tool-free reply in a control-tool
+/// phase is mid-pass commentary that should continue in the same transcript.
+fn is_premature_commentary_turn(
+    message: &Message,
+    phase: Phase,
+    ran_tool_in_invocation: bool,
+) -> bool {
+    if message.commentary {
+        return true;
+    }
+    let has_text = message
+        .content
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty());
+    has_text
+        && ran_tool_in_invocation
+        && matches!(
+            phase,
+            Phase::Plan | Phase::Spec | Phase::Tickets | Phase::Triage | Phase::Review
+        )
+}
+
+/// Build the terminal stop for a tool-free reply that does not continue.
+fn terminal_tool_free_stop(
+    messages: &[Message],
+    assistant_index: usize,
+    phase: Phase,
+    waiting: bool,
+    telemetry: &mut LoopTelemetry,
+) -> Stop {
+    if phase == Phase::Summary {
+        return Stop::Summary(messages[assistant_index].content.clone());
+    }
+    if waiting {
+        telemetry.plan_turns_suspended_for_user_answers = telemetry
+            .plan_turns_suspended_for_user_answers
+            .saturating_add(1);
+    }
+    Stop::TurnEnd
+}
+
+/// Handle a tool-free assistant reply: either append a bounded recovery or
+/// continuation prompt and return `None` to keep iterating, or return the
+/// terminal `Stop` for this turn.
+#[allow(clippy::too_many_arguments)]
+fn resolve_tool_free_turn(
+    messages: &mut Vec<Message>,
+    assistant_index: usize,
+    phase: Phase,
+    waiting: bool,
+    ran_tool_in_invocation: bool,
+    consecutive_recoveries: &mut usize,
+    consecutive_continuations: &mut usize,
+    telemetry: &mut LoopTelemetry,
+) -> Option<Stop> {
+    if messages[assistant_index].truncated {
+        if *consecutive_recoveries < MAX_TRUNCATION_RECOVERIES {
+            messages.push(Message::user(TRUNCATION_RECOVERY_INSTRUCTION));
+            telemetry.truncation_recoveries = telemetry.truncation_recoveries.saturating_add(1);
+            *consecutive_recoveries += 1;
+            return None;
+        }
+        return Some(terminal_tool_free_stop(
+            messages,
+            assistant_index,
+            phase,
+            waiting,
+            telemetry,
+        ));
+    }
+    if phase == Phase::Summary || waiting {
+        return Some(terminal_tool_free_stop(
+            messages,
+            assistant_index,
+            phase,
+            waiting,
+            telemetry,
+        ));
+    }
+    if *consecutive_continuations < MAX_COMMENTARY_CONTINUATIONS
+        && is_premature_commentary_turn(&messages[assistant_index], phase, ran_tool_in_invocation)
+    {
+        messages.push(Message::user(premature_turn_continuation_instruction(
+            phase,
+        )));
+        *consecutive_continuations += 1;
+        return None;
+    }
+    Some(terminal_tool_free_stop(
+        messages,
+        assistant_index,
+        phase,
+        waiting,
+        telemetry,
+    ))
 }
 
 /// Floor a monotonic duration to whole milliseconds and convert it without
@@ -2232,6 +2352,7 @@ fn retained_tail_start_for(messages: &[Message], retained_steps: usize) -> usize
 
 /// The index where the retained six-step tail begins, the default the ordinary
 /// path keeps when no adaptive compaction asks for fewer steps.
+#[cfg(test)]
 fn retained_tail_start(messages: &[Message]) -> usize {
     retained_tail_start_for(messages, RETAINED_TOOL_STEPS)
 }
@@ -2447,6 +2568,7 @@ fn request_handover_summary_checked(
         extra: serde_json::Map::new(),
         usage,
         truncated: false,
+        commentary: false,
     })
 }
 
@@ -3000,6 +3122,7 @@ mod tests {
                 extra: serde_json::Map::new(),
                 usage: None,
                 truncated: false,
+                commentary: false,
             },
             Message::tool(&call_id, result),
         ]
@@ -3027,6 +3150,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }
     }
 
@@ -3072,6 +3196,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }];
         for id in ids {
             messages.push(Message::tool(&id, "r".repeat(result_bytes)));
@@ -3119,6 +3244,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }
     }
 
@@ -3171,6 +3297,7 @@ mod tests {
                 extra: serde_json::Map::new(),
                 usage: None,
                 truncated: false,
+                commentary: false,
             },
             Message::user("m".repeat(500 * 1024)),
         ];
@@ -8705,6 +8832,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         let original = messages.clone();
 
@@ -8746,6 +8874,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         let original = messages.clone();
 
@@ -8908,6 +9037,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         });
 
         let mut unanswered = plan_transcript();
@@ -11069,6 +11199,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }
     }
 
@@ -11084,6 +11215,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }
     }
 
@@ -12645,5 +12777,155 @@ mod tests {
             u64::MAX,
             "a duration beyond the u64 millisecond range saturates instead of wrapping"
         );
+    }
+
+    fn responses_call(call_id: &str, name: &str, arguments: String, text: Option<&str>) -> String {
+        let mut output = Vec::new();
+        if let Some(narration) = text {
+            output.push(serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": narration }],
+            }));
+        }
+        output.push(serde_json::json!({
+            "type": "function_call",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+        }));
+        serde_json::json!({ "output": output }).to_string()
+    }
+
+    fn responses_commentary(text: &str) -> String {
+        serde_json::json!({
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "phase": "commentary",
+                "content": [{ "type": "output_text", "text": text }],
+            }]
+        })
+        .to_string()
+    }
+
+    /// Regression for the plan interview reconnaissance bug: when the plan
+    /// agent runs read-only inspection and then emits a tool-free status line
+    /// ("Recon complete...") without asking a question or calling
+    /// `finish_plan`, the loop appends a continuation prompt in the same
+    /// transcript instead of silently dropping back to `plan>>`.
+    #[test]
+    fn when_planning_given_post_reconnaissance_status_narration_then_continues_until_handoff() {
+        let script = Script::new(vec![
+            responses_call(
+                "call-recon-1",
+                "execute_script",
+                serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                Some("Checking TODO and proposal state."),
+            ),
+            responses_text(
+                "Recon complete — the proposal's design is consistent with the live code.",
+            ),
+            responses_call("call-finish", "finish_plan", finish_plan_arguments(), None),
+        ]);
+        let config = hybrid_config(script.clone());
+        let mut messages = plan_transcript();
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Plan,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(
+            matches!(attempt.stop, Stop::Handoff(ref plan) if plan.goal == "Typed plan handoff")
+        );
+        assert_eq!(script.requests(), 3);
+        assert_eq!(attempt.telemetry.truncation_recoveries, 0);
+        assert_eq!(attempt.telemetry.plan_turns_suspended_for_user_answers, 0);
+
+        let sent = script.sent();
+        let third_input = sent[2]["input"]
+            .as_array()
+            .expect("responses request carries input array");
+        let last_item = third_input.last().expect("continuation prompt is last");
+        assert_eq!(last_item["role"], serde_json::json!("user"));
+        assert!(
+            last_item["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("finish_plan")),
+            "continuation prompt must name finish_plan: {last_item}"
+        );
+    }
+
+    /// Boundary: when the plan agent runs read-only reconnaissance and then
+    /// asks the user a real blocking question, the turn suspends immediately
+    /// without appending a continuation prompt.
+    #[test]
+    fn when_planning_given_post_reconnaissance_question_then_suspends_for_user_answer() {
+        let script = Script::new(vec![
+            responses_call(
+                "call-recon-q",
+                "execute_script",
+                serde_json::json!({ "code": "return 42;" }).to_string(),
+                Some("Inspecting current routing."),
+            ),
+            responses_text("### Q1 - Which route should own diagnostics?\n\nA) Mid\nB) Giga"),
+        ]);
+        let config = hybrid_config(script.clone());
+        let mut messages = plan_transcript();
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Plan,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(script.requests(), 2);
+        assert_eq!(attempt.telemetry.plan_turns_suspended_for_user_answers, 1);
+    }
+
+    /// Explicit wire `"phase": "commentary"` recovers even on the first step
+    /// across control-tool phases, while consecutive commentary-only replies
+    /// stop after at most two continuation prompts.
+    #[test]
+    fn when_running_control_phase_given_explicit_commentary_turns_then_recovers_up_to_two_prompts()
+    {
+        let plan = coverage_plan();
+        let spec_script = Script::new(vec![
+            responses_commentary("Synthesizing specification from the agreed plan."),
+            responses_call("call-spec", "finish_spec", spec_call(true), None),
+        ]);
+        let spec_config = hybrid_config(spec_script.clone());
+        let mut spec_messages = vec![Message::system("sys"), Message::user("specify")];
+        let spec_stop = run_agent_loop(
+            &mut spec_messages,
+            &spec_config,
+            Phase::Spec,
+            Source::Plan(&plan),
+        );
+        assert!(matches!(spec_stop, Stop::Spec(_)));
+        assert_eq!(spec_script.requests(), 2);
+
+        let exhausted_script = Script::new(vec![
+            responses_commentary("Still thinking step 1."),
+            responses_commentary("Still thinking step 2."),
+            responses_commentary("Still thinking step 3."),
+        ]);
+        let exhausted_config = hybrid_config(exhausted_script.clone());
+        let mut exhausted_messages = plan_transcript();
+        let exhausted_stop = run_agent_loop(
+            &mut exhausted_messages,
+            &exhausted_config,
+            Phase::Plan,
+            Source::None,
+        );
+        assert!(matches!(exhausted_stop, Stop::TurnEnd));
+        assert_eq!(exhausted_script.requests(), 3);
     }
 }

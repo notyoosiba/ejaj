@@ -122,6 +122,11 @@ pub struct Message {
     /// limit. Never part of the wire and never counted by context sizing.
     #[serde(skip)]
     pub truncated: bool,
+    /// Internal state: whether a provider marked this message as mid-turn
+    /// commentary rather than a final answer. Never part of the wire and never
+    /// counted by context sizing.
+    #[serde(skip)]
+    pub commentary: bool,
 }
 
 impl Message {
@@ -147,6 +152,7 @@ impl Message {
             extra: Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }
     }
 
@@ -161,6 +167,7 @@ impl Message {
             extra: Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }
     }
 }

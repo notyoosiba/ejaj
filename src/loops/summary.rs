@@ -1551,6 +1551,7 @@ mod tests {
             extra: evidence("provider_field", serde_json::json!("group")),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         messages.push(Message {
             role: Role::Tool,
@@ -1561,6 +1562,7 @@ mod tests {
             extra: evidence("trace", serde_json::json!(1)),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         messages.push(Message {
             role: Role::Tool,
@@ -1571,6 +1573,7 @@ mod tests {
             extra: evidence("trace", serde_json::json!(2)),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         messages.push(Message {
             role: Role::Assistant,
@@ -1581,6 +1584,7 @@ mod tests {
             extra: evidence("provider_field", serde_json::json!("narration")),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         messages.push(Message {
             role: Role::User,
@@ -1591,6 +1595,7 @@ mod tests {
             extra: evidence("provider_field", serde_json::json!("user")),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         messages
     }

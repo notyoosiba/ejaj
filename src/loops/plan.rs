@@ -274,6 +274,7 @@ mod tests {
             extra: extra.clone(),
             usage: None,
             truncated: false,
+            commentary: false,
         };
         session.messages.push(earlier.clone());
 
