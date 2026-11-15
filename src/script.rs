@@ -43,13 +43,18 @@ pub const GREP_LINE_MAX_BYTES: usize = 2_000;
 /// `grep`, `diff`); every other phase (`Phase::Plan`, `Phase::Spec`,
 /// `Phase::Tickets`, `Phase::Summary`) receives only the read-only bindings
 /// (`read`, `list`, `grep`, `diff`), making their read-only contract true by
-/// construction.
+/// construction. `Phase::Diagnose` alone additionally carries
+/// [`artifact_access`](Self::artifact_access), a non-writable flag scoping its
+/// read-only bindings to the run artifacts it is meant to inspect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
     /// The project root to which every filesystem and git operation is confined.
     pub root: PathBuf,
     /// Whether mutating filesystem bindings (`write`, `replace`) are exposed.
     pub writable: bool,
+    /// Whether the read-only bindings may reach the run's artifacts. Granted to
+    /// `Phase::Diagnose` only; never implies write access.
+    pub artifact_access: bool,
 }
 
 impl Capabilities {
@@ -59,6 +64,7 @@ impl Capabilities {
         Self {
             root,
             writable: matches!(phase, Phase::Code),
+            artifact_access: matches!(phase, Phase::Diagnose),
         }
     }
 
@@ -67,6 +73,7 @@ impl Capabilities {
         Self {
             root: root.into(),
             writable: false,
+            artifact_access: false,
         }
     }
 
@@ -76,12 +83,21 @@ impl Capabilities {
         Self {
             root: root.into(),
             writable: true,
+            artifact_access: false,
         }
     }
 
-    /// Override the root directory while preserving the phase's write capability.
+    /// Override the root directory while preserving the phase's write and
+    /// artifact-access capabilities.
     pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.root = root.into();
+        self
+    }
+
+    /// Grant or revoke artifact access without changing the write capability or
+    /// the root. Used by tests to exercise both directions of the flag.
+    pub fn with_artifact_access(mut self, enabled: bool) -> Self {
+        self.artifact_access = enabled;
         self
     }
 }
@@ -446,19 +462,21 @@ fn install_tools<'js>(ctx: &Ctx<'js>, caps: &Capabilities) -> rquickjs::Result<(
     )?;
 
     let list_root = caps.root.clone();
+    let list_artifact_access = caps.artifact_access;
     tools.set(
         "list",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'_>, glob: Opt<Option<String>>| -> rquickjs::Result<Vec<String>> {
                 let glob = glob.0.flatten();
-                host_list(&list_root, glob.as_deref())
+                host_list_with_access(&list_root, glob.as_deref(), list_artifact_access)
                     .map_err(|e| Exception::throw_message(&ctx, &e))
             },
         )?,
     )?;
 
     let grep_root = caps.root.clone();
+    let grep_artifact_access = caps.artifact_access;
     tools.set(
         "grep",
         Function::new(
@@ -468,7 +486,7 @@ fn install_tools<'js>(ctx: &Ctx<'js>, caps: &Capabilities) -> rquickjs::Result<(
                   glob: Opt<Option<String>>|
                   -> rquickjs::Result<Vec<GrepMatch>> {
                 let glob = glob.0.flatten();
-                host_grep(&grep_root, &pattern, glob.as_deref())
+                host_grep_with_access(&grep_root, &pattern, glob.as_deref(), grep_artifact_access)
                     .map_err(|e| Exception::throw_message(&ctx, &e))
             },
         )?,
@@ -925,6 +943,52 @@ pub fn host_replace(root: &Path, path: &str, old_text: &str, new_text: &str) -> 
     fs::write(&resolved, updated).map_err(|e| format!("tools.replace(`{path}`): {e}"))
 }
 
+/// Strip every leading `./` component so an explicitly relative artifact glob
+/// is recognized however many times the caller prefixes it.
+fn strip_leading_dot_slashes(path: &str) -> &str {
+    let mut stripped = path;
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
+    stripped
+}
+
+/// Whether `glob` names the `.ejaj/` run-artifact directory itself or a path
+/// inside it, once repeated `./` prefixes are removed.
+fn is_explicit_artifact_glob(glob: &str) -> bool {
+    let stripped = strip_leading_dot_slashes(glob);
+    stripped == RUN_ARTIFACT_DIR
+        || stripped
+            .strip_prefix(RUN_ARTIFACT_DIR)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether `path` is the artifact directory's own `.gitignore`, which is
+/// bookkeeping rather than a run artifact and is never revealed, however many
+/// `./` prefixes the caller's glob or Git's output carries.
+fn is_artifact_ignore_file(path: &str) -> bool {
+    let stripped = strip_leading_dot_slashes(path);
+    stripped
+        .strip_prefix(RUN_ARTIFACT_DIR)
+        .is_some_and(|rest| rest == "/.gitignore")
+}
+
+/// `tools.list(glob?)` with the phase capability applied: an explicit artifact
+/// glob reveals the run artifacts only when `artifact_access` is granted;
+/// every other call keeps the ordinary exclusion.
+fn host_list_with_access(
+    root: &Path,
+    glob: Option<&str>,
+    artifact_access: bool,
+) -> Result<Vec<String>, String> {
+    match glob.filter(|g| !g.is_empty()) {
+        Some(pattern) if artifact_access && is_explicit_artifact_glob(pattern) => {
+            host_list_artifacts(root, pattern)
+        }
+        _ => host_list(root, glob),
+    }
+}
+
 /// `tools.list(glob?)`: list tracked and untracked-not-ignored files using
 /// `git ls-files --cached --others --exclude-standard`.
 ///
@@ -970,6 +1034,60 @@ pub fn host_list(root: &Path, glob: Option<&str>) -> Result<Vec<String>, String>
         .filter(|line| !is_run_artifact(line))
         .map(str::to_string)
         .collect())
+}
+
+/// `tools.list(glob)` for an explicit artifact glob: list tracked, untracked
+/// and ignored files under `.ejaj/` with `git ls-files --cached --others`
+/// (deliberately *without* `--exclude-standard`) and no artifact exclusion.
+/// The command only reads, so the repository is left exactly as it was.
+fn host_list_artifacts(root: &Path, glob: &str) -> Result<Vec<String>, String> {
+    validate_glob(glob)?;
+    if !root.join(RUN_ARTIFACT_DIR).is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .args(["ls-files", "--cached", "--others"]);
+    cmd.arg("--").arg(glob);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("tools.list: failed to run `git ls-files`: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "tools.list: `git ls-files` exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter(|line| !is_artifact_ignore_file(line))
+        .map(str::to_string)
+        .collect())
+}
+
+/// `tools.grep(pattern, glob?)` with the phase capability applied: an explicit
+/// artifact glob searches the run artifacts only when `artifact_access` is
+/// granted; every other call keeps the ordinary exclusion.
+fn host_grep_with_access(
+    root: &Path,
+    pattern: &str,
+    glob: Option<&str>,
+    artifact_access: bool,
+) -> Result<Vec<GrepMatch>, String> {
+    match glob.filter(|g| !g.is_empty()) {
+        Some(glob_pattern) if artifact_access && is_explicit_artifact_glob(glob_pattern) => {
+            host_grep_artifacts(root, pattern, glob_pattern)
+        }
+        _ => host_grep(root, pattern, glob),
+    }
 }
 
 /// `tools.grep(pattern, glob?)`: search tracked and untracked-not-ignored files
@@ -1060,6 +1178,75 @@ fn host_grep(root: &Path, pattern: &str, glob: Option<&str>) -> Result<Vec<GrepM
     Ok(results)
 }
 
+/// `tools.grep(pattern, glob)` for an explicit artifact glob: search tracked,
+/// untracked and ignored files under `.ejaj/` with `git grep --no-index`, which
+/// reads the working tree directly and therefore sees artifacts the index and
+/// the ignore rules hide. The glob and the pattern are validated before Git
+/// runs, an absent artifact directory is an empty result, and the ordinary
+/// match-count and per-line caps still apply.
+fn host_grep_artifacts(root: &Path, pattern: &str, glob: &str) -> Result<Vec<GrepMatch>, String> {
+    if pattern.is_empty() {
+        return Err("tools.grep: `pattern` must not be empty".to_string());
+    }
+    validate_glob(glob)?;
+    if !root.join(RUN_ARTIFACT_DIR).is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root).args([
+        "grep",
+        "--no-index",
+        "-n",
+        "-z",
+        "-I",
+        "--no-color",
+        "-e",
+        pattern,
+    ]);
+    cmd.arg("--").arg(glob);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("tools.grep: failed to run `git grep`: {e}"))?;
+
+    match output.status.code() {
+        Some(0) => {}
+        // `git grep` exits 1 when no lines matched.
+        Some(1) => return Ok(Vec::new()),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "tools.grep: `git grep` exited with {}: {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut results = Vec::new();
+    for line in stdout.lines() {
+        // Stop materializing records as soon as the cap is reached: the
+        // remaining output is never parsed and no further `GrepMatch` is built.
+        if results.len() >= GREP_MATCH_LIMIT {
+            break;
+        }
+        if let Some((path, rest)) = line.split_once('\0')
+            && let Some((line_no, text)) = rest.split_once('\0')
+            && let Ok(parsed_line) = line_no.parse::<usize>()
+            && !is_artifact_ignore_file(path)
+        {
+            results.push(GrepMatch {
+                path: path.to_string(),
+                line: parsed_line,
+                text: cap_grep_line(text, GREP_LINE_MAX_BYTES),
+            });
+        }
+    }
+    Ok(results)
+}
+
 /// Retain at most `limit` UTF-8 bytes of one matched line, stopping at a
 /// character boundary, and append the exact additive omission marker when the
 /// source line is longer. The marker is not part of the retained-content cap.
@@ -1113,6 +1300,9 @@ fn git_stdout(root: &Path, args: &[&str]) -> Result<String, String> {
 fn is_run_artifact(path: &str) -> bool {
     path == ".ejaj" || path.starts_with(".ejaj/")
 }
+
+/// The run-artifact directory, as it appears at the repository root.
+const RUN_ARTIFACT_DIR: &str = ".ejaj";
 
 /// The pathspec that keeps every `.ejaj/` run artifact out of discovery and
 /// diff output.
@@ -2147,6 +2337,114 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The per-phase capability table: Phase::Diagnose alone is granted the
+    /// non-writable artifact-access flag, Phase::Code alone is writable, and
+    /// both flags survive re-rooting and the both-directions test builder.
+    #[test]
+    fn when_checking_capabilities_given_each_phase_then_only_diagnostic_allows_artifact_access() {
+        let root = scratch_dir("capability-table");
+        let re_rooted = root.join("re-rooted");
+
+        let table = [
+            (Phase::Plan, false, false),
+            (Phase::Spec, false, false),
+            (Phase::Tickets, false, false),
+            (Phase::Triage, false, false),
+            (Phase::Code, true, false),
+            (Phase::Review, false, false),
+            (Phase::Summary, false, false),
+            (Phase::Diagnose, false, true),
+        ];
+        for (phase, writable, artifact_access) in table {
+            let caps = Capabilities::for_phase(phase);
+            assert_eq!(caps.writable, writable, "writable for phase {phase:?}");
+            assert_eq!(
+                caps.artifact_access, artifact_access,
+                "artifact_access for phase {phase:?}"
+            );
+        }
+
+        // The plain constructors never grant artifact access.
+        let read_only = Capabilities::read_only(&root);
+        assert!(!read_only.writable, "read_only must not be writable");
+        assert!(
+            !read_only.artifact_access,
+            "read_only must not grant artifact access"
+        );
+        let read_write = Capabilities::read_write(&root);
+        assert!(read_write.writable, "read_write must be writable");
+        assert!(
+            !read_write.artifact_access,
+            "read_write must not grant artifact access"
+        );
+
+        // Re-rooting preserves both flags.
+        let diagnostic = Capabilities::for_phase(Phase::Diagnose).with_root(&re_rooted);
+        assert!(!diagnostic.writable, "the diagnostic phase is not writable");
+        assert!(
+            diagnostic.artifact_access,
+            "the diagnostic phase reads artifacts"
+        );
+        assert_eq!(diagnostic.root, re_rooted);
+
+        let code = Capabilities::for_phase(Phase::Code).with_root(&re_rooted);
+        assert!(code.writable, "the code phase is writable");
+        assert!(
+            !code.artifact_access,
+            "the code phase does not read artifacts"
+        );
+        assert_eq!(code.root, re_rooted);
+
+        let enabled = Capabilities::read_only(&root)
+            .with_artifact_access(true)
+            .with_root(&re_rooted);
+        assert!(
+            !enabled.writable,
+            "enabling artifact access changed write access"
+        );
+        assert!(
+            enabled.artifact_access,
+            "the enabled flag was lost on re-root"
+        );
+        assert_eq!(enabled.root, re_rooted);
+
+        // The builder sets the flag to exactly the requested value, both ways,
+        // on read-only and read-write capabilities, leaving writable/root alone.
+        let read_only_on = Capabilities::read_only(&root).with_artifact_access(true);
+        assert!(
+            read_only_on.artifact_access,
+            "read_only builder did not enable"
+        );
+        assert!(!read_only_on.writable, "the builder changed writable");
+        assert_eq!(read_only_on.root, root, "the builder changed the root");
+
+        let read_only_off = read_only_on.with_artifact_access(false);
+        assert!(
+            !read_only_off.artifact_access,
+            "read_only builder did not disable"
+        );
+        assert!(!read_only_off.writable, "the builder changed writable");
+        assert_eq!(read_only_off.root, root, "the builder changed the root");
+
+        let read_write_on = Capabilities::read_write(&root).with_artifact_access(true);
+        assert!(
+            read_write_on.artifact_access,
+            "read_write builder did not enable"
+        );
+        assert!(read_write_on.writable, "the builder changed writable");
+        assert_eq!(read_write_on.root, root, "the builder changed the root");
+
+        let read_write_off = read_write_on.with_artifact_access(false);
+        assert!(
+            !read_write_off.artifact_access,
+            "read_write builder did not disable"
+        );
+        assert!(read_write_off.writable, "the builder changed writable");
+        assert_eq!(read_write_off.root, root, "the builder changed the root");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3194,6 +3492,179 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Regression at the empty and minimum boundaries: artifact access widens
+    /// only the explicit artifact globs. With no glob and with the minimum
+    /// ordinary `*.md` glob, listing and search still hide every run artifact,
+    /// the change set still carries only ordinary tracked and untracked
+    /// changes, and a read-only capability keeps the pre-existing exclusion for
+    /// every explicit `.ejaj` glob.
+    #[test]
+    fn when_discovering_files_given_ordinary_or_omitted_glob_then_still_omits_artifacts() {
+        let dir = scratch_dir("artifact-access-no-widening");
+        init_git_repo(&dir);
+        fs::write(dir.join(".gitignore"), ".ejaj/\n").unwrap();
+        fs::write(dir.join("tracked.md"), "findme in tracked ordinary\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(
+            dir.join("tracked.md"),
+            "findme in tracked ordinary\nordinary change\n",
+        )
+        .unwrap();
+        fs::write(dir.join("notes.md"), "# findme in untracked ordinary\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run/tools-output")).unwrap();
+        fs::write(
+            dir.join(".ejaj/run/handoff.md"),
+            "findme in artifact handoff\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".ejaj/run/tools-output/step-1-call-1.log"),
+            "findme in artifact spill\n",
+        )
+        .unwrap();
+
+        let engine = QuickJsEngine::new();
+        let enabled = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        let listed_all = engine
+            .run("return tools.list().sort();", &enabled)
+            .expect("tools.list with no glob should succeed");
+        assert_eq!(listed_all, r#"[".gitignore","notes.md","tracked.md"]"#);
+
+        let listed_md = engine
+            .run(r#"return tools.list("*.md").sort();"#, &enabled)
+            .expect("tools.list with an ordinary glob should succeed");
+        assert_eq!(listed_md, r#"["notes.md","tracked.md"]"#);
+
+        let expected_matches = serde_json::json!([
+            { "path": "notes.md", "line": 1, "text": "# findme in untracked ordinary" },
+            { "path": "tracked.md", "line": 1, "text": "findme in tracked ordinary" },
+        ]);
+        for code in [
+            r#"return tools.grep("findme");"#,
+            r#"return tools.grep("findme", "*.md");"#,
+        ] {
+            let found = engine
+                .run(code, &enabled)
+                .expect("tools.grep should succeed");
+            let parsed: serde_json::Value = serde_json::from_str(&found).unwrap();
+            assert_eq!(
+                parsed, expected_matches,
+                "artifact access widened `{code}`: {found}"
+            );
+        }
+
+        let diff = engine
+            .run("return tools.diff();", &enabled)
+            .expect("tools.diff should succeed");
+        assert!(
+            diff.contains("tracked.md") && diff.contains("+ordinary change"),
+            "the ordinary tracked change is missing: {diff}"
+        );
+        assert!(
+            diff.contains("notes.md") && diff.contains("+# findme in untracked ordinary"),
+            "the ordinary untracked file is missing: {diff}"
+        );
+        for artifact in [
+            ".ejaj",
+            "handoff.md",
+            "artifact handoff",
+            "step-1-call-1.log",
+            "artifact spill",
+        ] {
+            assert!(
+                !diff.contains(artifact),
+                "artifact access leaked `{artifact}` into tools.diff: {diff}"
+            );
+        }
+
+        let read_only = Capabilities::read_only(&dir);
+        for glob in [
+            ".ejaj",
+            ".ejaj/**",
+            ".ejaj/*",
+            ".ejaj/**/*.md",
+            ".ejaj/**/*.log",
+        ] {
+            let listed = engine
+                .run(&format!("return tools.list({glob:?});"), &read_only)
+                .expect("listing with an explicit artifact glob should succeed");
+            assert_eq!(
+                listed, "[]",
+                "read-only tools.list({glob:?}) revealed artifacts"
+            );
+
+            let found = engine
+                .run(
+                    &format!(r#"return tools.grep("findme", {glob:?});"#),
+                    &read_only,
+                )
+                .expect("searching with an explicit artifact glob should succeed");
+            assert_eq!(
+                found, "[]",
+                "read-only tools.grep(findme, {glob:?}) revealed artifacts"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Unauthorized/forbidden boundary: the diagnostic phase exposes exactly the
+    /// four read-only bindings, so the writable ones do not exist at all and no
+    /// file is changed by the attempt.
+    #[test]
+    fn when_inspecting_repository_given_diagnostic_phase_then_exposes_only_read_only_bindings() {
+        let dir = scratch_dir("diagnose-readonly");
+        fs::write(dir.join("note.txt"), "original").unwrap();
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::for_phase(Phase::Diagnose).with_root(&dir);
+
+        assert!(!caps.writable, "the diagnostic phase must be read-only");
+        assert!(
+            caps.artifact_access,
+            "the diagnostic phase must carry artifact access"
+        );
+
+        let keys = engine
+            .run("return Object.keys(tools).sort();", &caps)
+            .expect("the keys query should succeed");
+        assert_eq!(keys, r#"["diff","grep","list","read"]"#);
+
+        let inspection = engine
+            .run(r#"return tools.read("note.txt");"#, &caps)
+            .expect("tools.read stays available");
+        assert_eq!(inspection, "original");
+
+        for code in [
+            r#"tools.write("note.txt", "mutated");"#,
+            r#"tools.replace("note.txt", "original", "mutated");"#,
+        ] {
+            let error = engine
+                .run(code, &caps)
+                .expect_err("a writable binding must be refused in the diagnostic phase");
+            assert!(
+                error.starts_with("[ERROR: execute_script failed]"),
+                "unexpected error shape: {error}"
+            );
+            assert!(
+                error.contains("not a function"),
+                "the binding must not exist at all: {error}"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("note.txt")).unwrap(),
+                "original"
+            );
+            let inspection = engine
+                .run(r#"return tools.read("note.txt");"#, &caps)
+                .expect("tools.read stays available after the refused mutation");
+            assert_eq!(inspection, "original");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Unauthorized/forbidden boundary: a read that leaves the project root is
     /// still rejected, while the in-root spill read above stays direct.
     #[test]
@@ -3278,6 +3749,400 @@ mod tests {
                 { "path": "b.md", "line": 1, "text": "# findme in docs" },
                 { "path": "notes.txt", "line": 1, "text": "findme in notes" },
             ])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A scratch repository whose root ignore rules hide `.ejaj/`, holding a
+    /// tracked artifact beside untracked artifacts and an ordinary tracked file.
+    fn artifact_repo(label: &str, tracked: &str, ignored: &str, untracked: &str) -> PathBuf {
+        let dir = scratch_dir(label);
+        init_git_repo(&dir);
+        fs::write(dir.join(".gitignore"), ".ejaj/\n").unwrap();
+        fs::write(dir.join("ordinary.md"), "findme in ordinary\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run")).unwrap();
+        fs::write(dir.join(".ejaj/run/tracked.md"), tracked).unwrap();
+        fs::write(dir.join(".ejaj/run/ignored.md"), ignored).unwrap();
+        fs::write(dir.join(".ejaj/run/untracked.md"), untracked).unwrap();
+        run_git(&dir, &["add", ".gitignore", "ordinary.md"]);
+        run_git(&dir, &["add", "-f", ".ejaj/run/tracked.md"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        dir
+    }
+
+    /// Core entry-point behavior: explicit artifact globs reveal tracked,
+    /// untracked and root-ignored run artifacts while ordinary files stay
+    /// hidden, and discovery leaves the repository byte-for-byte unchanged.
+    #[test]
+    fn when_listing_files_given_explicit_artifact_glob_then_returns_ignored_and_untracked_artifacts()
+     {
+        let dir = artifact_repo(
+            "artifact-list",
+            "findme tracked one\nfindme tracked two\n",
+            "findme ignored\n",
+            "findme untracked\n",
+        );
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        let before_state = repo_state(&dir);
+        let before_tracked = fs::read_to_string(dir.join(".ejaj/run/tracked.md")).unwrap();
+        let before_ignored = fs::read_to_string(dir.join(".ejaj/run/ignored.md")).unwrap();
+        let before_untracked = fs::read_to_string(dir.join(".ejaj/run/untracked.md")).unwrap();
+        let before_ordinary = fs::read_to_string(dir.join("ordinary.md")).unwrap();
+
+        let expected =
+            r#"[".ejaj/run/ignored.md",".ejaj/run/tracked.md",".ejaj/run/untracked.md"]"#;
+        for glob in [".ejaj/**", ".ejaj", "./.ejaj/**"] {
+            let code = format!("return tools.list({glob:?}).sort();");
+            let listed = engine
+                .run(&code, &caps)
+                .unwrap_or_else(|e| panic!("tools.list({glob:?}) should succeed: {e}"));
+            assert_eq!(
+                listed, expected,
+                "tools.list({glob:?}) must reveal every artifact"
+            );
+            assert!(
+                !listed.contains("ordinary.md"),
+                "an ordinary file leaked into tools.list({glob:?}): {listed}"
+            );
+        }
+
+        let narrowed = engine
+            .run(r#"return tools.list(".ejaj/**/*.md").sort();"#, &caps)
+            .expect("the narrowed artifact glob should succeed");
+        assert_eq!(
+            narrowed, expected,
+            "only `.md` artifacts are listed: {narrowed}"
+        );
+
+        assert_eq!(
+            repo_state(&dir),
+            before_state,
+            "listing artifact globs changed the repository status"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".ejaj/run/tracked.md")).unwrap(),
+            before_tracked,
+            "listing rewrote the tracked artifact"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".ejaj/run/ignored.md")).unwrap(),
+            before_ignored,
+            "listing rewrote the ignored artifact"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".ejaj/run/untracked.md")).unwrap(),
+            before_untracked,
+            "listing rewrote the untracked artifact"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("ordinary.md")).unwrap(),
+            before_ordinary,
+            "listing rewrote an ordinary file"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Core entry-point behavior: an explicit artifact glob searches tracked,
+    /// untracked and root-ignored artifacts in Git order with 1-based line
+    /// numbers, keeps the match and line caps, and never returns ordinary
+    /// files or errors on no matches.
+    #[test]
+    fn when_searching_files_given_explicit_artifact_glob_then_returns_ignored_and_untracked_matches()
+     {
+        let dir = artifact_repo(
+            "artifact-grep",
+            "first line\nfindme tracked one\nfindme tracked two\n",
+            "findme ignored\n",
+            "findme untracked\n",
+        );
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        let found = engine
+            .run(r#"return tools.grep("findme", ".ejaj/**");"#, &caps)
+            .expect("an explicit artifact glob search should succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&found).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                { "path": ".ejaj/run/ignored.md", "line": 1, "text": "findme ignored" },
+                { "path": ".ejaj/run/tracked.md", "line": 2, "text": "findme tracked one" },
+                { "path": ".ejaj/run/tracked.md", "line": 3, "text": "findme tracked two" },
+                { "path": ".ejaj/run/untracked.md", "line": 1, "text": "findme untracked" },
+            ]),
+            "every artifact line is returned with its 1-based line number: {found}"
+        );
+        assert!(
+            !found.contains("ordinary.md"),
+            "an ordinary file matched the artifact search: {found}"
+        );
+
+        let no_matches = engine
+            .run(
+                r#"return tools.grep("definitely-not-present", ".ejaj/**");"#,
+                &caps,
+            )
+            .expect("a no-match artifact search is an empty array");
+        assert_eq!(no_matches, "[]");
+
+        // Maximum-limit fixture: more matching lines than the public cap.
+        let limit_dir = scratch_dir("artifact-grep-limit");
+        init_git_repo(&limit_dir);
+        fs::write(limit_dir.join(".gitignore"), ".ejaj/\n").unwrap();
+        fs::create_dir_all(limit_dir.join(".ejaj/run")).unwrap();
+        let total = GREP_MATCH_LIMIT + 1;
+        let body: String = (1..=total)
+            .map(|line| format!("artifact needle {line}\n"))
+            .collect();
+        fs::write(limit_dir.join(".ejaj/run/many.md"), body).unwrap();
+        let limit_caps = Capabilities::read_only(&limit_dir).with_artifact_access(true);
+        let limited = engine
+            .run(
+                r#"
+                const matches = tools.grep("artifact needle", ".ejaj/**");
+                const last = matches[matches.length - 1];
+                return {
+                    count: matches.length,
+                    firstPath: matches[0].path,
+                    firstLine: matches[0].line,
+                    firstText: matches[0].text,
+                    lastLine: last.line,
+                    lastText: last.text,
+                    beyondCap: matches.filter((match) => match.line === 1001).length,
+                };
+                "#,
+                &limit_caps,
+            )
+            .expect("tools.grep over the cap should succeed");
+        let limited: serde_json::Value = serde_json::from_str(&limited).unwrap();
+        assert_eq!(limited["count"], serde_json::json!(GREP_MATCH_LIMIT));
+        assert_eq!(limited["firstPath"], serde_json::json!(".ejaj/run/many.md"));
+        assert_eq!(limited["firstLine"], serde_json::json!(1));
+        assert_eq!(limited["firstText"], serde_json::json!("artifact needle 1"));
+        assert_eq!(limited["lastLine"], serde_json::json!(1_000));
+        assert_eq!(
+            limited["lastText"],
+            serde_json::json!("artifact needle 1000")
+        );
+        assert_eq!(limited["beyondCap"], serde_json::json!(0));
+
+        // UTF-8 boundary fixture: a matched line over the per-line cap.
+        let long_dir = scratch_dir("artifact-grep-line-cap");
+        init_git_repo(&long_dir);
+        fs::write(long_dir.join(".gitignore"), ".ejaj/\n").unwrap();
+        fs::create_dir_all(long_dir.join(".ejaj/run")).unwrap();
+        let prefix = format!("needle {}", "b".repeat(1_992));
+        let long_line = format!("{prefix}€{}", "c".repeat(100));
+        assert_eq!(long_line.len(), 2_102);
+        fs::write(long_dir.join(".ejaj/run/long.md"), format!("{long_line}\n")).unwrap();
+        let long_caps = Capabilities::read_only(&long_dir).with_artifact_access(true);
+        let capped = engine
+            .run(
+                r#"return tools.grep("needle", ".ejaj/run/long.md");"#,
+                &long_caps,
+            )
+            .expect("a long artifact line search should succeed");
+        let capped: serde_json::Value = serde_json::from_str(&capped).unwrap();
+        let expected_text = format!("{prefix}... [line truncated to 2000 bytes; +103 bytes]");
+        assert_eq!(
+            capped,
+            serde_json::json!([
+                { "path": ".ejaj/run/long.md", "line": 1, "text": expected_text },
+            ]),
+            "an over-limit artifact line keeps the ordinary truncation marker: {capped}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&limit_dir);
+        let _ = fs::remove_dir_all(&long_dir);
+    }
+
+    /// Contract/invariant: the artifact directory's own ignore file never
+    /// appears in an artifact listing or search, even though its contents match
+    /// the pattern, while every other artifact at every depth is revealed.
+    #[test]
+    fn when_discovering_files_given_artifact_ignore_file_then_filters_it_from_listing_and_search() {
+        let dir = scratch_dir("artifact-ignore-file");
+        init_git_repo(&dir);
+        fs::write(dir.join(".gitignore"), ".ejaj/\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run")).unwrap();
+        fs::create_dir_all(dir.join(".ejaj/deep/nested")).unwrap();
+        fs::write(
+            dir.join(".ejaj/.gitignore"),
+            "findme inside the artifact ignore file\n",
+        )
+        .unwrap();
+        fs::write(dir.join(".ejaj/top.md"), "findme top\n").unwrap();
+        fs::write(dir.join(".ejaj/run/a.md"), "findme alpha\n").unwrap();
+        fs::write(dir.join(".ejaj/deep/nested/b.md"), "findme beta\n").unwrap();
+        run_git(&dir, &["add", ".gitignore"]);
+        run_git(&dir, &["add", "-f", ".ejaj/run/a.md"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        let expected_listing = r#"[".ejaj/deep/nested/b.md",".ejaj/run/a.md",".ejaj/top.md"]"#;
+        for glob in [".ejaj/**", "./.ejaj/**"] {
+            let code = format!("return tools.list({glob:?}).sort();");
+            let listed = engine
+                .run(&code, &caps)
+                .unwrap_or_else(|e| panic!("tools.list({glob:?}) should succeed: {e}"));
+            assert_eq!(
+                listed, expected_listing,
+                "the artifact ignore file leaked into tools.list({glob:?}): {listed}"
+            );
+            assert!(
+                !listed.contains(".gitignore"),
+                "the artifact ignore file was listed: {listed}"
+            );
+        }
+
+        let expected_search = serde_json::json!([
+            { "path": ".ejaj/deep/nested/b.md", "line": 1, "text": "findme beta" },
+            { "path": ".ejaj/run/a.md", "line": 1, "text": "findme alpha" },
+            { "path": ".ejaj/top.md", "line": 1, "text": "findme top" },
+        ]);
+        for glob in [".ejaj/**", "./.ejaj/**"] {
+            let code = format!("return tools.grep(\"findme\", {glob:?});");
+            let found = engine
+                .run(&code, &caps)
+                .unwrap_or_else(|e| panic!("tools.grep({glob:?}) should succeed: {e}"));
+            let parsed: serde_json::Value = serde_json::from_str(&found).unwrap();
+            assert_eq!(
+                parsed, expected_search,
+                "the artifact ignore file matched tools.grep({glob:?}): {found}"
+            );
+            assert!(
+                !found.contains(".ejaj/.gitignore"),
+                "the artifact ignore file produced a grep record: {found}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Empty/zero boundary: a repository with no `.ejaj/` directory yields an
+    /// empty array from both artifact discovery bindings rather than an error.
+    #[test]
+    fn when_discovering_files_given_missing_artifact_directory_then_returns_empty_results() {
+        let dir = scratch_dir("artifact-missing-dir");
+        init_git_repo(&dir);
+        fs::write(dir.join("ordinary.md"), "findme in ordinary\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        for glob in [".ejaj/**", ".ejaj", "./.ejaj/**"] {
+            let code = format!("return tools.list({glob:?});");
+            let listed = engine
+                .run(&code, &caps)
+                .unwrap_or_else(|e| panic!("tools.list({glob:?}) should succeed: {e}"));
+            assert_eq!(
+                listed, "[]",
+                "an absent artifact directory lists nothing for {glob:?}"
+            );
+        }
+
+        for glob in [".ejaj/**", "./.ejaj/**"] {
+            let code = format!("return tools.grep(\"findme\", {glob:?});");
+            let found = engine
+                .run(&code, &caps)
+                .unwrap_or_else(|e| panic!("tools.grep({glob:?}) should succeed: {e}"));
+            assert_eq!(
+                found, "[]",
+                "an absent artifact directory matches nothing for {glob:?}"
+            );
+        }
+
+        assert!(
+            !dir.join(".ejaj").exists(),
+            "discovery created the absent artifact directory"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Malformed/invalid boundary: traversal and absolute artifact globs keep
+    /// their established wordings before Git runs or the absent-directory
+    /// shortcut applies, and an empty pattern is rejected before glob
+    /// validation on the search path.
+    #[test]
+    fn when_discovering_files_given_invalid_artifact_glob_then_rejects_before_searching() {
+        let dir = scratch_dir("artifact-invalid-glob");
+        init_git_repo(&dir);
+        fs::write(dir.join("ordinary.md"), "findme in ordinary\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        assert!(
+            !dir.join(".ejaj").exists(),
+            "the fixture must not have an artifact directory"
+        );
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        let list_traversal = engine
+            .run(r#"return tools.list("../.ejaj/**");"#, &caps)
+            .expect_err("a parent-traversal artifact glob must be rejected");
+        assert!(
+            list_traversal.contains("may not reference parent or root directories"),
+            "the listing traversal error keeps its wording: {list_traversal}"
+        );
+
+        let grep_traversal = engine
+            .run(r#"return tools.grep("findme", "../.ejaj/**");"#, &caps)
+            .expect_err("a parent-traversal artifact glob must be rejected");
+        assert!(
+            grep_traversal.contains("may not reference parent or root directories"),
+            "the search traversal error keeps its wording: {grep_traversal}"
+        );
+
+        let list_absolute = engine
+            .run(r#"return tools.list("/.ejaj/**");"#, &caps)
+            .expect_err("an absolute artifact glob must be rejected");
+        assert!(
+            list_absolute.contains("must be relative to the project root"),
+            "the listing absolute error keeps its wording: {list_absolute}"
+        );
+
+        let grep_absolute = engine
+            .run(r#"return tools.grep("findme", "/.ejaj/**");"#, &caps)
+            .expect_err("an absolute artifact glob must be rejected");
+        assert!(
+            grep_absolute.contains("must be relative to the project root"),
+            "the search absolute error keeps its wording: {grep_absolute}"
+        );
+
+        let empty_explicit = engine
+            .run(r#"return tools.grep("", ".ejaj/**");"#, &caps)
+            .expect_err("an empty pattern must stay an error");
+        assert!(
+            empty_explicit.contains("`pattern` must not be empty"),
+            "the empty-pattern error keeps its wording: {empty_explicit}"
+        );
+
+        let empty_before_glob = engine
+            .run(r#"return tools.grep("", "../.ejaj/**");"#, &caps)
+            .expect_err("an empty pattern must stay an error");
+        assert!(
+            empty_before_glob.contains("`pattern` must not be empty"),
+            "the empty-pattern error precedes glob validation: {empty_before_glob}"
+        );
+        assert!(
+            !empty_before_glob.contains("may not reference parent or root directories"),
+            "the glob wording must not replace the empty-pattern wording: {empty_before_glob}"
+        );
+
+        assert!(
+            !dir.join(".ejaj").exists(),
+            "rejected discovery created the absent artifact directory"
         );
 
         let _ = fs::remove_dir_all(&dir);
