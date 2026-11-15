@@ -18,6 +18,7 @@ use ejaj::plan_document::Plan;
 use ejaj::specification::Specification;
 use ejaj::tickets::TicketSet;
 use ejaj::tools::Phase;
+use ejaj::triage::TriageState;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -266,6 +267,90 @@ fn when_running_given_recorded_hybrid_pipeline_then_preserves_giga_mid_and_smoll
         body.contains("## 1-verify-command-output"),
         "the summary request must carry the queue report: {body}"
     );
+}
+
+#[test]
+fn when_repairing_tickets_given_hybrid_mode_then_routes_repair_to_tickets_provider() {
+    let repaired = common::repaired_ticket_set();
+    let (config, transport) = common::scripted_hybrid_repair_pipeline(
+        common::multi_ticket_set(),
+        common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+        repaired.clone(),
+        common::TriageScript::AllReady,
+    );
+
+    let dir = scratch_dir();
+    let repository = common::TempRepo::at(dir.clone());
+    repository.commit_baseline();
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &dir);
+    repository.keep();
+    assert!(
+        matches!(step, Step::Complete),
+        "the authorized repaired set must complete: {step:?}"
+    );
+
+    let requests = transport.requests.lock().unwrap().clone();
+    let urls = transport.urls_called.lock().unwrap().clone();
+    let repairs: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.to_string().contains(common::REPAIR_MARKER))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(repairs.len(), 1, "exactly one repair pass runs");
+    assert_eq!(
+        urls[repairs[0]],
+        common::test_giga_url(),
+        "the repair pass must use the tickets phase's giga provider"
+    );
+    assert_ne!(
+        urls[repairs[0]],
+        common::test_url(),
+        "the repair pass must not route through the code provider"
+    );
+
+    // The follow-up audit stays on the triage phase's provider, and every code
+    // request after the repair still runs on the mid provider.
+    let triages: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.to_string().contains(common::TRIAGE_MARKER))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        triages.len(),
+        2,
+        "the initial audit and one follow-up audit"
+    );
+    assert!(
+        triages[1] > repairs[0],
+        "the follow-up audit must run after the repair"
+    );
+    assert_eq!(urls[triages[1]], common::test_giga_url());
+    let code_indices: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.to_string().contains(common::CODE_MARKER))
+        .map(|(index, _)| index)
+        .collect();
+    assert!(!code_indices.is_empty(), "the repaired ticket must run");
+    for index in code_indices {
+        assert_eq!(
+            urls[index],
+            common::test_url(),
+            "the code phase must stay on the mid provider"
+        );
+    }
+
+    let status: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("tickets/queue-status.json"))
+            .expect("the queue status is written"),
+    )
+    .expect("the queue status is JSON");
+    assert_eq!(status["1-repaired-verify-command-output"], "completed");
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Edge-case table: every hybrid phase has exactly one established endpoint,

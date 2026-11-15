@@ -58,6 +58,187 @@ fn scratch_dir() -> PathBuf {
 /// queue names it in its elapsed and report lines.
 const GATE_TICKET_ID: &str = "1-verify-command-output";
 
+/// The known Markdown the original one-ticket set writes for its ticket,
+/// independent of the production ticket renderer.
+const ORIGINAL_TICKET_MARKDOWN_LITERAL: &str = r#"---
+id: "1-verify-command-output"
+blocked_by: []
+blocks: []
+---
+
+# 1-verify-command-output: Verify command outputs exactly 'ejaj-e2e-ok'
+
+## Objective
+
+Ensure that running `echo ejaj-e2e-ok` produces exactly 'ejaj-e2e-ok' with no additional output.
+
+## Acceptance Criteria
+
+- [Pass] The command outputs exactly "ejaj-e2e-ok" when run
+- [Fail] The command fails if the output differs from "ejaj-e2b-ok"
+
+## Context & Boundaries
+
+**Prerequisites assumed:** The command `echo ejaj-e2e-ok` exists and is available in the environment.
+
+**Out of scope for this ticket:**
+
+- No code changes required
+- No additional features to implement
+- No error handling for missing commands
+
+## Scope of Changes
+
+- Adds verification that `echo ejaj-e2e-ok` outputs exactly 'ejaj-e2e-ok'.
+
+## Test Expectations
+
+- when_running_echo_command_given_expected_argument_then_outputs_ejaj_e2e_ok confirms `echo ejaj-e2e-ok` outputs 'ejaj-e2e-ok'.
+
+## Verification Gate
+
+The exact terminal command below must exit with code 0:
+
+```bash
+if [ "$(echo 'ejaj-e2e-ok')" != 'ejaj-e2e-ok' ]; then exit 1; fi
+```
+"#;
+
+/// The known Markdown the one-ticket repair writes, independent of the
+/// production ticket renderer.
+const REPAIRED_TICKET_MARKDOWN_LITERAL: &str = r#"---
+id: "1-repaired-verify-command-output"
+blocked_by: []
+blocks: []
+---
+
+# 1-repaired-verify-command-output: Verify the repaired command output
+
+## Objective
+
+Ensure that running `echo ejaj-e2e-ok` produces exactly 'ejaj-e2e-ok' with no additional output.
+
+## Acceptance Criteria
+
+- [Pass] The command outputs exactly "ejaj-e2e-ok" when run
+- [Fail] The command fails if the output differs from "ejaj-e2b-ok"
+
+## Context & Boundaries
+
+**Prerequisites assumed:** The command `echo ejaj-e2e-ok` exists and is available in the environment.
+
+**Out of scope for this ticket:**
+
+- No code changes required
+- No additional features to implement
+- No error handling for missing commands
+
+## Scope of Changes
+
+- Adds verification that `echo ejaj-e2e-ok` outputs exactly 'ejaj-e2e-ok'.
+
+## Test Expectations
+
+- when_running_echo_command_given_expected_argument_then_outputs_ejaj_e2e_ok confirms `echo ejaj-e2e-ok` outputs 'ejaj-e2e-ok'.
+
+## Verification Gate
+
+The exact terminal command below must exit with code 0:
+
+```bash
+if [ "$(echo 'ejaj-e2e-ok')" != 'ejaj-e2e-ok' ]; then exit 1; fi
+```
+"#;
+
+/// The known Markdown the repaired multi-ticket set writes for its first,
+/// retained ticket, independent of the production ticket renderer.
+const REPAIRED_MULTI_FIRST_TICKET_MARKDOWN_LITERAL: &str = r#"---
+id: "1-verify-command-output"
+blocked_by: []
+blocks:
+  - "2-repaired-verify-command-failure"
+---
+
+# 1-verify-command-output: Verify command outputs exactly 'ejaj-e2e-ok'
+
+## Objective
+
+Ensure that running `echo ejaj-e2e-ok` produces exactly 'ejaj-e2e-ok' with no additional output.
+
+## Acceptance Criteria
+
+- [Pass] The command outputs exactly "ejaj-e2e-ok" when run
+- [Fail] The command fails if the output differs from "ejaj-e2b-ok"
+
+## Context & Boundaries
+
+**Prerequisites assumed:** The command `echo ejaj-e2e-ok` exists and is available in the environment.
+
+**Out of scope for this ticket:**
+
+- No code changes required
+
+## Scope of Changes
+
+- Adds verification that `echo ejaj-e2e-ok` outputs exactly 'ejaj-e2e-ok'.
+
+## Test Expectations
+
+- when_running_echo_command_given_expected_argument_then_outputs_ejaj_e2e_ok confirms `echo ejaj-e2e-ok` outputs 'ejaj-e2e-ok'.
+
+## Verification Gate
+
+The exact terminal command below must exit with code 0:
+
+```bash
+if [ "$(echo 'ejaj-e2e-ok')" != 'ejaj-e2e-ok' ]; then exit 1; fi
+```
+"#;
+
+/// The known Markdown the repaired multi-ticket set writes for its second,
+/// renamed ticket, independent of the production ticket renderer.
+const REPAIRED_MULTI_SECOND_TICKET_MARKDOWN_LITERAL: &str = r#"---
+id: "2-repaired-verify-command-failure"
+blocked_by:
+  - "1-verify-command-output"
+blocks: []
+---
+
+# 2-repaired-verify-command-failure: Verify the repaired command failure boundary
+
+## Objective
+
+Confirm the verification gate fails loudly when the command output is wrong.
+
+## Acceptance Criteria
+
+- [Pass] A mismatched output fails the gate
+
+## Context & Boundaries
+
+**Prerequisites assumed:** The first verification ticket completed.
+
+**Out of scope for this ticket:**
+
+- No repository file edits
+
+## Scope of Changes
+
+- Adds the failure-boundary verification.
+
+## Test Expectations
+
+- when_checking_command_given_wrong_output_then_fails_the_gate confirms the gate rejects a wrong output.
+
+## Verification Gate
+
+The exact terminal command below must exit with code 0:
+
+```bash
+if [ "$(echo 'ejaj-e2e-ok')" != 'ejaj-e2e-ok' ]; then exit 1; fi
+```
+"#;
+
 /// The ids of the tickets produced by the scripted pipeline.
 fn recorded_ticket_ids() -> Vec<String> {
     vec![GATE_TICKET_ID.to_string()]
@@ -1847,6 +2028,76 @@ fn multi_triage_run(
     (step, dir, transport)
 }
 
+/// The positions of every triage request the run made: the initial audit and,
+/// after an eligible repair, exactly one follow-up audit.
+fn triage_request_indices(transport: &common::ScriptedTransport) -> Vec<usize> {
+    transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.to_string().contains(common::TRIAGE_MARKER))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The positions of every tickets repair request the run made.
+fn repair_request_indices(transport: &common::ScriptedTransport) -> Vec<usize> {
+    transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.to_string().contains(common::REPAIR_MARKER))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// One scripted repair-capable run over a caller-chosen original set, prepared
+/// before the pipeline touches the scratch directory.
+fn repair_run_prepared(
+    tickets: TicketSet,
+    triage: common::TriageScript,
+    repaired: TicketSet,
+    followup_triage: common::TriageScript,
+    prepare: impl FnOnce(&Path),
+) -> (Step, PathBuf, Arc<common::ScriptedTransport>) {
+    let (config, transport) =
+        common::scripted_repair_pipeline(tickets, triage, repaired, followup_triage);
+    let dir = scratch_dir();
+    fs::create_dir_all(&dir).expect("the scratch directory is creatable");
+    let repository = common::TempRepo::at(dir.clone());
+    prepare(&dir);
+    repository.commit_baseline();
+
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &dir);
+    repository.keep();
+    (step, dir, transport)
+}
+
+/// One scripted repair-capable run over the one-ticket fixture.
+fn repair_run(
+    triage: common::TriageScript,
+    repaired: TicketSet,
+    followup_triage: common::TriageScript,
+) -> (Step, PathBuf, Arc<common::ScriptedTransport>) {
+    repair_run_prepared(
+        {
+            let value: serde_json::Value = serde_json::from_str(common::harmless_tickets_json())
+                .expect("the ticket fixture is JSON");
+            serde_json::from_value(value["tickets"].clone())
+                .expect("the ticket fixture carries a ticket set")
+        },
+        triage,
+        repaired,
+        followup_triage,
+        |_| {},
+    )
+}
+
 /// The triage report artifact, read back or reported loudly.
 fn triage_artifact(dir: &Path) -> String {
     fs::read_to_string(dir.join("ticket-triage.md"))
@@ -1974,6 +2225,714 @@ fn when_triaging_tickets_given_all_ready_then_writes_report_and_starts_queue() {
 }
 
 #[test]
+fn when_repairing_tickets_given_one_ready_human_finding_then_retriages_and_queues_repaired_set() {
+    let repaired = common::repaired_ticket_set();
+    let repaired_id = "1-repaired-verify-command-output";
+    let (step, dir, transport) = repair_run(
+        common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+        repaired.clone(),
+        common::TriageScript::AllReady,
+    );
+
+    assert!(
+        matches!(step, Step::Complete),
+        "the follow-up-authorized repaired set must run to completion: {step:?}"
+    );
+
+    // One repair between the initial audit and exactly one follow-up audit.
+    let repairs = repair_request_indices(&transport);
+    let triages = triage_request_indices(&transport);
+    assert_eq!(repairs.len(), 1, "exactly one repair pass may run");
+    assert_eq!(
+        triages.len(),
+        2,
+        "the initial report and exactly one follow-up audit must run"
+    );
+    assert!(
+        triages[0] < repairs[0] && repairs[0] < triages[1],
+        "the repair must run after the initial audit and before the follow-up audit:          triages={triages:?} repairs={repairs:?}"
+    );
+
+    // The follow-up audit and the queue both see only the repaired set.
+    let followup_request = transport.requests.lock().unwrap()[triages[1]].to_string();
+    assert!(
+        followup_request.contains(repaired_id),
+        "the follow-up audit must classify the repaired ticket: {followup_request}"
+    );
+    assert!(
+        !followup_request.contains(GATE_TICKET_ID),
+        "the original ticket must be gone from the follow-up audit: {followup_request}"
+    );
+
+    let status = queue_status(&dir);
+    assert_eq!(
+        status[repaired_id], "completed",
+        "the repaired ticket must be the one that ran: {status}"
+    );
+    assert!(
+        status.get(GATE_TICKET_ID).is_none(),
+        "the original ticket must never run after repair: {status}"
+    );
+
+    // The repaired artifact is the known repaired Markdown, not a value
+    // re-rendered by the production ticket renderer.
+    let repaired_path = dir.join("tickets").join(format!("{repaired_id}.md"));
+    assert_eq!(
+        fs::read_to_string(&repaired_path)
+            .unwrap_or_else(|e| common::failed("the repaired ticket artifact", &e.to_string())),
+        REPAIRED_TICKET_MARKDOWN_LITERAL
+    );
+    assert_eq!(ticket_files(&dir), vec![repaired_path]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn when_triaging_tickets_given_authorized_initial_report_then_queues_original_set_without_repair() {
+    let (step, dir, transport) = triage_run(common::TriageScript::AllReady);
+
+    assert!(
+        matches!(step, Step::Complete),
+        "an all-ready initial report must use the existing direct queue path: {step:?}"
+    );
+    assert!(
+        repair_request_indices(&transport).is_empty(),
+        "an authorizing initial report must not start a repair"
+    );
+    assert_eq!(
+        triage_request_indices(&transport),
+        vec![3],
+        "the direct path must run exactly the one initial audit"
+    );
+
+    // The original ticket is still the one that ran, and its artifact is the
+    // known original Markdown, not a value re-rendered by the production renderer.
+    let status = queue_status(&dir);
+    assert_eq!(status[GATE_TICKET_ID], "completed", "{status}");
+    assert_eq!(status.as_object().map(serde_json::Map::len), Some(1));
+    let original_path = dir.join("tickets").join(format!("{GATE_TICKET_ID}.md"));
+    assert_eq!(ticket_files(&dir), vec![original_path.clone()]);
+    assert_eq!(
+        fs::read_to_string(&original_path)
+            .unwrap_or_else(|e| common::failed("the original ticket artifact", &e.to_string())),
+        ORIGINAL_TICKET_MARKDOWN_LITERAL
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn when_initial_triage_states_vary_given_valid_report_then_repairs_only_eligible_classifications() {
+    // At least one ready-for-human and no needs-info or wontfix is the one
+    // repairable shape. Queue-authorizing-only reports keep the direct path,
+    // and any report carrying a needs-info or wontfix finding keeps the
+    // blocked-report retry, even beside ready-for-human.
+    let cases = [
+        (
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            1,
+            true,
+        ),
+        (
+            common::TriageScript::Blocked(TriageState::ReadyForHuman),
+            1,
+            true,
+        ),
+        (common::TriageScript::AllReady, 0, true),
+        (common::TriageScript::AllDone, 0, true),
+        (
+            common::TriageScript::DoneAndBlocked(TriageState::NeedsInfo),
+            0,
+            false,
+        ),
+        (
+            common::TriageScript::DoneAndBlocked(TriageState::Wontfix),
+            0,
+            false,
+        ),
+        (
+            common::TriageScript::Blocked(TriageState::NeedsInfo),
+            0,
+            false,
+        ),
+        (
+            common::TriageScript::Blocked(TriageState::Wontfix),
+            0,
+            false,
+        ),
+    ];
+    let repaired = common::repaired_ticket_set();
+    let repaired_id = "1-repaired-verify-command-output";
+
+    for (triage, expected_repairs, expected_authorizes) in cases {
+        let (step, dir, transport) = repair_run_prepared(
+            common::multi_ticket_set(),
+            triage,
+            repaired.clone(),
+            common::TriageScript::AllReady,
+            |_| {},
+        );
+
+        let repairs = repair_request_indices(&transport);
+        assert_eq!(
+            repairs.len(),
+            expected_repairs,
+            "{triage:?}: only an eligible classification set may start a repair"
+        );
+        if expected_authorizes {
+            assert!(
+                matches!(step, Step::Complete),
+                "{triage:?}: an authorized queue must complete: {step:?}"
+            );
+        } else {
+            assert!(
+                matches!(step, Step::Retry),
+                "{triage:?}: a non-authorizing report must retry: {step:?}"
+            );
+            assert_no_queue(&dir, &transport);
+        }
+
+        if expected_repairs == 1 {
+            let status = queue_status(&dir);
+            assert_eq!(status[repaired_id], "completed", "{triage:?}: {status}");
+            assert_eq!(status.as_object().map(serde_json::Map::len), Some(1));
+        } else if expected_authorizes {
+            let status = queue_status(&dir);
+            for id in [
+                "1-verify-command-output",
+                "2-verify-command-failure",
+                "3-verify-command-empty",
+            ] {
+                assert_eq!(status[id], "completed", "{triage:?}: {status}");
+            }
+            assert!(status.get(repaired_id).is_none(), "{triage:?}: {status}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn when_initial_triage_handoff_varies_given_missing_invalid_or_unrepairable_report_then_retries_without_repair()
+ {
+    let repaired = common::repaired_ticket_set();
+    let cases = [
+        (common::TriageScript::TurnEnd, "missing report"),
+        (
+            common::TriageScript::Turns(&[
+                common::HandoffReply::Malformed,
+                common::HandoffReply::Malformed,
+            ]),
+            "invalid report",
+        ),
+        (common::TriageScript::Empty, "empty report"),
+        (
+            common::TriageScript::Blocked(TriageState::NeedsInfo),
+            "needs-info report",
+        ),
+        (
+            common::TriageScript::Blocked(TriageState::Wontfix),
+            "wontfix report",
+        ),
+    ];
+
+    for (triage, label) in cases {
+        let (step, dir, transport) =
+            repair_run(triage, repaired.clone(), common::TriageScript::AllReady);
+
+        assert!(
+            matches!(step, Step::Retry),
+            "{label}: must keep the existing retry path: {step:?}"
+        );
+        assert!(
+            repair_request_indices(&transport).is_empty(),
+            "{label}: must not start a repair"
+        );
+        assert_no_queue(&dir, &transport);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn when_repair_handoff_fails_given_initial_blockers_then_retries_with_original_findings_without_replacing_tickets()
+ {
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_tickets(harmless_ticket_set())
+            .with_triage(common::TriageScript::OneBlocked(TriageState::ReadyForHuman))
+            .with_repair(common::RepairScript::TurnEnd)
+            .with_repaired_tickets(common::repaired_ticket_set())
+            .with_followup_triage(common::TriageScript::AllReady)
+            .with_repeating_handoffs(),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let dir = scratch_dir();
+    fs::create_dir_all(&dir).expect("the scratch directory is creatable");
+    let repository = common::TempRepo::at(dir.join("repo"));
+    repository.commit_baseline();
+    let artifacts = dir.join("artifacts");
+    fs::create_dir_all(&artifacts).expect("the artifact directory is creatable");
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let step = pipeline.ask(&common::harmless_plan_request(), &artifacts);
+    assert!(
+        matches!(step, Step::Retry),
+        "a repair without a handoff must return to the plan REPL: {step:?}"
+    );
+    assert_eq!(
+        repair_request_indices(&transport).len(),
+        1,
+        "the one eligible initial report buys exactly one repair attempt"
+    );
+    assert_eq!(
+        triage_request_indices(&transport).len(),
+        1,
+        "no repaired set exists to audit, so no follow-up triage may run"
+    );
+
+    // The initial report and its blocker finding survive untouched.
+    let report = triage_artifact(&artifacts);
+    assert!(
+        report.contains("- **State:** ready-for-human"),
+        "the initial report must survive: {report}"
+    );
+    assert!(
+        report.contains("needs a human decision"),
+        "the initial blocker finding must survive: {report}"
+    );
+
+    // The failed handoff rewrites no ticket artifact.
+    let expected = artifacts
+        .join("tickets")
+        .join(format!("{GATE_TICKET_ID}.md"));
+    assert_eq!(
+        ticket_files(&artifacts),
+        vec![expected.clone()],
+        "a failed handoff must leave exactly the initial ticket artifacts"
+    );
+    assert_eq!(
+        fs::read_to_string(&expected)
+            .unwrap_or_else(|e| common::failed("the initial ticket artifact", &e.to_string())),
+        ORIGINAL_TICKET_MARKDOWN_LITERAL,
+        "the initial ticket artifact must remain the original render"
+    );
+    assert_no_queue(&artifacts, &transport);
+
+    // The plan handover carries the initial blockers, not the repair failure.
+    assert!(
+        matches!(pipeline.ask("please retry", &artifacts), Step::Retry),
+        "the resumed run remains retryable"
+    );
+    let outcome = downstream_outcome(&transport);
+    assert!(
+        outcome.contains("phase: triage"),
+        "the retry guidance comes from the initial triage report: {outcome}"
+    );
+    assert!(
+        outcome.contains(&format!("{GATE_TICKET_ID} (ready-for-human):")),
+        "the retry guidance names the initial blocked ticket: {outcome}"
+    );
+    assert!(
+        outcome.contains("needs a human decision"),
+        "the retry guidance keeps the initial blocker explanation: {outcome}"
+    );
+
+    drop(repository);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The environment variable the child copy of the follow-up-blocked test sees.
+const FOLLOWUP_BLOCKED_CHILD: &str = "EJAJ_FOLLOWUP_BLOCKED_CHILD";
+
+#[test]
+fn when_followup_triage_is_blocked_given_human_finding_then_retries_once_with_followup_blockers() {
+    // The child copy performs the run for real so its production transcript can
+    // be captured at the process boundary.
+    if std::env::var_os(FOLLOWUP_BLOCKED_CHILD).is_some() {
+        let (step, dir, _transport) = repair_run(
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::repaired_ticket_set(),
+            common::TriageScript::Blocked(TriageState::NeedsInfo),
+        );
+        assert!(
+            matches!(step, Step::Retry),
+            "a blocked follow-up report must return to the plan REPL: {step:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let repaired = common::repaired_ticket_set();
+    let repaired_id = "1-repaired-verify-command-output";
+
+    for state in [TriageState::ReadyForHuman, TriageState::NeedsInfo] {
+        let transport = Arc::new(
+            common::ScriptedTransport::new()
+                .with_tickets(harmless_ticket_set())
+                .with_triage(common::TriageScript::OneBlocked(TriageState::ReadyForHuman))
+                .with_repair(common::RepairScript::Handoff)
+                .with_repaired_tickets(repaired.clone())
+                .with_followup_triage(common::TriageScript::Blocked(state))
+                .with_repeating_handoffs(),
+        );
+        let config = common::scripted_pipeline_with_transport(transport.clone());
+        let dir = scratch_dir();
+        fs::create_dir_all(&dir).expect("the scratch directory is creatable");
+        let repository = common::TempRepo::at(dir.join("repo"));
+        repository.commit_baseline();
+        let artifacts = dir.join("artifacts");
+        fs::create_dir_all(&artifacts).expect("the artifact directory is creatable");
+        let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+        let step = pipeline.ask(&common::harmless_plan_request(), &artifacts);
+        assert!(
+            matches!(step, Step::Retry),
+            "{}: a blocked follow-up report must return to the plan REPL: {step:?}",
+            state.wire()
+        );
+        assert_eq!(
+            repair_request_indices(&transport).len(),
+            1,
+            "{}: a blocked follow-up report must not start another repair",
+            state.wire()
+        );
+        assert_eq!(
+            triage_request_indices(&transport).len(),
+            2,
+            "{}: the initial audit and exactly one follow-up audit must run",
+            state.wire()
+        );
+
+        // The follow-up report replaces the initial artifact and names the
+        // repaired ticket's own blocker.
+        let report = triage_artifact(&artifacts);
+        assert!(
+            report.contains(&format!("## {repaired_id}: ")),
+            "{}: the follow-up report must replace the initial artifact: {report}",
+            state.wire()
+        );
+        assert!(
+            report.contains(&format!("- **State:** {}", state.wire())),
+            "{}: the follow-up report carries its own blocker state: {report}",
+            state.wire()
+        );
+        assert!(
+            !report.contains(&format!("## {GATE_TICKET_ID}: ")),
+            "{}: the blocked follow-up report replaced the initial report: {report}",
+            state.wire()
+        );
+        assert_no_queue(&artifacts, &transport);
+
+        // The retry guidance uses the follow-up report's blockers.
+        assert!(
+            matches!(pipeline.ask("please retry", &artifacts), Step::Retry),
+            "{}: the resumed run remains retryable",
+            state.wire()
+        );
+        let outcome = downstream_outcome(&transport);
+        assert!(
+            outcome.contains("phase: triage"),
+            "{}: the retry guidance comes from the follow-up report: {outcome}",
+            state.wire()
+        );
+        assert!(
+            outcome.contains(&format!("{repaired_id} ({}):", state.wire())),
+            "{}: the retry guidance names the follow-up blocked ticket: {outcome}",
+            state.wire()
+        );
+        assert!(
+            outcome.contains("needs a human decision"),
+            "{}: the retry guidance keeps the follow-up blocker explanation: {outcome}",
+            state.wire()
+        );
+
+        drop(repository);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The existing blocked-triage warning reaches the caller.
+    let transcript = common::captured_transcript(
+        "when_followup_triage_is_blocked_given_human_finding_then_retries_once_with_followup_blockers",
+        &[(FOLLOWUP_BLOCKED_CHILD, "1")],
+    );
+    assert!(
+        transcript.contains("[WARN] Triage did not mark every draft ticket ready-for-agent"),
+        "the existing blocked-triage warning must reach the caller: {transcript}"
+    );
+    assert!(
+        transcript.contains(repaired_id),
+        "the follow-up blocked ticket must reach the caller: {transcript}"
+    );
+    assert!(
+        transcript.contains("needs-info"),
+        "the follow-up blocker state must reach the caller: {transcript}"
+    );
+}
+
+#[test]
+fn when_followup_triage_has_no_valid_report_given_repair_was_attempted_then_retries_and_retains_initial_report()
+ {
+    let repaired = common::repaired_ticket_set();
+    let cases = [
+        (common::TriageScript::TurnEnd, "missing report"),
+        (
+            common::TriageScript::Turns(&[
+                common::HandoffReply::Malformed,
+                common::HandoffReply::Malformed,
+            ]),
+            "malformed report",
+        ),
+        (common::TriageScript::Empty, "empty report"),
+    ];
+
+    for (followup, label) in cases {
+        let (step, dir, transport) = repair_run(
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            repaired.clone(),
+            followup,
+        );
+
+        assert!(
+            matches!(step, Step::Retry),
+            "{label}: an absent follow-up report must stay retryable: {step:?}"
+        );
+        assert_eq!(
+            repair_request_indices(&transport).len(),
+            1,
+            "{label}: exactly one repair attempt may run"
+        );
+        assert!(
+            triage_request_indices(&transport).len() >= 2,
+            "{label}: the follow-up audit was attempted after the repair"
+        );
+
+        // No replacement report exists, so the initial valid report remains.
+        let report = triage_artifact(&dir);
+        assert!(
+            report.contains(&format!("## {GATE_TICKET_ID}: ")),
+            "{label}: the initial report must survive: {report}"
+        );
+        assert!(
+            report.contains("- **State:** ready-for-human"),
+            "{label}: the initial finding must survive: {report}"
+        );
+        assert!(
+            report.contains("needs a human decision"),
+            "{label}: the initial blocker explanation must survive: {report}"
+        );
+        assert_no_queue(&dir, &transport);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn when_ticket_replacement_fails_given_valid_repair_handoff_then_returns_ticket_write_failure_without_followup_or_queue()
+ {
+    let repaired = common::repaired_ticket_set();
+    let repaired_name = repaired.tickets[0].file_name();
+    let (step, dir, transport) = repair_run_prepared(
+        harmless_ticket_set(),
+        common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+        repaired.clone(),
+        common::TriageScript::AllReady,
+        |dir| {
+            fs::create_dir_all(dir.join("tickets").join(&repaired_name))
+                .expect("the repaired ticket path is plantable as a directory");
+        },
+    );
+
+    match &step {
+        Step::WriteFailed { artifact, .. } => assert_eq!(*artifact, "ticket"),
+        other => panic!("expected WriteFailed for ticket, got {other:?}"),
+    }
+    assert!(
+        dir.join("tickets").join(&repaired_name).is_dir(),
+        "the repaired ticket write must really have failed"
+    );
+    assert_eq!(
+        repair_request_indices(&transport).len(),
+        1,
+        "the valid handoff was the one repair attempt"
+    );
+    assert_eq!(
+        triage_request_indices(&transport).len(),
+        1,
+        "no follow-up triage may run on an incompletely written repaired set"
+    );
+    assert_no_queue(&dir, &transport);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn when_initial_triage_contains_human_blockers_given_needs_info_or_wontfix_then_retries_without_repair()
+ {
+    for state in [TriageState::NeedsInfo, TriageState::Wontfix] {
+        let (step, dir, transport) = repair_run(
+            common::TriageScript::Blocked(state),
+            common::repaired_ticket_set(),
+            common::TriageScript::AllReady,
+        );
+
+        assert!(
+            matches!(step, Step::Retry),
+            "{}: human blockers must return to the plan REPL: {step:?}",
+            state.wire()
+        );
+        assert!(
+            repair_request_indices(&transport).is_empty(),
+            "{}: a human blocker must not start the one repair",
+            state.wire()
+        );
+        assert_eq!(
+            triage_request_indices(&transport).len(),
+            1,
+            "{}: only the initial audit may run",
+            state.wire()
+        );
+
+        let report = triage_artifact(&dir);
+        assert!(
+            report.contains(&format!("- **State:** {}", state.wire())),
+            "{}: the initial report must survive: {report}",
+            state.wire()
+        );
+        assert!(
+            report.contains("The draft ticket is not ready for an agent"),
+            "{}: the initial blocker finding must survive: {report}",
+            state.wire()
+        );
+
+        let expected = dir.join("tickets").join(format!("{GATE_TICKET_ID}.md"));
+        assert_eq!(
+            ticket_files(&dir),
+            vec![expected.clone()],
+            "{}: no replacement ticket artifact may be written",
+            state.wire()
+        );
+        assert_eq!(
+            fs::read_to_string(&expected)
+                .unwrap_or_else(|e| common::failed("the initial ticket artifact", &e.to_string())),
+            ORIGINAL_TICKET_MARKDOWN_LITERAL,
+            "{}: the initial ticket artifact must survive",
+            state.wire()
+        );
+        assert_no_queue(&dir, &transport);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn when_repaired_ticket_set_changes_given_valid_handoff_then_replaces_markdown_artifacts_before_followup_audit()
+ {
+    let repaired = common::repaired_multi_ticket_set();
+    let (step, dir, transport) = repair_run_prepared(
+        common::multi_ticket_set(),
+        common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+        repaired.clone(),
+        common::TriageScript::AllReady,
+        |dir| {
+            fs::create_dir_all(dir.join("tickets/archive"))
+                .expect("the ticket archive directory is creatable");
+            fs::write(dir.join("tickets/notes.txt"), "keep this note\n")
+                .expect("the non-Markdown file is writable");
+            fs::write(dir.join("tickets/archive/keep.txt"), "keep this archive\n")
+                .expect("the archived non-Markdown file is writable");
+        },
+    );
+
+    assert!(
+        matches!(step, Step::Complete),
+        "the repaired set must be audited and queued: {step:?}"
+    );
+
+    // Removed and renamed ids leave no stale Markdown file: exactly the two
+    // repaired ids remain, each holding its known repaired document.
+    let expected_artifacts = [
+        (
+            "1-verify-command-output",
+            REPAIRED_MULTI_FIRST_TICKET_MARKDOWN_LITERAL,
+        ),
+        (
+            "2-repaired-verify-command-failure",
+            REPAIRED_MULTI_SECOND_TICKET_MARKDOWN_LITERAL,
+        ),
+    ];
+    let expected: Vec<PathBuf> = expected_artifacts
+        .iter()
+        .map(|(id, _)| dir.join("tickets").join(format!("{id}.md")))
+        .collect();
+    assert_eq!(ticket_files(&dir), expected);
+    for (id, markdown) in expected_artifacts {
+        let path = dir.join("tickets").join(format!("{id}.md"));
+        assert_eq!(
+            fs::read_to_string(&path)
+                .unwrap_or_else(|e| common::failed("a repaired ticket artifact", &e.to_string())),
+            markdown,
+            "{id} is not the expected repaired document"
+        );
+    }
+    assert!(
+        !dir.join("tickets/2-verify-command-failure.md").exists(),
+        "the renamed id must leave no stale file"
+    );
+    assert!(
+        !dir.join("tickets/3-verify-command-empty.md").exists(),
+        "the removed id must leave no stale file"
+    );
+
+    // Non-Markdown files and directories in the ticket directory survive.
+    assert_eq!(
+        fs::read_to_string(dir.join("tickets/notes.txt")).expect("notes.txt survives"),
+        "keep this note\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("tickets/archive/keep.txt")).expect("archive survives"),
+        "keep this archive\n"
+    );
+
+    // The one follow-up audit is handed the replacement set, not the originals.
+    let triages = triage_request_indices(&transport);
+    assert_eq!(
+        triages.len(),
+        2,
+        "the initial audit and one follow-up audit"
+    );
+    let followup = transport.requests.lock().unwrap()[triages[1]].to_string();
+    for ticket in &repaired.tickets {
+        assert!(
+            followup.contains(ticket.id.trim()),
+            "the follow-up audit must classify {}: {followup}",
+            ticket.id
+        );
+    }
+    assert!(
+        !followup.contains("3-verify-command-empty"),
+        "the removed ticket must not be audited: {followup}"
+    );
+    assert!(
+        !followup.contains("2-verify-command-failure"),
+        "the renamed-away id must not be audited: {followup}"
+    );
+
+    // The queue ran exactly the repaired set.
+    let status = queue_status(&dir);
+    assert_eq!(
+        status.as_object().map(serde_json::Map::len),
+        Some(2),
+        "{status}"
+    );
+    for ticket in &repaired.tickets {
+        assert_eq!(status[ticket.id.trim()], "completed", "{status}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn when_triaging_tickets_given_needs_info_then_blocks_entire_queue() {
     // The child copy: perform the blocked run for real and return, so the
     // pipeline's own output reaches the streams the parent below captured.
@@ -2061,13 +3020,10 @@ fn when_triaging_tickets_given_needs_info_then_blocks_entire_queue() {
 
 #[test]
 fn when_triaging_tickets_given_each_nonready_state_then_blocks_entire_queue() {
-    // The three non-agent-ready wire values are distinct, and each one blocks
-    // the whole set independently: ready-for-human, needs-info and wontfix.
-    for state in [
-        TriageState::ReadyForHuman,
-        TriageState::NeedsInfo,
-        TriageState::Wontfix,
-    ] {
+    // The two non-agent-ready wire values that cannot be repaired block the
+    // whole set independently: needs-info and wontfix. A ready-for-human
+    // finding has its own one-shot repair path and is covered there.
+    for state in [TriageState::NeedsInfo, TriageState::Wontfix] {
         let (step, dir, transport) = triage_run(common::TriageScript::Blocked(state));
 
         assert!(
@@ -2826,11 +3782,7 @@ fn when_triaging_tickets_given_done_dependency_then_preserves_original_artifacts
 #[test]
 fn when_triaging_tickets_given_each_non_authorizing_state_beside_done_and_ready_then_retries_without_execution()
  {
-    for state in [
-        TriageState::ReadyForHuman,
-        TriageState::NeedsInfo,
-        TriageState::Wontfix,
-    ] {
+    for state in [TriageState::NeedsInfo, TriageState::Wontfix] {
         let transport = Arc::new(
             common::ScriptedTransport::new()
                 .with_tickets(multi_ticket_set())

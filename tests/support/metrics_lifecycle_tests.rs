@@ -869,6 +869,139 @@ fn when_triage_report_blocks_queue_given_valid_handoff_then_records_successful_p
     );
 }
 
+/// Contract and invariant: the repair indicators stay absent when no repair is
+/// eligible, stay false from invocation through a failed handoff or a missing or
+/// blocked follow-up, and become true only when the follow-up report authorizes
+/// the repaired set.
+#[test]
+fn when_repair_outcomes_vary_given_authorized_blocked_and_failed_followups_then_records_attempt_and_final_success()
+ {
+    let cases = [
+        (
+            "no eligible repair",
+            common::TriageScript::AllReady,
+            common::RepairScript::TurnEnd,
+            common::TriageScript::AllReady,
+            None,
+            None,
+            true,
+        ),
+        (
+            "authorized follow-up",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::Handoff,
+            common::TriageScript::AllReady,
+            Some(true),
+            Some(true),
+            true,
+        ),
+        (
+            "human blocker",
+            common::TriageScript::Blocked(TriageState::NeedsInfo),
+            common::RepairScript::TurnEnd,
+            common::TriageScript::AllReady,
+            None,
+            None,
+            false,
+        ),
+        (
+            "blocked follow-up",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::Handoff,
+            common::TriageScript::Blocked(TriageState::NeedsInfo),
+            Some(true),
+            Some(false),
+            false,
+        ),
+        (
+            "ready-for-human follow-up",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::Handoff,
+            common::TriageScript::Blocked(TriageState::ReadyForHuman),
+            Some(true),
+            Some(false),
+            false,
+        ),
+        (
+            "missing follow-up",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::Handoff,
+            common::TriageScript::TurnEnd,
+            Some(true),
+            Some(false),
+            false,
+        ),
+        (
+            "failed repair handoff",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::TurnEnd,
+            common::TriageScript::AllReady,
+            Some(true),
+            Some(false),
+            false,
+        ),
+        (
+            "failed repair invocation",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::ApiError,
+            common::TriageScript::AllReady,
+            Some(true),
+            Some(false),
+            false,
+        ),
+    ];
+
+    for (label, triage_script, repair_script, followup_script, attempted, succeeded, completes) in
+        cases
+    {
+        let transport = common::ScriptedTransport::new()
+            .with_triage(triage_script)
+            .with_repair(repair_script)
+            .with_repaired_tickets(common::repaired_ticket_set())
+            .with_followup_triage(followup_script);
+        let (step, metrics, transport) = metrics_run(transport);
+
+        let repair_requests = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|body| body.to_string().contains(common::REPAIR_MARKER))
+            .count();
+        assert_eq!(
+            repair_requests,
+            usize::from(attempted.is_some()),
+            "{label}: at most one repair request may run per plan handoff"
+        );
+
+        let triage = metrics.triage.as_ref().expect("the triage pass record");
+        assert_eq!(
+            triage.repair_attempted, attempted,
+            "{label}: attempted is absent only when no repair started"
+        );
+        assert_eq!(
+            triage.repair_succeeded, succeeded,
+            "{label}: success becomes true only after an authorizing follow-up"
+        );
+
+        if completes {
+            assert!(
+                matches!(step, Step::Complete),
+                "{label}: an authorized set reaches the queue and completes: {step:?}"
+            );
+        } else {
+            assert!(
+                matches!(step, Step::Retry),
+                "{label}: an unauthorized outcome returns to the plan REPL: {step:?}"
+            );
+            assert!(
+                metrics.queue_rounds.is_empty(),
+                "{label}: an unauthorized set starts no queue round"
+            );
+        }
+    }
+}
+
 /// Edge-case table: each pass records its stable final outcome, retry state and
 /// first-attempt reason for turn ends and the eligible failure kinds, and a
 /// non-eligible failure records no first-attempt reason because no retry ran.

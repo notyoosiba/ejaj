@@ -147,6 +147,24 @@ anything.
 
 ";
 
+/// Sent to the tickets agent when triage found slicing defects in its previous
+/// handoff. It repairs only the reported defects against the unchanged
+/// specification and the live repository, preserving already-ready slices, and
+/// hands over the complete corrected set.
+pub const TICKETS_REPAIR_KICKOFF_PROMPT: &str = concat!(
+    "Triage audited your previous ticket set against the unchanged specification and the live ",
+    "repository and reported slicing blockers. Correct the reported slicing defects -- missing or ",
+    "wrong dependency edges, mismatched producer and consumer contracts, and test expectations or ",
+    "verification gates that do not prove the ticket -- using only the unchanged specification and ",
+    "the live codebase. Preserve every slice triage marked ready-for-agent or done unless the ",
+    "corrected contract requires a related change to the producer or consumer ticket. Do not add ",
+    "scope the specification does not state.\n\n",
+    "The unchanged specification, the complete prior ticket set in its original order, and the ",
+    "initial triage report rendered against that set follow. Inspect the codebase read-only as ",
+    "needed; do not implement anything. End by calling `finish_tickets` with the complete corrected ",
+    "set: a partial set or a plain reply is not a repaired set.\n\n"
+);
+
 #[cfg(test)]
 mod tests {
     use super::TICKETS_SYSTEM_PROMPT;

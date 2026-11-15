@@ -259,6 +259,12 @@ pub struct TriageMetrics {
     /// The exact queue-authorization answer, when a report exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_authorized: Option<bool>,
+    /// Whether a ticket-repair attempt ran, when the repair flow ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_attempted: Option<bool>,
+    /// Whether the ticket-repair attempt succeeded, when one ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_succeeded: Option<bool>,
 }
 
 /// One review round's measurements and stable convergence outcome.
@@ -1661,6 +1667,26 @@ mod tests {
         }
     }
 
+    /// One triage record with explicit report counts and repair indicators.
+    fn triage_record(attempted: Option<bool>, succeeded: Option<bool>) -> TriageMetrics {
+        TriageMetrics {
+            pass: PassMetrics {
+                elapsed_ms: 50,
+                outcome: PassOutcome::Handoff,
+                retried: false,
+                retry_reason: None,
+                succeeded: true,
+            },
+            draft_count: Some(3),
+            ready_count: Some(2),
+            done_count: Some(1),
+            blocked_count: Some(0),
+            queue_authorized: Some(true),
+            repair_attempted: attempted,
+            repair_succeeded: succeeded,
+        }
+    }
+
     /// One provider-role usage record with explicit counters and tokens.
     fn provider_role(
         role: &str,
@@ -1805,6 +1831,7 @@ mod tests {
             done_count: Some(1),
             blocked_count: Some(0),
             queue_authorized: Some(true),
+            ..TriageMetrics::default()
         });
         metrics.queue_rounds = vec![queue_round_record(
             1,
@@ -1990,6 +2017,7 @@ mod tests {
                 done_count: Some(1),
                 blocked_count: Some(0),
                 queue_authorized: Some(true),
+                ..TriageMetrics::default()
             }),
             queue_rounds: vec![QueueRoundRecord {
                 round: 1,
@@ -2247,6 +2275,136 @@ mod tests {
                 value.get(omitted).is_none(),
                 "a report-absent triage record omits {omitted}"
             );
+        }
+    }
+
+    /// Core entry-point behavior: a triage record that never attempted a
+    /// repair keeps its existing serialized shape and schema version, with no
+    /// repair indicator keys at all.
+    #[test]
+    fn when_repair_metrics_are_serialized_given_no_repair_attempt_then_omits_repair_indicators() {
+        let mut metrics = base_session("mid", TerminalOutcome::Complete, 1_000);
+        metrics.triage = Some(triage_record(None, None));
+
+        let value = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["mode"], "mid");
+        assert_eq!(value["terminal_outcome"], "complete");
+        assert_eq!(value["elapsed_ms"], 1_000);
+
+        let triage = &value["triage"];
+        assert_eq!(triage["outcome"], "handoff");
+        assert_eq!(triage["elapsed_ms"], 50);
+        assert_eq!(triage["retried"], false);
+        assert_eq!(triage["succeeded"], true);
+        assert_eq!(triage["draft_count"], 3);
+        assert_eq!(triage["ready_count"], 2);
+        assert_eq!(triage["done_count"], 1);
+        assert_eq!(triage["blocked_count"], 0);
+        assert_eq!(triage["queue_authorized"], true);
+
+        let mut keys: Vec<&str> = triage
+            .as_object()
+            .expect("the triage record is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "blocked_count",
+                "done_count",
+                "draft_count",
+                "elapsed_ms",
+                "outcome",
+                "queue_authorized",
+                "ready_count",
+                "retried",
+                "succeeded",
+            ],
+            "a no-repair triage record keeps exactly its existing fields"
+        );
+        assert!(
+            triage.get("repair_attempted").is_none(),
+            "a triage record that never attempted repair has no repair_attempted key"
+        );
+        assert!(
+            triage.get("repair_succeeded").is_none(),
+            "a triage record that never attempted repair has no repair_succeeded key"
+        );
+    }
+
+    /// Edge case: an older serialized triage record that predates the repair
+    /// indicators deserializes both omitted fields as absent, and every field
+    /// it did carry keeps its value.
+    #[test]
+    fn when_repair_metrics_are_deserialized_given_older_record_then_defaults_indicators_to_none() {
+        let older = r#"{
+            "elapsed_ms": 75,
+            "outcome": "handoff",
+            "retried": true,
+            "retry_reason": "ended its turn",
+            "succeeded": false,
+            "draft_count": 4,
+            "ready_count": 2,
+            "done_count": 1,
+            "blocked_count": 1,
+            "queue_authorized": false
+        }"#;
+
+        let triage: TriageMetrics = serde_json::from_str(older).unwrap();
+        assert_eq!(triage.pass.elapsed_ms, 75);
+        assert_eq!(triage.pass.outcome, PassOutcome::Handoff);
+        assert!(triage.pass.retried);
+        assert_eq!(triage.pass.retry_reason, Some("ended its turn".to_string()));
+        assert!(!triage.pass.succeeded);
+        assert_eq!(triage.draft_count, Some(4));
+        assert_eq!(triage.ready_count, Some(2));
+        assert_eq!(triage.done_count, Some(1));
+        assert_eq!(triage.blocked_count, Some(1));
+        assert_eq!(triage.queue_authorized, Some(false));
+        assert_eq!(triage.repair_attempted, None);
+        assert_eq!(triage.repair_succeeded, None);
+    }
+
+    /// Contract: each explicit repair outcome, including an explicit false,
+    /// serializes and deserializes unchanged and independently of the other
+    /// indicator.
+    #[test]
+    fn when_repair_metrics_are_round_tripped_given_explicit_outcomes_then_preserves_both_indicators()
+     {
+        let cases = [
+            (Some(true), Some(true)),
+            (Some(true), Some(false)),
+            (Some(false), Some(true)),
+            (Some(false), None),
+            (None, Some(false)),
+        ];
+        for (attempted, succeeded) in cases {
+            let original = triage_record(attempted, succeeded);
+            let wire = serde_json::to_string(&original).unwrap();
+            let round_tripped: TriageMetrics = serde_json::from_str(&wire).unwrap();
+            assert_eq!(
+                round_tripped, original,
+                "the {attempted:?}/{succeeded:?} repair indicators survive a round trip"
+            );
+            assert_eq!(round_tripped.repair_attempted, attempted);
+            assert_eq!(round_tripped.repair_succeeded, succeeded);
+            assert_eq!(round_tripped.pass.elapsed_ms, 50);
+            assert_eq!(round_tripped.pass.outcome, PassOutcome::Handoff);
+            assert_eq!(round_tripped.draft_count, Some(3));
+            assert_eq!(round_tripped.queue_authorized, Some(true));
+
+            let value = serde_json::to_value(&original).unwrap();
+            match attempted {
+                Some(expected) => assert_eq!(value["repair_attempted"], expected),
+                None => assert!(value.get("repair_attempted").is_none()),
+            }
+            match succeeded {
+                Some(expected) => assert_eq!(value["repair_succeeded"], expected),
+                None => assert!(value.get("repair_succeeded").is_none()),
+            }
         }
     }
 
