@@ -1968,7 +1968,10 @@ struct CompactedHistory {
 /// history is returned unchanged after the body guard. Above Tier 1, the oldest
 /// tool results are stubbed and old reasoning cleared, then the context is
 /// measured again through the active provider. A context still above Tier 2
-/// gets exactly one tool-free handover-summary request; its accepted text
+/// first picks the largest retained-step count whose marker-probe replacement
+/// fits Tier 2, then gets exactly one tool-free handover-summary request over
+/// that selection. If the longer accepted text no longer fits, the retained
+/// tail shrinks further without a second summary request; the accepted text
 /// replaces only the compacted middle. Every failure -- an unpaired history,
 /// an oversized summary body, a summary error, malformed or empty summary text,
 /// an invalid replacement or a replacement still above Tier 2 -- is returned as
@@ -1995,15 +1998,11 @@ fn prepare_for_send(
         return Ok(prepared);
     }
 
-    let CompactedHistory {
-        messages: compacted,
-        prefix_end,
-        tail_start,
-    } = compact_history(messages)?;
+    let compacted = compact_history(messages)?.messages;
     telemetry.tier1_compactions = telemetry.tier1_compactions.saturating_add(1);
     *messages = compacted;
 
-    let mut prepared = provider.prepare(messages, phase);
+    let prepared = provider.prepare(messages, phase);
     if !fits_hard_body_guard(&prepared.outgoing.body) {
         return Err(format!(
             "the encoded request body is still over the {CONTEXT_GUARD_BYTES}-byte hard guard after Tier 1 compaction"
@@ -2011,40 +2010,140 @@ fn prepare_for_send(
     }
 
     if prepared.context_bytes > TIER_TWO_CONTEXT_BYTES {
-        let summary = request_handover_summary(messages, config, phase, provider, telemetry)?;
-        *messages = replacement_history(messages, prefix_end, tail_start, summary)?;
-
-        prepared = provider.prepare(messages, phase);
-        if prepared.context_bytes > TIER_TWO_CONTEXT_BYTES {
-            return Err(format!(
-                "the handover summary left the prepared context at {} bytes, over the {TIER_TWO_CONTEXT_BYTES}-byte Tier 2 watermark",
-                prepared.context_bytes
-            ));
-        }
-        if !fits_hard_body_guard(&prepared.outgoing.body) {
+        let (replacement, fitted) =
+            summarize_after_tier_one(messages, config, phase, provider, telemetry)?;
+        *messages = replacement;
+        if !fits_hard_body_guard(&fitted.outgoing.body) {
             return Err(format!(
                 "the encoded request body is still over the {CONTEXT_GUARD_BYTES}-byte hard guard after the handover summary"
             ));
         }
+        return Ok(fitted);
     }
 
     Ok(prepared)
 }
 
-/// Tier 1: keep the pinned prefix and the six newest assistant tool-call steps
-/// and their results intact, clear reasoning from assistant messages before the
-/// retained tail and replace every older tool result with a one-line stub that
-/// names its function and target and counts the exact UTF-8 bytes omitted.
+/// Select the largest retained-step count whose replacement with a marker-sized
+/// summary fits Tier 2, then ask for the one handover summary over that
+/// compaction and fit the accepted text back into the original Tier 1
+/// transcript. Probing never sends a request and never touches telemetry: the
+/// single summary request and its accounting stay in
+/// [`request_handover_summary`], and the post-summary shrink walks only the
+/// accepted summary down until it fits.
+fn summarize_after_tier_one(
+    messages: &[Message],
+    config: &Config,
+    phase: Phase,
+    provider: &dyn crate::llm::LlmProvider,
+    telemetry: &mut LoopTelemetry,
+) -> Result<(Vec<Message>, crate::llm::Prepared), String> {
+    let (selected, retained_steps) = select_pre_summary_compaction(messages, phase, provider)?;
+    let summary = request_handover_summary(&selected.messages, config, phase, provider, telemetry)?;
+    fit_summary_replacement(messages, &summary, retained_steps, phase, provider)
+}
+
+/// Walk the retained-step count from the six-step default down to zero and pick
+/// the largest compaction whose replacement with a marker-sized summary fits
+/// Tier 2. A tail that starts at or before the pinned prefix has nothing the
+/// summary could replace, so it is skipped. If no count fits, the fallback keeps
+/// nothing but the pinned prefix and the summary. Probing is side-effect free.
+fn select_pre_summary_compaction(
+    messages: &[Message],
+    phase: Phase,
+    provider: &dyn crate::llm::LlmProvider,
+) -> Result<(CompactedHistory, usize), String> {
+    for retained_steps in (0..=RETAINED_TOOL_STEPS).rev() {
+        let compacted = compact_history_retaining(messages, retained_steps)?;
+        if compacted.tail_start <= compacted.prefix_end {
+            continue;
+        }
+        let probe = replacement_history(
+            &compacted.messages,
+            compacted.prefix_end,
+            compacted.tail_start,
+            Message::assistant(HANDOVER_SUMMARY_MARKER),
+        )?;
+        if provider.prepare(&probe, phase).context_bytes <= TIER_TWO_CONTEXT_BYTES {
+            return Ok((compacted, retained_steps));
+        }
+    }
+    Ok((compact_history_retaining(messages, 0)?, 0))
+}
+
+/// Fit the one accepted summary into the Tier 1 transcript by walking the
+/// retained-step count down from the pre-summary selection. The first
+/// replacement at or below Tier 2 wins and is returned with its prepared
+/// request; no second summary request is made. When even the zero-retained
+/// replacement is oversized, the existing Tier 2 error reports that
+/// zero-retained measurement.
+fn fit_summary_replacement(
+    messages: &[Message],
+    summary: &Message,
+    starting_retained_steps: usize,
+    phase: Phase,
+    provider: &dyn crate::llm::LlmProvider,
+) -> Result<(Vec<Message>, crate::llm::Prepared), String> {
+    let mut zero_retained_bytes = 0;
+    for retained_steps in (0..=starting_retained_steps).rev() {
+        let (replacement, prepared) =
+            summary_replacement_at(messages, summary, retained_steps, phase, provider)?;
+        if prepared.context_bytes <= TIER_TWO_CONTEXT_BYTES {
+            return Ok((replacement, prepared));
+        }
+        if retained_steps == 0 {
+            zero_retained_bytes = prepared.context_bytes;
+        }
+    }
+    Err(format!(
+        "the handover summary left the prepared context at {zero_retained_bytes} bytes, over the {TIER_TWO_CONTEXT_BYTES}-byte Tier 2 watermark"
+    ))
+}
+
+/// Rebuild one summary replacement at an explicit retained-step count and
+/// prepare it through the active provider.
+fn summary_replacement_at(
+    messages: &[Message],
+    summary: &Message,
+    retained_steps: usize,
+    phase: Phase,
+    provider: &dyn crate::llm::LlmProvider,
+) -> Result<(Vec<Message>, crate::llm::Prepared), String> {
+    let compacted = compact_history_retaining(messages, retained_steps)?;
+    let replacement = replacement_history(
+        &compacted.messages,
+        compacted.prefix_end,
+        compacted.tail_start,
+        summary.clone(),
+    )?;
+    let prepared = provider.prepare(&replacement, phase);
+    Ok((replacement, prepared))
+}
+
+/// Tier 1 at the retained count the ordinary path uses: the six newest
+/// assistant tool-call steps.
+fn compact_history(messages: &[Message]) -> Result<CompactedHistory, String> {
+    compact_history_retaining(messages, RETAINED_TOOL_STEPS)
+}
+
+/// Tier 1 with an explicit retained tail: keep the pinned prefix and the newest
+/// `retained_steps` assistant tool-call steps and their results intact, clear
+/// reasoning from assistant messages before the retained tail and replace every
+/// older tool result with a one-line stub that names its function and target and
+/// counts the exact UTF-8 bytes omitted.
 ///
 /// The whole history is checked for valid tool-call/result pairing first; an
 /// unpaired history is refused rather than compacted into something a provider
 /// would reject. The tool calls themselves and every `tool_call_id` are left
 /// untouched.
-fn compact_history(messages: &[Message]) -> Result<CompactedHistory, String> {
+fn compact_history_retaining(
+    messages: &[Message],
+    retained_steps: usize,
+) -> Result<CompactedHistory, String> {
     validate_tool_pairing(messages)?;
 
     let prefix_end = pinned_prefix_end(messages);
-    let tail_start = retained_tail_start(messages).max(prefix_end);
+    let tail_start = retained_tail_start_for(messages, retained_steps).max(prefix_end);
     let mut compacted = messages.to_vec();
 
     for message in compacted.iter_mut().take(tail_start) {
@@ -2103,10 +2202,11 @@ fn pinned_prefix_end(messages: &[Message]) -> usize {
     end
 }
 
-/// The index where the retained six-step tail begins: the assistant message of
-/// the sixth-newest tool-call step, the oldest such step when there are fewer,
-/// or the end of the transcript when it holds no tool calls at all.
-fn retained_tail_start(messages: &[Message]) -> usize {
+/// The index where the retained tail of `retained_steps` tool-call steps
+/// begins: the assistant message of the oldest step among the newest
+/// `retained_steps`, the oldest such step when there are fewer, or the end of
+/// the transcript when no step is retained or it holds no tool calls at all.
+fn retained_tail_start_for(messages: &[Message], retained_steps: usize) -> usize {
     let steps: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -2120,11 +2220,20 @@ fn retained_tail_start(messages: &[Message]) -> usize {
         .map(|(index, _)| index)
         .collect();
 
-    if steps.len() > RETAINED_TOOL_STEPS {
-        steps[steps.len() - RETAINED_TOOL_STEPS]
-    } else {
-        steps.first().copied().unwrap_or(messages.len())
+    if retained_steps == 0 || steps.is_empty() {
+        return messages.len();
     }
+    if steps.len() > retained_steps {
+        steps[steps.len() - retained_steps]
+    } else {
+        steps[0]
+    }
+}
+
+/// The index where the retained six-step tail begins, the default the ordinary
+/// path keeps when no adaptive compaction asks for fewer steps.
+fn retained_tail_start(messages: &[Message]) -> usize {
+    retained_tail_start_for(messages, RETAINED_TOOL_STEPS)
 }
 
 /// Validate that every assistant tool call has a unique, non-empty id,
@@ -2445,7 +2554,7 @@ fn force_compact_on_overflow(
     let CompactedHistory {
         messages: compacted,
         prefix_end,
-        tail_start,
+        ..
     } = compact_history(messages)?;
     let after_tier_one = provider.prepare(&compacted, phase);
     if !fits_hard_body_guard(&after_tier_one.outgoing.body) {
@@ -2469,18 +2578,20 @@ fn force_compact_on_overflow(
     };
 
     if needs_summary {
-        if tail_start <= prefix_end {
+        // With nothing after the pinned prefix there is no tail the summary
+        // could replace, so the caller keeps the provider's original error.
+        if messages.len() <= prefix_end {
             return Ok(None);
         }
-        let summary = request_handover_summary(&compacted, config, phase, provider, telemetry)?;
-        let replaced = replacement_history(&compacted, prefix_end, tail_start, summary)?;
-        let prepared = provider.prepare(&replaced, phase);
-        if prepared.context_bytes > TIER_TWO_CONTEXT_BYTES {
-            return Err(format!(
-                "the handover summary left the prepared context at {} bytes, over the {TIER_TWO_CONTEXT_BYTES}-byte Tier 2 watermark",
-                prepared.context_bytes
-            ));
-        }
+        // Reuse the ordinary path's adaptive selection and fitting: the summary
+        // covers the dropped tail steps and the retained count shrinks until
+        // the accepted text fits Tier 2.
+        let (selected, retained_steps) =
+            select_pre_summary_compaction(&compacted, phase, provider)?;
+        let summary =
+            request_handover_summary(&selected.messages, config, phase, provider, telemetry)?;
+        let (replaced, prepared) =
+            fit_summary_replacement(&compacted, &summary, retained_steps, phase, provider)?;
         if !fits_hard_body_guard(&prepared.outgoing.body) {
             return Err(format!(
                 "the encoded request body is still over the {CONTEXT_GUARD_BYTES}-byte hard guard after the handover summary"
@@ -2919,6 +3030,98 @@ mod tests {
         }
     }
 
+    /// One ordinary transcript with `steps` complete tool-call steps after the
+    /// pinned prefix. Step `index` carries a result of exactly `index * 100`
+    /// bytes, so a stub's omitted-byte count is predictable from the step alone.
+    fn tool_step_history(steps: usize) -> Vec<Message> {
+        let mut messages = vec![
+            Message::system("SYSTEM PROMPT: keep this byte-for-byte."),
+            Message::user("KICKOFF: start the work."),
+        ];
+        for index in 1..=steps {
+            messages.extend(compaction_step(index, "r".repeat(index * 100)));
+        }
+        messages
+    }
+
+    /// One assistant tool-call step that issues `calls` parallel calls, each
+    /// answered by a result of exactly `result_bytes` bytes. Step `index`
+    /// names its calls `call-<index>-<n>` so several such steps can coexist.
+    fn parallel_compaction_step(index: usize, calls: usize, result_bytes: usize) -> Vec<Message> {
+        let ids: Vec<String> = (0..calls)
+            .map(|call| format!("call-{index}-{call}"))
+            .collect();
+        let mut messages = vec![Message {
+            role: Role::Assistant,
+            content: Some(format!("step {index}")),
+            tool_calls: Some(
+                ids.iter()
+                    .map(|id| ToolCall {
+                        id: id.clone(),
+                        kind: "function".to_string(),
+                        function: FunctionCall {
+                            name: "execute_script".to_string(),
+                            arguments: serde_json::json!({ "code": format!("return {index};") })
+                                .to_string(),
+                        },
+                    })
+                    .collect(),
+            ),
+            tool_call_id: None,
+            reasoning_content: Some(format!("reasoning {index}")),
+            extra: serde_json::Map::new(),
+            usage: None,
+            truncated: false,
+        }];
+        for id in ids {
+            messages.push(Message::tool(&id, "r".repeat(result_bytes)));
+        }
+        messages
+    }
+
+    /// A history with `older_steps` large parallel steps whose results Tier 1
+    /// can stub, followed by six parallel steps of `tail_result_bytes` each:
+    /// the oversized tail a proactive summary has to shrink.
+    fn parallel_tail_history(older_steps: usize, tail_result_bytes: usize) -> Vec<Message> {
+        let mut messages = vec![
+            Message::system("SYSTEM PROMPT: keep this byte-for-byte."),
+            Message::user("KICKOFF: start the work."),
+        ];
+        for index in 1..=older_steps {
+            messages.extend(parallel_compaction_step(index, 3, 50 * 1024));
+        }
+        for index in older_steps + 1..=older_steps + RETAINED_TOOL_STEPS {
+            messages.extend(parallel_compaction_step(index, 3, tail_result_bytes));
+        }
+        messages
+    }
+
+    /// A small pinned prefix followed by one assistant step issuing `calls`
+    /// parallel calls whose combined results are `calls * result_bytes` bytes.
+    fn single_oversized_parallel_history(calls: usize, result_bytes: usize) -> Vec<Message> {
+        let mut messages = vec![
+            Message::system("SYSTEM PROMPT: keep this byte-for-byte."),
+            Message::user("KICKOFF: start the work."),
+        ];
+        messages.extend(parallel_compaction_step(1, calls, result_bytes));
+        messages
+    }
+
+    /// One assistant turn that asks for no tool, the narration a transcript can
+    /// carry between its steps and which a tail selection must ignore.
+    fn assistant_narration(text: &str, reasoning: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: Some(text.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: Some(reasoning.to_string()),
+            extra: serde_json::Map::new(),
+            usage: None,
+            truncated: false,
+        }
+    }
+
     /// A transcript whose older tool results are large enough that Tier 1 can
     /// bring it back under the Tier 2 watermark without a summary request.
     fn tier_one_history(steps: usize, old_result_bytes: usize) -> Vec<Message> {
@@ -2979,6 +3182,16 @@ mod tests {
 
     /// The one handover text every successful summary in these tests returns.
     const HANDOVER_REPLY: &str = "[HANDOVER SUMMARY]\nCompleted/work context: compacted the middle\nDecisions: keep the retained tail\nUnresolved work/blockers: none\nRelevant findings: the ordinary request can proceed";
+
+    /// A valid handover summary whose completed-work line carries
+    /// `padding_bytes` extra bytes, so a marker-sized probe can fit where the
+    /// accepted text no longer does.
+    fn long_handover_reply(padding_bytes: usize) -> String {
+        format!(
+            "{HANDOVER_SUMMARY_MARKER}\nCompleted/work context: {}\nDecisions: keep the retained tail\nUnresolved work/blockers: none\nRelevant findings: the ordinary request can proceed",
+            "s".repeat(padding_bytes)
+        )
+    }
 
     /// The four labeled fields every accepted handover summary must carry.
     const REQUIRED_HANDOVER_LABELS: [&str; 4] = [
@@ -3054,6 +3267,15 @@ mod tests {
         messages
     }
 
+    /// A pinned system prompt alone larger than Tier 1 followed by one
+    /// compactable tool step. No retained count can bring the summary
+    /// replacement below Tier 2, because the prefix itself is oversized.
+    fn oversized_pinned_prefix_history() -> Vec<Message> {
+        let mut messages = vec![Message::system("x".repeat(TIER_ONE_CONTEXT_BYTES + 1))];
+        messages.extend(compaction_step(1, "r".repeat(1024)));
+        messages
+    }
+
     fn context_bytes(config: &Config, messages: &[Message], phase: Phase) -> usize {
         config
             .provider(phase)
@@ -3106,6 +3328,22 @@ mod tests {
                         .is_some_and(|calls| !calls.is_empty())
             })
             .collect()
+    }
+
+    /// The assistant tool-call steps whose results are still whole in one
+    /// compacted request: the retained tail after Tier 1 stubbing. Older
+    /// assistant messages keep their calls but every result is a stub.
+    fn retained_tail_steps(messages: &[Message]) -> Vec<&Message> {
+        let Some(first_whole_result) = messages.iter().position(|message| {
+            message.role == Role::Tool
+                && message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| !is_tool_result_stub(content))
+        }) else {
+            return Vec::new();
+        };
+        assistant_tool_steps(&messages[first_whole_result - 1..])
     }
 
     /// Narration eligibility: a missing `content` or a whitespace-only one has
@@ -6686,6 +6924,411 @@ mod tests {
         assert!(validate_tool_pairing(&ordinary).is_ok());
     }
 
+    /// Core entry-point behavior: six parallel multi-call steps whose tail is
+    /// ~288 KiB after Tier 1 are proactively shrunk before the single summary
+    /// request, so the ordinary request carries the accepted summary plus fewer
+    /// than six byte-identical retained steps and no Tier 2 failure.
+    #[test]
+    fn when_compacting_given_parallel_steps_with_oversized_tail_then_shrinks_retained_steps_and_sends_summarized_history()
+     {
+        let script = Script::new(vec![
+            reply(Some(HANDOVER_REPLY), &[]),
+            reply(Some("done"), &[]),
+        ]);
+        let config = config(script.clone());
+        let original = parallel_tail_history(2, 16 * 1024);
+        let mut messages = original.clone();
+
+        assert!(
+            context_bytes(&config, &original, Phase::Code) > TIER_ONE_CONTEXT_BYTES,
+            "the fixture must cross the Tier 1 watermark"
+        );
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(attempt.telemetry.tier1_compactions, 1);
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+        assert_eq!(
+            script.requests(),
+            2,
+            "one summary then one ordinary request"
+        );
+
+        let sent = script.sent();
+        assert_eq!(
+            sent[0]["tools"],
+            serde_json::json!([]),
+            "the summary request advertises no tools"
+        );
+
+        let summary_request = recorded_messages(&sent[0], "messages");
+        let first_retained = summary_request
+            .iter()
+            .position(|message| {
+                message.role == Role::Tool
+                    && message
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| !is_tool_result_stub(content))
+            })
+            .expect("the selected compaction retains some tool results");
+        let summary_steps = assistant_tool_steps(&summary_request[first_retained - 1..]);
+        assert!(
+            summary_steps.len() < RETAINED_TOOL_STEPS,
+            "the summary request carries the selected sub-six compaction: {} steps",
+            summary_steps.len()
+        );
+        let dropped_stubs: Vec<&Message> = summary_request
+            .iter()
+            .filter(|message| {
+                message.role == Role::Tool
+                    && message
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| content.contains("16384 bytes omitted"))
+            })
+            .collect();
+        assert!(
+            !dropped_stubs.is_empty(),
+            "tool results of dropped tail steps are stubbed in the summary request"
+        );
+        for stub in dropped_stubs {
+            let content = stub.content.as_deref().unwrap();
+            assert!(
+                content.contains("execute_script"),
+                "the stub names the tool function: {content}"
+            );
+            assert!(
+                content.contains("return"),
+                "the stub names the target: {content}"
+            );
+        }
+
+        let ordinary = recorded_messages(&sent[1], "messages");
+        assert_eq!(
+            serde_json::to_value(&ordinary[..2]).unwrap(),
+            serde_json::to_value(&original[..2]).unwrap(),
+            "the pinned prefix is byte-identical"
+        );
+        assert_eq!(
+            ordinary[2].content.as_deref(),
+            Some(HANDOVER_REPLY),
+            "the accepted summary follows the prefix"
+        );
+        let ordinary_steps = assistant_tool_steps(&ordinary);
+        assert!(
+            ordinary_steps.len() < RETAINED_TOOL_STEPS,
+            "fewer than six steps are retained: {}",
+            ordinary_steps.len()
+        );
+        assert!(
+            !ordinary_steps.is_empty(),
+            "some retained tool-call steps survive"
+        );
+        assert_eq!(
+            serde_json::to_value(&ordinary[3..]).unwrap(),
+            serde_json::to_value(&original[original.len() - (ordinary.len() - 3)..]).unwrap(),
+            "every retained step is byte-identical to the original"
+        );
+        for step in &ordinary_steps {
+            assert!(
+                step.reasoning_content.is_some(),
+                "a retained assistant step keeps its reasoning content"
+            );
+        }
+        assert!(validate_tool_pairing(&ordinary).is_ok());
+        assert!(
+            context_bytes(&config, &ordinary, Phase::Code) <= TIER_TWO_CONTEXT_BYTES,
+            "the ordinary request is at or below Tier 2"
+        );
+    }
+
+    /// Core entry-point behavior: one assistant step whose parallel results
+    /// alone exceed Tier 2 cannot keep any tail step once a summary replaces
+    /// the middle, so the ordinary request is exactly the pinned prefix and the
+    /// accepted handover summary with no tool messages.
+    #[test]
+    fn when_compacting_given_single_oversized_step_then_drops_all_tail_steps_and_sends_summarized_history()
+     {
+        let script = Script::new(vec![
+            reply(Some(HANDOVER_REPLY), &[]),
+            reply(Some("done"), &[]),
+        ]);
+        let config = config(script.clone());
+        let original = single_oversized_parallel_history(30, 16 * 1024);
+        let mut messages = original.clone();
+
+        assert!(
+            context_bytes(&config, &original, Phase::Code) > TIER_ONE_CONTEXT_BYTES,
+            "the fixture must cross the Tier 1 watermark"
+        );
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(attempt.telemetry.tier1_compactions, 1);
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+        assert_eq!(
+            script.requests(),
+            2,
+            "one summary then one ordinary request"
+        );
+
+        let sent = script.sent();
+        assert_eq!(
+            sent[0]["tools"],
+            serde_json::json!([]),
+            "the summary request advertises no tools"
+        );
+        let summary_request = recorded_messages(&sent[0], "messages");
+        assert!(
+            retained_tail_steps(&summary_request).is_empty(),
+            "no tail step survives the selected compaction"
+        );
+
+        let ordinary = recorded_messages(&sent[1], "messages");
+        assert_eq!(ordinary.len(), 3, "prefix and summary only");
+        assert_eq!(
+            serde_json::to_value(&ordinary[..2]).unwrap(),
+            serde_json::to_value(&original[..2]).unwrap(),
+            "the pinned prefix is exactly the original"
+        );
+        assert_eq!(
+            ordinary[2].content.as_deref(),
+            Some(HANDOVER_REPLY),
+            "the accepted summary follows the prefix"
+        );
+        assert!(
+            !ordinary.iter().any(|message| message.role == Role::Tool),
+            "no tool messages survive the zero-retained replacement"
+        );
+        assert!(validate_tool_pairing(&ordinary).is_ok());
+        assert!(
+            context_bytes(&config, &ordinary, Phase::Code) <= TIER_TWO_CONTEXT_BYTES,
+            "the ordinary request is at or below Tier 2"
+        );
+    }
+
+    /// Core entry-point behavior: when the marker-sized probe fits at a retained
+    /// count but the longer accepted summary does not, the replacement shrinks
+    /// further without a second handover-summary request.
+    #[test]
+    fn when_compacting_given_longer_accepted_summary_then_shrinks_further_without_second_summary_request()
+     {
+        let long_reply = long_handover_reply(16 * 1024);
+        let script = Script::new(vec![
+            reply(Some(&long_reply), &[]),
+            reply(Some("done"), &[]),
+        ]);
+        let config = config(script.clone());
+        let original = parallel_tail_history(2, 16 * 1024);
+        let mut messages = original.clone();
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+        assert_eq!(
+            script.requests(),
+            2,
+            "one summary then one ordinary request"
+        );
+
+        let sent = script.sent();
+        let tool_free_requests = sent
+            .iter()
+            .filter(|body| body["tools"] == serde_json::json!([]))
+            .count();
+        assert_eq!(
+            tool_free_requests, 1,
+            "exactly one handover-summary request is sent"
+        );
+
+        let summary_request = recorded_messages(&sent[0], "messages");
+        let selected_steps = retained_tail_steps(&summary_request).len();
+        let ordinary = recorded_messages(&sent[1], "messages");
+        let ordinary_steps = assistant_tool_steps(&ordinary).len();
+        assert!(
+            ordinary_steps < selected_steps,
+            "the ordinary request retains {ordinary_steps} steps, fewer than the pre-summary {selected_steps}"
+        );
+        assert_eq!(
+            ordinary[2].content.as_deref(),
+            Some(long_reply.as_str()),
+            "the accepted summary follows the prefix"
+        );
+        assert!(validate_tool_pairing(&ordinary).is_ok());
+        assert!(
+            context_bytes(&config, &ordinary, Phase::Code) <= TIER_TWO_CONTEXT_BYTES,
+            "the ordinary request is at or below Tier 2"
+        );
+    }
+
+    /// Regression: a six-step retained tail too large for the post-summary
+    /// replacement used to fail the Tier 2 guard; it now recovers by shrinking
+    /// the tail around the one accepted summary.
+    #[test]
+    fn when_compacting_given_oversized_retained_tail_then_recovers_by_shrinking_tail() {
+        let script = Script::new(vec![
+            reply(Some(HANDOVER_REPLY), &[]),
+            reply(Some("done"), &[]),
+        ]);
+        let config = config(script.clone());
+        let original = history_with_oversized_retained_tail();
+        let mut messages = original.clone();
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(
+            script.requests(),
+            2,
+            "one summary then one ordinary request"
+        );
+        assert_eq!(attempt.telemetry.tier1_compactions, 1);
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+        assert!(
+            context_bytes(&config, &messages, Phase::Code) <= TIER_TWO_CONTEXT_BYTES,
+            "the recovered transcript is at or below Tier 2"
+        );
+    }
+
+    /// Edge-case boundary: an oversized pinned prefix cannot be summarized
+    /// away. The one handover summary is accepted, but the zero-retained
+    /// replacement is still over Tier 2, so the loop stops after the summary
+    /// without an ordinary send and reports the zero-retained measurement.
+    #[test]
+    fn when_compacting_given_oversized_pinned_prefix_then_fails_after_one_accepted_summary_without_ordinary_send()
+     {
+        let script = Script::new(vec![reply(Some(HANDOVER_REPLY), &[])]);
+        let loop_config = config(script.clone());
+        let mut messages = oversized_pinned_prefix_history();
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &loop_config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(
+            attempt.stop,
+            Stop::Failed(FailureKind::ContextGuard)
+        ));
+        assert_eq!(
+            script.requests(),
+            1,
+            "only the summary request is sent; no ordinary follow-up follows"
+        );
+        assert_eq!(attempt.telemetry.tier1_compactions, 1);
+        assert_eq!(
+            attempt.telemetry.tier2_summaries_accepted, 1,
+            "the summary validated before the size guard rejected its replacement"
+        );
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+
+        let detail_script = Script::new(vec![reply(Some(HANDOVER_REPLY), &[])]);
+        let detail_config = config(detail_script.clone());
+        let provider = detail_config.provider(Phase::Code);
+        let mut detail_messages = oversized_pinned_prefix_history();
+        let mut telemetry = LoopTelemetry::default();
+        let Err(detail) = prepare_for_send(
+            &mut detail_messages,
+            &detail_config,
+            Phase::Code,
+            provider.as_ref(),
+            &mut telemetry,
+        ) else {
+            panic!("an oversized pinned prefix cannot fall below Tier 2");
+        };
+        let zero_retained = vec![
+            Message::system("x".repeat(TIER_ONE_CONTEXT_BYTES + 1)),
+            Message::assistant(HANDOVER_REPLY),
+        ];
+        let zero_retained_bytes = context_bytes(&detail_config, &zero_retained, Phase::Code);
+        assert_eq!(
+            detail,
+            format!(
+                "the handover summary left the prepared context at {zero_retained_bytes} bytes, over the {TIER_TWO_CONTEXT_BYTES}-byte Tier 2 watermark"
+            ),
+            "the error reports the zero-retained measurement"
+        );
+        assert_eq!(detail_script.requests(), 1);
+        assert_eq!(telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(telemetry.tier2_summary_failures, 0);
+    }
+
+    /// Contract boundary: when the pinned prefix alone is oversized and there
+    /// are no post-prefix turns, preparation still runs the single summary
+    /// request before the post-summary watermark guard -- unlike the reactive
+    /// path, which declines when there is nothing to replace.
+    #[test]
+    fn when_sending_given_oversized_prefix_with_no_post_prefix_turns_then_summarizes_before_watermark_guard()
+     {
+        let script = Script::new(vec![reply(Some(HANDOVER_REPLY), &[])]);
+        let config = config(script.clone());
+        let provider = config.provider(Phase::Code);
+        let mut messages = vec![Message::system("x".repeat(TIER_ONE_CONTEXT_BYTES + 1))];
+        let mut telemetry = LoopTelemetry::default();
+
+        let Err(error) = prepare_for_send(
+            &mut messages,
+            &config,
+            Phase::Code,
+            provider.as_ref(),
+            &mut telemetry,
+        ) else {
+            panic!("an oversized pinned prefix cannot fall below Tier 2");
+        };
+
+        assert_eq!(
+            script.requests(),
+            1,
+            "the single summary request is sent before the watermark guard"
+        );
+        assert!(
+            error.contains("over the 204800-byte Tier 2 watermark"),
+            "the post-summary guard reports the Tier 2 watermark: {error}"
+        );
+        assert_eq!(telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(telemetry.tier2_summary_failures, 0);
+    }
+
     /// Core entry-point behavior: an accepted handover summary with the full
     /// labeled contract replaces only the compactable middle, leaving the
     /// pinned prefix and retained tail byte-for-byte intact.
@@ -7609,6 +8252,339 @@ mod tests {
             "the newly older result is stubbed on the second crossing"
         );
         assert_complete_tool_pairing(&second);
+    }
+
+    /// Core entry-point behavior: the retained tail starts at the assistant
+    /// message of the oldest of the newest `retained_steps` tool-call steps --
+    /// the first step when fewer than that exist, and the end of the transcript
+    /// when no step is retained or none exists. The step's tool result is never
+    /// the boundary, and narration is not a step.
+    #[test]
+    fn when_selecting_retained_tail_given_step_counts_then_returns_oldest_retained_step_index() {
+        // The pinned prefix is two messages, so the first step's assistant
+        // message sits at index 2 and every further step adds an assistant turn
+        // and its result.
+        let no_steps = tool_step_history(0);
+        assert_eq!(no_steps.len(), 2);
+        assert_eq!(retained_tail_start_for(&no_steps, 0), 2);
+        assert_eq!(retained_tail_start_for(&no_steps, 1), 2);
+        assert_eq!(retained_tail_start_for(&no_steps, 6), 2);
+        assert_eq!(retained_tail_start(&no_steps), 2);
+
+        let one_step = tool_step_history(1);
+        assert_eq!(one_step.len(), 4);
+        assert_eq!(retained_tail_start_for(&one_step, 1), 2);
+        assert_eq!(retained_tail_start_for(&one_step, 2), 2);
+
+        let three_steps = tool_step_history(3);
+        assert_eq!(three_steps.len(), 8);
+        assert_eq!(retained_tail_start_for(&three_steps, 4), 2);
+        assert_eq!(retained_tail_start_for(&three_steps, 6), 2);
+        assert_eq!(retained_tail_start_for(&three_steps, 100), 2);
+
+        let six_steps = tool_step_history(6);
+        assert_eq!(six_steps.len(), 14);
+        assert_eq!(retained_tail_start_for(&six_steps, 6), 2);
+        assert_eq!(retained_tail_start_for(&six_steps, 7), 2);
+
+        let nine_steps = tool_step_history(9);
+        assert_eq!(nine_steps.len(), 20);
+        assert_eq!(retained_tail_start_for(&nine_steps, 6), 8);
+        assert_eq!(retained_tail_start_for(&nine_steps, 2), 16);
+        assert_eq!(retained_tail_start_for(&nine_steps, 1), 18);
+        assert_eq!(retained_tail_start_for(&nine_steps, 0), 20);
+
+        // A transcript with narration but no tool-call step has no tail to
+        // retain, so any count lands at the end.
+        let mut narration_only = tool_step_history(0);
+        narration_only.push(assistant_narration("thinking out loud", "reasoning"));
+        assert_eq!(narration_only.len(), 3);
+        assert_eq!(retained_tail_start_for(&narration_only, 1), 3);
+        assert_eq!(retained_tail_start_for(&narration_only, 6), 3);
+
+        // The six-step default is exactly the parameterized selection at six.
+        for messages in [&no_steps, &three_steps, &six_steps, &nine_steps] {
+            assert_eq!(
+                retained_tail_start(messages),
+                retained_tail_start_for(messages, 6),
+                "the default tail selection drifted from its six-step parameter"
+            );
+        }
+        assert_eq!(retained_tail_start(&nine_steps), 8);
+    }
+
+    /// Edge-case table, zero retained steps: everything after the pinned prefix
+    /// is compacted, so every tool result is stubbed with the exact bytes it
+    /// omitted, every older reasoning is cleared, and the tail begins at the end
+    /// of the transcript -- clamped to the prefix when the prefix is all there is.
+    #[test]
+    fn when_retaining_given_zero_steps_then_stubs_every_result_after_prefix() {
+        let original = tool_step_history(3);
+        let compacted =
+            compact_history_retaining(&original, 0).expect("the fixture is a paired history");
+
+        assert_eq!(
+            compacted.prefix_end, 2,
+            "the system prompt and kickoff are pinned"
+        );
+        assert_eq!(
+            compacted.tail_start, 8,
+            "no step is retained, so the tail begins at the end of the eight-message transcript"
+        );
+        assert_eq!(compacted.tail_start, compacted.messages.len());
+        assert_eq!(
+            compacted.messages.len(),
+            original.len(),
+            "compaction changes no message count"
+        );
+        assert_eq!(
+            serde_json::to_value(&compacted.messages[..2]).unwrap(),
+            serde_json::to_value(&original[..2]).unwrap(),
+            "the pinned prefix is byte-identical"
+        );
+
+        for index in [2_usize, 4, 6] {
+            assert_eq!(
+                compacted.messages[index].reasoning_content, None,
+                "older reasoning is cleared at {index}"
+            );
+            assert_eq!(
+                serde_json::to_value(&compacted.messages[index].tool_calls).unwrap(),
+                serde_json::to_value(&original[index].tool_calls).unwrap(),
+                "the tool call and its id are untouched at {index}"
+            );
+            assert_eq!(
+                compacted.messages[index].content, original[index].content,
+                "the assistant narration is untouched at {index}"
+            );
+        }
+
+        let expected_stubs = [
+            "[tool result omitted: execute_script target `return 1;`; 100 bytes omitted]",
+            "[tool result omitted: execute_script target `return 2;`; 200 bytes omitted]",
+            "[tool result omitted: execute_script target `return 3;`; 300 bytes omitted]",
+        ];
+        for (index, expected) in [3_usize, 5, 7].into_iter().zip(expected_stubs) {
+            assert_eq!(
+                compacted.messages[index].content.as_deref(),
+                Some(expected),
+                "the result at {index} is stubbed with its exact omitted byte count"
+            );
+            assert_eq!(
+                compacted.messages[index].tool_call_id, original[index].tool_call_id,
+                "the tool result id survives at {index}"
+            );
+        }
+
+        // When the pinned prefix is the whole transcript, the end-of-transcript
+        // tail is already at the prefix and stays there.
+        let prefix_only = tool_step_history(0);
+        let compacted =
+            compact_history_retaining(&prefix_only, 0).expect("the fixture is a paired history");
+        assert_eq!(compacted.prefix_end, 2);
+        assert_eq!(compacted.tail_start, 2);
+        assert_eq!(compacted.tail_start, compacted.messages.len());
+    }
+
+    /// Edge-case table: a transcript with no tool-call step reports the end of
+    /// the transcript as its tail for any retained count, while an unpaired
+    /// history is refused with the existing pairing error instead of being
+    /// stubbed into something a provider would reject.
+    #[test]
+    fn when_retaining_given_no_tool_steps_or_unpaired_history_then_reports_end_or_refuses() {
+        let mut narration_only = tool_step_history(0);
+        narration_only.push(assistant_narration("thinking out loud", "older reasoning"));
+        for retained in [0_usize, 1, 6, 100] {
+            let compacted = compact_history_retaining(&narration_only, retained)
+                .expect("a transcript with no tool calls is paired");
+            assert_eq!(
+                compacted.tail_start, 3,
+                "no step at retained {retained} means the tail is the transcript end"
+            );
+            assert_eq!(compacted.tail_start, narration_only.len());
+            assert_eq!(compacted.prefix_end, 2);
+            assert_eq!(
+                compacted.messages[2].reasoning_content, None,
+                "with no retained step the whole transcript is compacted at retained {retained}"
+            );
+        }
+
+        // An assistant step whose result never arrived is refused before any
+        // older result is stubbed: the earlier stubbable results are untouched
+        // and the error is the existing pairing refusal.
+        let mut unpaired = tool_step_history(2);
+        unpaired.push(call_group(&["call-orphan"]));
+        let expected = "the transcript leaves 1 tool call(s) unanswered";
+        for retained in [0_usize, 6] {
+            assert_eq!(
+                compact_history_retaining(&unpaired, retained)
+                    .err()
+                    .expect("an unanswered call is refused"),
+                expected,
+                "the pairing refusal is identical at retained {retained}"
+            );
+        }
+        assert_eq!(
+            compact_history(&unpaired)
+                .err()
+                .expect("an unanswered call is refused"),
+            expected,
+            "the default compaction keeps the same pairing refusal"
+        );
+
+        // An unmatched result is refused with the orphan error as well.
+        let mut orphan = tool_step_history(1);
+        orphan.push(Message::tool("missing-call", "orphan result"));
+        assert_eq!(
+            compact_history_retaining(&orphan, 0)
+                .err()
+                .expect("an unmatched result is refused"),
+            "the transcript carries a tool result without a matching tool call: missing-call"
+        );
+    }
+
+    /// Contract and invariant: the default compaction is exactly the
+    /// parameterized compaction at six retained steps -- same pinned prefix, same
+    /// stub byte counts, same cleared reasoning, same tail boundary and the same
+    /// pairing refusal -- for transcripts with zero, fewer than six, exactly six
+    /// and more than six tool-call steps.
+    #[test]
+    fn when_retaining_given_default_count_then_matches_six_step_behavior() {
+        let histories = [
+            ("no steps", tool_step_history(0), 2_usize),
+            ("fewer than six steps", tool_step_history(3), 2),
+            ("exactly six steps", tool_step_history(6), 2),
+            ("more than six steps", tool_step_history(9), 8),
+        ];
+
+        for (label, messages, expected_tail_start) in histories {
+            let default = compact_history(&messages).expect("the fixture is a paired history");
+            let parameterized =
+                compact_history_retaining(&messages, 6).expect("the fixture is a paired history");
+
+            assert_eq!(
+                default.prefix_end, 2,
+                "{label}: the system prompt and kickoff are pinned"
+            );
+            assert_eq!(
+                default.prefix_end, parameterized.prefix_end,
+                "{label}: the pinned prefix matches"
+            );
+            assert_eq!(
+                default.tail_start, expected_tail_start,
+                "{label}: the six-step tail begins at the expected index"
+            );
+            assert_eq!(
+                default.tail_start, parameterized.tail_start,
+                "{label}: the tail boundary matches"
+            );
+            assert_eq!(
+                serde_json::to_value(&default.messages).unwrap(),
+                serde_json::to_value(&parameterized.messages).unwrap(),
+                "{label}: the compacted transcript matches byte-for-byte"
+            );
+            assert_eq!(
+                serde_json::to_value(&default.messages[..2]).unwrap(),
+                serde_json::to_value(&messages[..2]).unwrap(),
+                "{label}: the pinned prefix is byte-identical"
+            );
+        }
+
+        // Fewer than six steps: every step is retained, so nothing is compacted.
+        let three_steps = tool_step_history(3);
+        let compacted = compact_history(&three_steps).expect("the fixture is a paired history");
+        assert_eq!(
+            serde_json::to_value(&compacted.messages).unwrap(),
+            serde_json::to_value(&three_steps).unwrap(),
+            "a transcript with fewer than six steps is left untouched"
+        );
+
+        // Exactly six steps: the tail starts at the first step, so again nothing
+        // is compacted.
+        let six_steps = tool_step_history(6);
+        let compacted = compact_history(&six_steps).expect("the fixture is a paired history");
+        assert_eq!(
+            serde_json::to_value(&compacted.messages).unwrap(),
+            serde_json::to_value(&six_steps).unwrap(),
+            "a transcript with exactly six steps is left untouched"
+        );
+
+        // More than six steps: the three older results are stubbed with their
+        // exact byte counts and the three older reasoning fields are cleared.
+        let nine_steps = tool_step_history(9);
+        let compacted = compact_history(&nine_steps).expect("the fixture is a paired history");
+        let expected_stubs = [
+            (
+                3_usize,
+                "[tool result omitted: execute_script target `return 1;`; 100 bytes omitted]",
+            ),
+            (
+                5,
+                "[tool result omitted: execute_script target `return 2;`; 200 bytes omitted]",
+            ),
+            (
+                7,
+                "[tool result omitted: execute_script target `return 3;`; 300 bytes omitted]",
+            ),
+        ];
+        for (index, expected) in expected_stubs {
+            assert_eq!(
+                compacted.messages[index].content.as_deref(),
+                Some(expected),
+                "the older result at {index} is stubbed with its exact byte count"
+            );
+        }
+        for index in [2_usize, 4, 6] {
+            assert_eq!(
+                compacted.messages[index].reasoning_content, None,
+                "older reasoning is cleared at {index}"
+            );
+        }
+        let retained_reasoning = [
+            (8_usize, "reasoning 4"),
+            (10, "reasoning 5"),
+            (12, "reasoning 6"),
+            (14, "reasoning 7"),
+            (16, "reasoning 8"),
+            (18, "reasoning 9"),
+        ];
+        for (index, expected) in retained_reasoning {
+            assert_eq!(
+                compacted.messages[index].reasoning_content.as_deref(),
+                Some(expected),
+                "the retained tail keeps its reasoning at {index}"
+            );
+        }
+
+        // Pairing refusals are identical through either entry point.
+        let mut unpaired = tool_step_history(2);
+        unpaired.push(call_group(&["call-orphan"]));
+        let mut orphan = tool_step_history(1);
+        orphan.push(Message::tool("missing-call", "orphan result"));
+        assert_eq!(
+            compact_history(&unpaired)
+                .err()
+                .expect("an unanswered call is refused"),
+            compact_history_retaining(&unpaired, 6)
+                .err()
+                .expect("an unanswered call is refused"),
+            "the default and parameterized pairing refusals match"
+        );
+        assert_eq!(
+            compact_history(&unpaired)
+                .err()
+                .expect("an unanswered call is refused"),
+            "the transcript leaves 1 tool call(s) unanswered"
+        );
+        assert_eq!(
+            compact_history(&orphan)
+                .err()
+                .expect("an unmatched result is refused"),
+            compact_history_retaining(&orphan, 6)
+                .err()
+                .expect("an unmatched result is refused"),
+            "the default and parameterized orphan refusals match"
+        );
     }
 
     /// Contract and invariant: an unmatched tool result stops the pass as a
@@ -9621,6 +10597,126 @@ mod tests {
         );
     }
 
+    /// Core entry-point behavior: a transcript below Tier 1 made of six
+    /// parallel multi-call steps overflows the provider, so the reactive path
+    /// shrinks the retained tail, summarizes once and retries successfully --
+    /// without counting an ordinary Tier 1 compaction.
+    #[test]
+    fn when_recovering_from_overflow_given_few_parallel_steps_then_shrinks_tail_and_retries_with_summary()
+     {
+        let script = Script::with_replies(vec![
+            Reply::Error(CallError::Api {
+                status: 400,
+                message: "context_length_exceeded: maximum context length is 32768 tokens"
+                    .to_string(),
+            }),
+            Reply::Body(reply(Some(HANDOVER_REPLY), &[])),
+            Reply::Body(reply(Some("done"), &[])),
+        ]);
+        let config = config(script.clone());
+        let original = parallel_tail_history(0, 16 * 1024);
+        let mut messages = original.clone();
+        assert!(
+            context_bytes(&config, &original, Phase::Code) <= TIER_ONE_CONTEXT_BYTES,
+            "the fixture starts below the Tier 1 watermark"
+        );
+        assert_eq!(
+            assistant_tool_steps(&original).len(),
+            RETAINED_TOOL_STEPS,
+            "the fixture holds six parallel multi-call steps"
+        );
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(
+            script.requests(),
+            3,
+            "the failed ordinary turn, one summary request, and one retried ordinary request"
+        );
+        assert_eq!(attempt.telemetry.overflow_compaction_recoveries, 1);
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+        assert_eq!(
+            attempt.telemetry.tier1_compactions, 0,
+            "overflow recovery stays distinct from ordinary Tier 1 compaction"
+        );
+
+        let sent = script.sent();
+        assert_eq!(
+            sent[1]["tools"],
+            serde_json::json!([]),
+            "the summary request advertises no tools"
+        );
+        let retried = recorded_messages(&sent[2], "messages");
+        let retried_steps = assistant_tool_steps(&retried);
+        assert!(
+            !retried_steps.is_empty(),
+            "the recovered request retains some tail steps"
+        );
+        assert!(
+            retried_steps.len() < RETAINED_TOOL_STEPS,
+            "the recovered request retains fewer than six steps: {}",
+            retried_steps.len()
+        );
+        assert_eq!(
+            retried[2].content.as_deref(),
+            Some(HANDOVER_REPLY),
+            "the accepted summary follows the pinned prefix"
+        );
+        assert!(validate_tool_pairing(&retried).is_ok());
+        assert!(
+            context_bytes(&config, &retried, Phase::Code) <= TIER_TWO_CONTEXT_BYTES,
+            "the recovered request is at or below Tier 2"
+        );
+    }
+
+    /// Edge-case boundary: a transcript with no post-prefix messages cannot be
+    /// compacted any further, so the reactive path declines the summary and the
+    /// loop reports the provider's original overflow rather than a context-guard
+    /// stop.
+    #[test]
+    fn when_recovering_given_no_post_prefix_messages_then_reports_original_overflow_without_summary()
+     {
+        let script = Script::with_replies(vec![Reply::Error(CallError::Api {
+            status: 400,
+            message: "context_length_exceeded: maximum context length is 32768 tokens".to_string(),
+        })]);
+        let config = config(script.clone());
+        let mut messages = plan_transcript();
+        let original = messages.clone();
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::Failed(FailureKind::Api)));
+        assert_eq!(
+            script.requests(),
+            1,
+            "the original overflow is reported without a summary request"
+        );
+        assert_eq!(attempt.telemetry.overflow_compaction_recoveries, 0);
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 0);
+        assert_eq!(
+            serde_json::to_value(&messages).unwrap(),
+            serde_json::to_value(&original).unwrap(),
+            "an unrecoverable overflow leaves the transcript unchanged"
+        );
+    }
+
     #[test]
     fn when_sending_turn_given_missing_reasoning_content_after_tier_one_then_summarizes_middle_and_retries()
      {
@@ -10549,7 +11645,7 @@ mod tests {
 
         let script = Script::new(vec![reply(Some(HANDOVER_REPLY), &[])]);
         let guarded_config = config(script.clone());
-        let mut messages = history_with_oversized_retained_tail();
+        let mut messages = oversized_pinned_prefix_history();
         let guarded = run_agent_loop_attempt_in(
             &mut messages,
             &guarded_config,
