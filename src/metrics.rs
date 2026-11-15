@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The version of the serialized metrics contract this crate writes.
@@ -672,6 +672,72 @@ pub fn persist_run_metrics(root: &Path, dir: &Path, metrics: &RunMetrics) -> io:
     Ok(true)
 }
 
+/// The directory a caller with no explicit diagnostic path gets: the .ejaj
+/// corpus beneath the working directory.
+const DEFAULT_CORPUS_DIR: &str = ".ejaj";
+
+/// What one diagnosis was asked to summarize.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnoseTarget {
+    /// A corpus root whose direct children are session directories.
+    Corpus(PathBuf),
+    /// One session directory holding a run's artifacts.
+    Session(PathBuf),
+}
+
+impl DiagnoseTarget {
+    /// The directory this target holds, exactly as it was resolved.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Corpus(path) | Self::Session(path) => path,
+        }
+    }
+}
+
+/// The entry names, in fixed order, that mark a directory as one session.
+///
+/// Presence alone decides, so a marker is recognized whatever kind of entry
+/// carries its name.
+const SESSION_MARKERS: [&str; 10] = [
+    METRICS_FILE_NAME,
+    "plan.md",
+    "spec.md",
+    "ticket-triage.md",
+    "queue-report.md",
+    "review.md",
+    "change-summary.md",
+    "trajectories",
+    "tickets",
+    "tools-output",
+];
+
+/// Whether the directory holds any session marker.
+fn has_session_marker(dir: &Path) -> bool {
+    SESSION_MARKERS
+        .iter()
+        .any(|marker| fs::symlink_metadata(dir.join(marker)).is_ok())
+}
+
+/// Resolve the directory one diagnosis reads.
+///
+/// No path means the working directory's .ejaj corpus, which resolves the same
+/// whether or not an uninitialized repository has created it yet. An explicit
+/// path must be a readable directory -- the read attempt itself is the check,
+/// so a missing path, a regular file and a directory the caller may not list
+/// each return their own error unchanged -- and is then classified by its
+/// session markers.
+pub fn resolve_diagnose_target(path: Option<&Path>) -> io::Result<DiagnoseTarget> {
+    let Some(path) = path else {
+        return Ok(DiagnoseTarget::Corpus(PathBuf::from(DEFAULT_CORPUS_DIR)));
+    };
+    fs::read_dir(path)?;
+    Ok(if has_session_marker(path) {
+        DiagnoseTarget::Session(path.to_path_buf())
+    } else {
+        DiagnoseTarget::Corpus(path.to_path_buf())
+    })
+}
+
 /// Render a deterministic offline Markdown scorecard over the direct child
 /// session directories of one corpus.
 ///
@@ -754,6 +820,550 @@ fn read_session_metrics(session: &Path) -> SessionMetrics {
         return SessionMetrics::Unusable;
     }
     SessionMetrics::Usable(Box::new(metrics))
+}
+
+/// The handoff files a session may carry, in the digest's fixed order.
+const HANDOFF_ARTIFACTS: [&str; 6] = [
+    "plan.md",
+    "spec.md",
+    "ticket-triage.md",
+    "queue-report.md",
+    "review.md",
+    "change-summary.md",
+];
+
+/// One session digest's accumulated Markdown lines.
+#[derive(Default)]
+struct SessionDigestAccumulator {
+    /// The digest lines, joined with newlines when rendering completes.
+    lines: Vec<String>,
+}
+
+impl SessionDigestAccumulator {
+    /// The fixed digest document with exactly one trailing newline.
+    fn render(mut self, dir: &Path) -> String {
+        self.lines.push("# Session Digest".to_string());
+        push_artifact_inventory(&mut self.lines, dir);
+        push_terminal_state(&mut self.lines, dir);
+        push_queue_status(&mut self.lines, dir);
+        let trajectories = scan_digest_trajectories(dir);
+        push_trajectories(&mut self.lines, &trajectories);
+        push_error_samples(&mut self.lines, &trajectories.samples);
+        push_spill_inventory(&mut self.lines, dir);
+        let mut digest = self.lines.join("\n");
+        digest.push('\n');
+        digest
+    }
+}
+
+/// Render a bounded, deterministic Markdown digest of one session directory.
+///
+/// Only the initial directory read can fail: a path that is not a directory or
+/// that the caller may not list returns its own read error unchanged. Every
+/// optional artifact inside a readable session is tolerated -- absent,
+/// malformed, unsupported and non-regular documents are noted rather than
+/// aborting the digest, so the fixed section order always renders with exactly
+/// one trailing newline.
+pub fn render_session_digest(dir: &Path) -> io::Result<String> {
+    fs::read_dir(dir)?;
+    Ok(SessionDigestAccumulator::default().render(dir))
+}
+
+/// Append the handoff files the session actually carries.
+fn push_artifact_inventory(lines: &mut Vec<String>, dir: &Path) {
+    push_heading(lines, "## Handoff Artifacts");
+    let present: Vec<&str> = HANDOFF_ARTIFACTS
+        .into_iter()
+        .filter(|name| dir.join(*name).is_file())
+        .collect();
+    if present.is_empty() {
+        lines.push("- None present.".to_string());
+        return;
+    }
+    for name in present {
+        lines.push(format!("- {name}"));
+    }
+}
+
+/// Append the terminal state a usable metrics document supplies, or a noted
+/// line when the document is absent or unusable.
+fn push_terminal_state(lines: &mut Vec<String>, dir: &Path) {
+    push_heading(lines, "## Terminal State");
+    match read_session_metrics(dir) {
+        SessionMetrics::Usable(metrics) => push_usable_terminal_state(lines, &metrics),
+        SessionMetrics::Absent => {
+            lines.push("- Terminal state unavailable: metrics.json is absent.".to_string());
+        }
+        SessionMetrics::Unusable => {
+            lines.push("- Terminal state unavailable: metrics.json is unusable.".to_string());
+        }
+    }
+}
+
+/// Append one usable run's terminal outcome, elapsed time and reached passes.
+fn push_usable_terminal_state(lines: &mut Vec<String>, metrics: &RunMetrics) {
+    lines.push(format!("- Terminal outcome: {}", terminal_label(metrics)));
+    lines.push(format!("- Elapsed: {} ms", metrics.elapsed_ms));
+    push_pass_state(lines, "Spec", metrics.spec_pass.as_ref());
+    push_pass_state(lines, "Tickets", metrics.tickets_pass.as_ref());
+    push_triage_state(lines, metrics.triage.as_ref());
+    push_review_state(lines, &metrics.review_rounds);
+    push_summary_state(lines, metrics.summary.as_ref());
+}
+
+/// Append one reached unattended pass's outcome and retry indicators.
+fn push_pass_state(lines: &mut Vec<String>, label: &str, pass: Option<&PassMetrics>) {
+    let Some(pass) = pass else {
+        lines.push(format!("- {label}: not reached"));
+        return;
+    };
+    lines.push(format!(
+        "- {label}: {} ({})",
+        pass_outcome_label(pass.outcome),
+        retry_indicators(pass.retried, pass.succeeded, pass.retry_reason.as_deref())
+    ));
+}
+
+/// Append the reached triage pass's outcome and retry indicators.
+fn push_triage_state(lines: &mut Vec<String>, triage: Option<&TriageMetrics>) {
+    let Some(triage) = triage else {
+        lines.push("- Triage: not reached".to_string());
+        return;
+    };
+    lines.push(format!(
+        "- Triage: {} ({})",
+        pass_outcome_label(triage.pass.outcome),
+        retry_indicators(
+            triage.pass.retried,
+            triage.pass.succeeded,
+            triage.pass.retry_reason.as_deref()
+        )
+    ));
+}
+
+/// Append every reached review round's outcome and retry indicators.
+fn push_review_state(lines: &mut Vec<String>, rounds: &[ReviewRoundMetrics]) {
+    if rounds.is_empty() {
+        lines.push("- Review: not reached".to_string());
+        return;
+    }
+    for round in rounds {
+        lines.push(format!(
+            "- Review round {}: {} ({})",
+            round.round,
+            review_outcome_label(round.outcome),
+            retry_indicators(
+                round.retried,
+                round.succeeded,
+                round.retry_reason.as_deref()
+            )
+        ));
+    }
+}
+
+/// Append the reached summary pass's stable outcome label.
+fn push_summary_state(lines: &mut Vec<String>, summary: Option<&SummaryMetrics>) {
+    let Some(summary) = summary else {
+        lines.push("- Summary: not reached".to_string());
+        return;
+    };
+    lines.push(format!(
+        "- Summary: {}",
+        summary_outcome_label(summary.outcome)
+    ));
+}
+
+/// One embedded fresh-session retry indicator triple.
+fn retry_indicators(retried: bool, succeeded: bool, reason: Option<&str>) -> String {
+    let reason = reason
+        .map(|reason| reason.trim().replace(['\n', '\r'], " "))
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or_else(|| "none".to_string());
+    format!("retried={retried}, succeeded={succeeded}, retry reason={reason}")
+}
+
+/// One session's ticket-status document disposition.
+enum QueueStatusDisposition {
+    /// The session carries no queue-status document.
+    Absent,
+    /// The present queue-status document cannot be analyzed.
+    Unusable,
+    /// The present document maps ticket identifiers to status strings.
+    Usable(BTreeMap<String, String>),
+}
+
+/// Read one session's ticket-status document without aborting the digest.
+fn read_queue_status(dir: &Path) -> QueueStatusDisposition {
+    let path = dir.join("tickets").join("queue-status.json");
+    let presence = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return QueueStatusDisposition::Absent;
+        }
+        Err(_) => return QueueStatusDisposition::Unusable,
+    };
+    let metadata = if presence.file_type().is_symlink() {
+        match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => return QueueStatusDisposition::Unusable,
+        }
+    } else {
+        presence
+    };
+    if !metadata.is_file() {
+        return QueueStatusDisposition::Unusable;
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return QueueStatusDisposition::Unusable;
+    };
+    match serde_json::from_slice::<BTreeMap<String, String>>(&bytes) {
+        Ok(statuses) => QueueStatusDisposition::Usable(statuses),
+        Err(_) => QueueStatusDisposition::Unusable,
+    }
+}
+
+/// Append per-status ticket counts and the identifiers carrying each status.
+fn push_queue_status(lines: &mut Vec<String>, dir: &Path) {
+    push_heading(lines, "## Queue Status");
+    match read_queue_status(dir) {
+        QueueStatusDisposition::Usable(statuses) => push_queue_counts(lines, statuses),
+        QueueStatusDisposition::Absent => {
+            lines.push("- Queue status: absent (tickets/queue-status.json).".to_string());
+        }
+        QueueStatusDisposition::Unusable => {
+            lines.push("- Queue status: unusable (tickets/queue-status.json).".to_string());
+        }
+    }
+}
+
+/// Append one sorted count line per observed status and its sorted ticket ids.
+fn push_queue_counts(lines: &mut Vec<String>, statuses: BTreeMap<String, String>) {
+    if statuses.is_empty() {
+        lines.push("- Queue status: empty.".to_string());
+        return;
+    }
+    let mut by_status: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (ticket, status) in statuses {
+        by_status.entry(status).or_default().push(ticket);
+    }
+    for (status, mut tickets) in by_status {
+        tickets.sort();
+        lines.push(format!(
+            "- {status} ({}): {}",
+            tickets.len(),
+            tickets.join(", ")
+        ));
+    }
+}
+
+/// The directory, under a session, that every spilled command log occupies.
+const SPILL_LOG_DIRECTORY: &str = "tools-output";
+
+/// The exact header prefix every save_spill log begins with.
+const SPILL_COMMAND_PREFIX: &[u8] = b"Command:\n";
+
+/// The exact separator between a spill log's command and its output.
+const SPILL_OUTPUT_SEPARATOR: &[u8] = b"\n\nOutput:\n";
+
+/// The originating command a save_spill-formatted log carries, or None when
+/// the exact header prefix and output separator are not both present.
+fn spill_command(bytes: &[u8]) -> Option<String> {
+    let rest = bytes.strip_prefix(SPILL_COMMAND_PREFIX)?;
+    let end = rest
+        .windows(SPILL_OUTPUT_SEPARATOR.len())
+        .position(|window| window == SPILL_OUTPUT_SEPARATOR)?;
+    Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+}
+
+/// Append every regular spill log in lexical filename order with its exact
+/// byte size and originating command, or a noted placeholder when the session
+/// has no spill directory or no regular spill files.
+fn push_spill_inventory(lines: &mut Vec<String>, dir: &Path) {
+    push_heading(lines, "## Spill Inventory");
+    let entries = scan_spill_inventory(dir);
+    if entries.is_empty() {
+        lines.push("- None recorded.".to_string());
+        return;
+    }
+    lines.extend(entries);
+}
+
+/// Read the regular files directly under a session's tools-output directory,
+/// in plain lexical filename order, skipping non-regular entries.
+fn scan_spill_inventory(dir: &Path) -> Vec<String> {
+    let directory = dir.join(SPILL_LOG_DIRECTORY);
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        files.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+            metadata.len(),
+        ));
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files
+        .into_iter()
+        .map(|(name, path, size)| spill_inventory_line(&name, size, &path))
+        .collect()
+}
+
+/// Render one spill inventory entry, adding the originating command only when
+/// the log carries a well-formed save_spill header.
+fn spill_inventory_line(name: &str, size: u64, path: &Path) -> String {
+    let command = fs::read(path).ok().and_then(|bytes| spill_command(&bytes));
+    match command {
+        Some(command) => format!("- {name} ({size} bytes): {command}"),
+        None => format!("- {name} ({size} bytes)"),
+    }
+}
+
+/// The trajectory table's columns, in fixed order.
+const TRAJECTORY_COLUMNS: [&str; 17] = [
+    "file",
+    "phase",
+    "role",
+    "model",
+    "ticket_id",
+    "attempt",
+    "steps_taken",
+    "exit_status",
+    "execute_script_failures",
+    "bash_failures",
+    "bash_output_spills",
+    "rejected_control_tool_calls",
+    "truncation_recoveries",
+    "repeated_tool_warnings",
+    "tier1_compactions",
+    "tier2_summaries_accepted",
+    "tier2_summary_failures",
+];
+
+/// The longest one extracted tool-error sample may be, in UTF-8 bytes.
+const ERROR_SAMPLE_MAX_BYTES: usize = 200;
+
+/// The most deduplicated tool-error samples one digest renders.
+const ERROR_SAMPLE_LIMIT: usize = 20;
+
+/// One trajectory file's digest-visible fields. Every field defaults, so a
+/// trajectory written before a field existed still decodes and unknown fields
+/// are ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DigestTrajectoryRecord {
+    phase: String,
+    role: String,
+    model: String,
+    ticket_id: Option<String>,
+    attempt: Option<u32>,
+    steps_taken: u64,
+    exit_status: String,
+    messages: Vec<crate::api::Message>,
+    telemetry: crate::loops::LoopTelemetry,
+}
+
+/// One session's trajectories as the digest renders them.
+#[derive(Default)]
+struct DigestTrajectories {
+    /// One rendered table row per usable trajectory, in lexical file order.
+    rows: Vec<String>,
+    /// The deduplicated tool-error samples, in first-occurrence order.
+    samples: Vec<String>,
+    /// How many unreadable or malformed trajectory files were counted once.
+    skipped: u64,
+}
+
+/// Append the trajectory table, its skipped-file count and a noted placeholder
+/// when the session carries no usable trajectory.
+fn push_trajectories(lines: &mut Vec<String>, trajectories: &DigestTrajectories) {
+    push_heading(lines, "## Trajectories");
+    if trajectories.rows.is_empty() {
+        lines.push("- None recorded.".to_string());
+    } else {
+        lines.push(table_row(&TRAJECTORY_COLUMNS));
+        let separators = vec!["---"; TRAJECTORY_COLUMNS.len()];
+        lines.push(table_row(&separators));
+        lines.extend(trajectories.rows.iter().cloned());
+    }
+    if trajectories.skipped > 0 {
+        lines.push(format!(
+            "- Skipped unusable trajectory files: {}.",
+            trajectories.skipped
+        ));
+    }
+}
+
+/// Read every <dir>/trajectories/*.traj.json file in plain lexical filename
+/// order, rendering one row per usable record and counting each unusable file
+/// once without aborting the table.
+fn scan_digest_trajectories(dir: &Path) -> DigestTrajectories {
+    let trajectories = dir.join("trajectories");
+    let Ok(entries) = fs::read_dir(&trajectories) else {
+        return DigestTrajectories::default();
+    };
+
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn_unusable(&trajectories, &error.to_string());
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(TRAJECTORY_SUFFIX) {
+            files.push((name, entry.path()));
+        }
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut digest = DigestTrajectories::default();
+    for (name, path) in files {
+        match read_digest_trajectory(&path) {
+            Some(record) => {
+                digest.rows.push(trajectory_row(&name, &record));
+                fold_error_samples(&mut digest.samples, &record);
+            }
+            None => digest.skipped = digest.skipped.saturating_add(1),
+        }
+    }
+    digest
+}
+
+/// Fold every Tool-role message that reports an error into the bounded,
+/// deduplicated sample list, preserving first-occurrence order.
+fn fold_error_samples(samples: &mut Vec<String>, record: &DigestTrajectoryRecord) {
+    for message in &record.messages {
+        if samples.len() >= ERROR_SAMPLE_LIMIT {
+            return;
+        }
+        let Some(sample) = tool_error_sample(message) else {
+            continue;
+        };
+        if !samples.contains(&sample) {
+            samples.push(sample);
+        }
+    }
+}
+
+/// The one single-line error sample a message contributes, or None when the
+/// message is not a Tool-role report that starts with [ERROR or Error:.
+fn tool_error_sample(message: &crate::api::Message) -> Option<String> {
+    if message.role != crate::api::Role::Tool {
+        return None;
+    }
+    let content = message.content.as_deref()?.trim();
+    let line = content.lines().next()?.trim();
+    if !(line.starts_with("[ERROR") || line.starts_with("Error:")) {
+        return None;
+    }
+    Some(truncate_error_sample(line))
+}
+
+/// The longest prefix of a sample of at most the byte cap, cut on a UTF-8
+/// character boundary so multi-byte text is never split.
+fn truncate_error_sample(line: &str) -> String {
+    if line.len() <= ERROR_SAMPLE_MAX_BYTES {
+        return line.to_string();
+    }
+    let mut end = ERROR_SAMPLE_MAX_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].to_string()
+}
+
+/// Append the deduplicated tool-error samples, or a noted placeholder when the
+/// session recorded none.
+fn push_error_samples(lines: &mut Vec<String>, samples: &[String]) {
+    push_heading(lines, "## Error Samples");
+    if samples.is_empty() {
+        lines.push("- None recorded.".to_string());
+        return;
+    }
+    for sample in samples {
+        lines.push(format!("- {sample}"));
+    }
+}
+
+/// Read one trajectory document the digest can render, or note the file
+/// unusable and return None so the surrounding table still renders.
+fn read_digest_trajectory(path: &Path) -> Option<DigestTrajectoryRecord> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            warn_unusable(path, "not a regular file");
+            return None;
+        }
+        Err(error) => {
+            warn_unusable(path, &error.to_string());
+            return None;
+        }
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warn_unusable(path, &error.to_string());
+            return None;
+        }
+    };
+    match serde_json::from_slice::<DigestTrajectoryRecord>(&bytes) {
+        Ok(record) => Some(record),
+        Err(error) => {
+            warn_unusable(path, &error.to_string());
+            None
+        }
+    }
+}
+
+/// Render one table row for a usable trajectory: its identity, outcome and the
+/// nine telemetry counters that explain the run's friction.
+fn trajectory_row(name: &str, record: &DigestTrajectoryRecord) -> String {
+    let telemetry = &record.telemetry;
+    let cells: Vec<String> = vec![
+        name.to_string(),
+        record.phase.clone(),
+        record.role.clone(),
+        record.model.clone(),
+        record.ticket_id.clone().unwrap_or_default(),
+        record
+            .attempt
+            .map(|attempt| attempt.to_string())
+            .unwrap_or_default(),
+        record.steps_taken.to_string(),
+        record.exit_status.clone(),
+        telemetry.execute_script_failures.to_string(),
+        telemetry.bash_failures.to_string(),
+        telemetry.bash_output_spills.to_string(),
+        telemetry.rejected_control_tool_calls.to_string(),
+        telemetry.truncation_recoveries.to_string(),
+        telemetry.repeated_tool_warnings.to_string(),
+        telemetry.tier1_compactions.to_string(),
+        telemetry.tier2_summaries_accepted.to_string(),
+        telemetry.tier2_summary_failures.to_string(),
+    ];
+    let cells: Vec<&str> = cells.iter().map(String::as_str).collect();
+    table_row(&cells)
+}
+
+/// One Markdown table row holding exactly these cells.
+fn table_row(cells: &[&str]) -> String {
+    format!("| {} |", cells.join(" | "))
 }
 
 /// One mode's analyzed-run totals.
@@ -1596,6 +2206,53 @@ mod tests {
         dir
     }
 
+    /// The fixed digest section headings, in the order a session digest
+    /// always renders them.
+    const DIGEST_SECTIONS: [&str; 6] = [
+        "## Handoff Artifacts",
+        "## Terminal State",
+        "## Queue Status",
+        "## Trajectories",
+        "## Error Samples",
+        "## Spill Inventory",
+    ];
+
+    /// Assert every fixed digest section appears once and in the fixed order.
+    fn assert_digest_section_order(digest: &str) {
+        let mut previous = None;
+        for heading in DIGEST_SECTIONS {
+            let index = digest
+                .find(heading)
+                .unwrap_or_else(|| panic!("the digest must contain the {heading} section"));
+            if let Some(previous) = previous {
+                assert!(
+                    index > previous,
+                    "{heading} must follow the previous section in the fixed order"
+                );
+            }
+            previous = Some(index);
+        }
+    }
+
+    /// Write the queue-status document a session's ticket directory carries.
+    fn write_queue_status(session: &Path, statuses: &serde_json::Value) {
+        let tickets = session.join("tickets");
+        fs::create_dir_all(&tickets).expect("the ticket directory should be creatable");
+        fs::write(
+            tickets.join("queue-status.json"),
+            serde_json::to_vec(statuses).expect("the queue status should serialize"),
+        )
+        .expect("the queue status should persist");
+    }
+
+    /// Count the newline characters at the very end of a document.
+    fn trailing_newline_count(text: &str) -> usize {
+        text.chars()
+            .rev()
+            .take_while(|character| *character == '\n')
+            .count()
+    }
+
     /// The fixed scorecard section order every rendered report preserves.
     const REPORT_SECTIONS: [&str; 10] = [
         "# ejaj Execution Metrics",
@@ -1953,6 +2610,28 @@ mod tests {
     fn write_trajectory(dir: &Path, name: &str, record: &serde_json::Value) {
         fs::write(dir.join(name), serde_json::to_vec_pretty(record).unwrap())
             .expect("the trajectory should be writable");
+    }
+
+    /// Write one trajectory document under a session's trajectories directory.
+    fn write_session_trajectory(session: &Path, name: &str, record: &serde_json::Value) {
+        let dir = session.join("trajectories");
+        fs::create_dir_all(&dir).expect("the trajectories directory should be creatable");
+        write_trajectory(&dir, name, record);
+    }
+
+    /// Write one save_spill-formatted log under a session's tools-output
+    /// directory and return the exact byte size that was persisted.
+    fn write_spill_log(session: &Path, name: &str, command: &str, output: &[u8]) -> usize {
+        let dir = session.join("tools-output");
+        fs::create_dir_all(&dir).expect("the spill directory should be creatable");
+        let mut contents = Vec::new();
+        contents.extend_from_slice(b"Command:\n");
+        contents.extend_from_slice(command.as_bytes());
+        contents.extend_from_slice(b"\n\nOutput:\n");
+        contents.extend_from_slice(output);
+        let size = contents.len();
+        fs::write(dir.join(name), contents).expect("the spill log should persist");
+        size
     }
 
     /// A mid-mode configuration with no rates: enough for the pure aggregation
@@ -3910,5 +4589,1066 @@ mod tests {
             denied_root.is_err(),
             "a corpus-directory read error other than not-found is returned"
         );
+    }
+
+    /// Core entry-point behavior: a caller with no path always targets the
+    /// working directory's .ejaj corpus, whether or not that directory exists,
+    /// because the default resolution never consults the filesystem.
+    #[test]
+    fn when_target_is_resolved_given_no_path_then_returns_dot_ejaj_corpus() {
+        let corpus_present = Path::new(".ejaj").is_dir();
+        let target = resolve_diagnose_target(None)
+            .expect("the default corpus resolves without a filesystem read");
+
+        assert_eq!(
+            target,
+            DiagnoseTarget::Corpus(PathBuf::from(".ejaj")),
+            "the default target is the .ejaj corpus beneath the working directory \
+             (present before the call: {corpus_present})"
+        );
+        assert_eq!(
+            target.path(),
+            Path::new(".ejaj"),
+            "the accessor returns exactly the unnormalized relative default"
+        );
+        assert_eq!(
+            target.path().as_os_str(),
+            std::ffi::OsStr::new(".ejaj"),
+            "the default path keeps its literal spelling"
+        );
+    }
+
+    /// Core entry-point behavior: the accessor hands back exactly the path the
+    /// variant holds, with no normalization, joining or separator collapsing.
+    #[test]
+    fn when_path_is_read_given_either_variant_then_returns_held_path() {
+        let unnormalized = "./sessions/../sessions//run-1/";
+
+        let corpus = DiagnoseTarget::Corpus(PathBuf::from(unnormalized));
+        let session = DiagnoseTarget::Session(PathBuf::from(unnormalized));
+
+        assert_eq!(
+            corpus.path(),
+            Path::new(unnormalized),
+            "the corpus variant holds its path"
+        );
+        assert_eq!(
+            session.path(),
+            Path::new(unnormalized),
+            "the session variant holds its path"
+        );
+        assert_eq!(
+            corpus.path().as_os_str(),
+            std::ffi::OsStr::new(unnormalized),
+            "the corpus variant keeps the redundant components and separators verbatim"
+        );
+        assert_eq!(
+            session.path().as_os_str(),
+            std::ffi::OsStr::new(unnormalized),
+            "the session variant keeps the redundant components and separators verbatim"
+        );
+    }
+
+    /// Edge case table: a readable explicit directory is a session for each
+    /// marker on its own, and a corpus when it holds none of them -- including
+    /// when it holds unrelated entries or session children.
+    #[test]
+    fn when_target_is_resolved_given_explicit_directory_then_classifies_by_session_marker() {
+        let root = scratch_dir("diagnose-classify");
+
+        let expected_markers = [
+            METRICS_FILE_NAME,
+            "plan.md",
+            "spec.md",
+            "ticket-triage.md",
+            "queue-report.md",
+            "review.md",
+            "change-summary.md",
+            "trajectories",
+            "tickets",
+            "tools-output",
+        ];
+        for (index, marker) in expected_markers.into_iter().enumerate() {
+            let dir = root.join(format!("session-{index}"));
+            fs::create_dir_all(&dir).unwrap();
+            if marker.ends_with(".md") || marker == METRICS_FILE_NAME {
+                fs::write(dir.join(marker), "handoff").unwrap();
+            } else {
+                fs::create_dir_all(dir.join(marker)).unwrap();
+            }
+
+            let target = resolve_diagnose_target(Some(&dir))
+                .unwrap_or_else(|error| panic!("{marker}: a readable directory resolves: {error}"));
+            assert_eq!(
+                target,
+                DiagnoseTarget::Session(dir.clone()),
+                "{marker} alone marks the directory as one session"
+            );
+            assert_eq!(
+                target.path().as_os_str(),
+                dir.as_os_str(),
+                "{marker}: the session target holds the exact explicit path"
+            );
+        }
+
+        // Presence alone decides: a directory marker that only exists as a
+        // plain file still marks the directory as a session.
+        let plain_marker = root.join("session-plain-marker");
+        fs::create_dir_all(&plain_marker).unwrap();
+        fs::write(plain_marker.join("tickets"), "").unwrap();
+        assert_eq!(
+            resolve_diagnose_target(Some(&plain_marker)).expect("a present entry resolves"),
+            DiagnoseTarget::Session(plain_marker.clone()),
+            "an existing marker entry of any kind marks a session"
+        );
+
+        // No marker at all: a corpus, even with unrelated entries present and
+        // even when its children are themselves sessions.
+        let corpus = root.join("corpus");
+        fs::create_dir_all(corpus.join("run-1").join("trajectories")).unwrap();
+        fs::write(corpus.join("notes.txt"), "not a marker").unwrap();
+        let target =
+            resolve_diagnose_target(Some(&corpus)).expect("an unmarked directory resolves");
+        assert_eq!(
+            target,
+            DiagnoseTarget::Corpus(corpus.clone()),
+            "a directory without any marker is a corpus"
+        );
+        assert_eq!(
+            target.path().as_os_str(),
+            corpus.as_os_str(),
+            "the corpus target holds the exact explicit path"
+        );
+
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(
+            resolve_diagnose_target(Some(&empty)).expect("an empty directory resolves"),
+            DiagnoseTarget::Corpus(empty.clone()),
+            "an empty directory is a corpus"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case: an explicit target that is missing, is a regular file, or is
+    /// an unreadable directory returns the underlying read error unchanged.
+    #[test]
+    fn when_target_is_resolved_given_missing_or_file_path_then_returns_read_error() {
+        let root = scratch_dir("diagnose-errors");
+
+        let missing = root.join("missing");
+        let expected = fs::read_dir(&missing).expect_err("a missing path cannot be listed");
+        let error = resolve_diagnose_target(Some(&missing))
+            .expect_err("a missing path is not a diagnostic target");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::NotFound,
+            "a missing path surfaces its own not-found error"
+        );
+        assert_eq!(
+            error.to_string(),
+            expected.to_string(),
+            "the underlying read error text is returned unchanged"
+        );
+
+        let file = root.join("run-1");
+        fs::write(&file, "a regular file is not a session directory").unwrap();
+        let expected =
+            fs::read_dir(&file).expect_err("a regular file cannot be listed as a directory");
+        let error = resolve_diagnose_target(Some(&file))
+            .expect_err("a regular file is not a diagnostic target");
+        assert_eq!(
+            error.kind(),
+            expected.kind(),
+            "a regular file surfaces its own read error kind"
+        );
+        assert_eq!(
+            error.to_string(),
+            expected.to_string(),
+            "the underlying read error text is returned unchanged"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let denied = root.join("denied");
+            fs::create_dir_all(&denied).unwrap();
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+            let enforced = fs::read_dir(&denied).is_err();
+            if enforced {
+                let expected =
+                    fs::read_dir(&denied).expect_err("the denied directory cannot be listed");
+                let error = resolve_diagnose_target(Some(&denied))
+                    .expect_err("an unreadable directory is not a diagnostic target");
+                assert_eq!(
+                    error.kind(),
+                    expected.kind(),
+                    "an unreadable directory surfaces its own read error kind"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    expected.to_string(),
+                    "the underlying read error text is returned unchanged"
+                );
+            }
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a readable session with no optional
+    /// artifacts still renders a complete, fixed-section digest.
+    #[test]
+    fn when_digest_is_rendered_given_empty_session_then_returns_noted_sections_with_single_trailing_newline()
+     {
+        let root = scratch_dir("digest-empty");
+        let digest = render_session_digest(&root).expect("an empty session directory is readable");
+
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+        assert_digest_section_order(&digest);
+        assert!(has_line(
+            report_section(&digest, "## Handoff Artifacts"),
+            "- None present."
+        ));
+        assert!(has_line(
+            report_section(&digest, "## Terminal State"),
+            "- Terminal state unavailable: metrics.json is absent."
+        ));
+        assert!(has_line(
+            report_section(&digest, "## Queue Status"),
+            "- Queue status: absent (tickets/queue-status.json)."
+        ));
+        for heading in ["## Trajectories", "## Error Samples", "## Spill Inventory"] {
+            assert!(
+                has_line(report_section(&digest, heading), "- None recorded."),
+                "{heading} is noted empty: {digest}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a rich session names the present handoff
+    /// artifacts and renders terminal, phase, retry and queue measurements.
+    #[test]
+    fn when_digest_is_rendered_given_rich_session_then_lists_artifacts_terminal_and_queue_statuses()
+    {
+        let root = scratch_dir("digest-rich");
+        let present_artifacts = [
+            "plan.md",
+            "spec.md",
+            "ticket-triage.md",
+            "review.md",
+            "change-summary.md",
+        ];
+        for name in present_artifacts {
+            fs::write(root.join(name), "handoff").expect("the handoff artifact should persist");
+        }
+
+        let mut metrics = base_session("mid", TerminalOutcome::Retry, 4_321);
+        metrics.terminal_detail = Some("review".to_string());
+        metrics.spec_pass = Some(PassMetrics {
+            elapsed_ms: 11,
+            outcome: PassOutcome::Handoff,
+            retried: true,
+            retry_reason: Some("ended its turn".to_string()),
+            succeeded: true,
+        });
+        metrics.tickets_pass = Some(PassMetrics {
+            elapsed_ms: 12,
+            outcome: PassOutcome::TurnEnd,
+            retried: false,
+            retry_reason: None,
+            succeeded: false,
+        });
+        metrics.triage = Some(TriageMetrics {
+            pass: PassMetrics {
+                elapsed_ms: 13,
+                outcome: PassOutcome::FailedApi,
+                retried: true,
+                retry_reason: Some("transport".to_string()),
+                succeeded: false,
+            },
+            ..TriageMetrics::default()
+        });
+        metrics.review_rounds = vec![
+            ReviewRoundMetrics {
+                round: 1,
+                outcome: ReviewRoundOutcome::FixesQueued,
+                retried: true,
+                retry_reason: Some("malformed report".to_string()),
+                succeeded: true,
+                ..ReviewRoundMetrics::default()
+            },
+            ReviewRoundMetrics {
+                round: 2,
+                outcome: ReviewRoundOutcome::Passed,
+                retried: false,
+                retry_reason: None,
+                succeeded: true,
+                ..ReviewRoundMetrics::default()
+            },
+        ];
+        metrics.summary = Some(SummaryMetrics {
+            outcome: SummaryOutcome::Accepted,
+            ..SummaryMetrics::default()
+        });
+        fs::write(
+            root.join(METRICS_FILE_NAME),
+            serde_json::to_vec_pretty(&metrics).expect("the run metrics should serialize"),
+        )
+        .expect("the run metrics should persist");
+        write_queue_status(
+            &root,
+            &serde_json::json!({
+                "z9": "completed",
+                "a1": "completed",
+                "m5": "failed",
+                "b2": "pending"
+            }),
+        );
+
+        let digest = render_session_digest(&root).expect("a rich session directory is readable");
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+        assert_digest_section_order(&digest);
+
+        let artifacts = report_section(&digest, "## Handoff Artifacts");
+        for name in present_artifacts {
+            assert!(
+                has_line(artifacts, &format!("- {name}")),
+                "the digest names the present {name}: {digest}"
+            );
+        }
+        assert!(
+            !artifacts.contains("queue-report.md"),
+            "an absent handoff artifact is never named as present: {digest}"
+        );
+
+        for expected in [
+            "- Terminal outcome: retry: review",
+            "- Elapsed: 4321 ms",
+            "- Spec: handoff (retried=true, succeeded=true, retry reason=ended its turn)",
+            "- Tickets: turn_end (retried=false, succeeded=false, retry reason=none)",
+            "- Triage: failed_api (retried=true, succeeded=false, retry reason=transport)",
+            "- Review round 1: fixes_queued (retried=true, succeeded=true, retry reason=malformed report)",
+            "- Review round 2: passed (retried=false, succeeded=true, retry reason=none)",
+            "- Summary: accepted",
+        ] {
+            assert!(
+                has_line(&digest, expected),
+                "the digest carries '{expected}': {digest}"
+            );
+        }
+
+        let queue = report_section(&digest, "## Queue Status");
+        for expected in [
+            "- completed (2): a1, z9",
+            "- failed (1): m5",
+            "- pending (1): b2",
+        ] {
+            assert!(
+                has_line(queue, expected),
+                "the queue section carries '{expected}': {digest}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case table: every metrics disposition other than a usable
+    /// version-2 document still leaves the rest of the digest intact.
+    #[test]
+    fn when_digest_is_rendered_given_absent_or_unusable_metrics_then_notes_terminal_state_without_aborting()
+     {
+        let root = scratch_dir("digest-metrics-dispositions");
+        for (case, expected) in [
+            ("absent", "absent"),
+            ("malformed", "unusable"),
+            ("unsupported", "unusable"),
+            ("non-regular", "unusable"),
+        ] {
+            let session = root.join(case);
+            fs::create_dir_all(&session).expect("the session directory should be creatable");
+            match case {
+                "malformed" => fs::write(session.join(METRICS_FILE_NAME), b"{\"schema_version\":")
+                    .expect("the malformed metrics document should persist"),
+                "unsupported" => {
+                    let mut metrics = base_session("mid", TerminalOutcome::Complete, 100);
+                    metrics.schema_version = METRICS_SCHEMA_VERSION + 1;
+                    fs::write(
+                        session.join(METRICS_FILE_NAME),
+                        serde_json::to_vec_pretty(&metrics).expect("the metrics should serialize"),
+                    )
+                    .expect("the unsupported metrics document should persist");
+                }
+                "non-regular" => fs::create_dir_all(session.join(METRICS_FILE_NAME))
+                    .expect("a non-regular metrics entry should be creatable"),
+                _ => {}
+            }
+
+            let digest = render_session_digest(&session)
+                .unwrap_or_else(|error| panic!("the {case} metrics case must not abort: {error}"));
+            let terminal = report_section(&digest, "## Terminal State");
+            let expected_line =
+                format!("- Terminal state unavailable: metrics.json is {expected}.");
+            assert!(
+                has_line(terminal, &expected_line),
+                "the {case} metrics case is noted as {expected}: {digest}"
+            );
+            assert_eq!(
+                trailing_newline_count(&digest),
+                1,
+                "the digest still ends with exactly one trailing newline: {digest}"
+            );
+            assert!(has_line(
+                report_section(&digest, "## Handoff Artifacts"),
+                "- None present."
+            ));
+            assert!(has_line(
+                report_section(&digest, "## Queue Status"),
+                "- Queue status: absent (tickets/queue-status.json)."
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case table: every queue-status disposition other than a usable
+    /// object mapping still leaves the rest of the digest intact.
+    #[test]
+    fn when_digest_is_rendered_given_unusable_queue_status_then_notes_it_without_aborting() {
+        let root = scratch_dir("digest-queue-dispositions");
+        for (case, expected) in [
+            ("absent", "absent"),
+            ("malformed", "unusable"),
+            ("wrong-shape", "unusable"),
+        ] {
+            let session = root.join(case);
+            fs::create_dir_all(&session).expect("the session directory should be creatable");
+            match case {
+                "malformed" => {
+                    let tickets = session.join("tickets");
+                    fs::create_dir_all(&tickets).expect("the ticket directory should be creatable");
+                    fs::write(tickets.join("queue-status.json"), b"{not json")
+                        .expect("the malformed queue status should persist");
+                }
+                "wrong-shape" => {
+                    write_queue_status(&session, &serde_json::json!({"t1": 7}));
+                }
+                _ => {}
+            }
+
+            let digest = render_session_digest(&session)
+                .unwrap_or_else(|error| panic!("the {case} queue case must not abort: {error}"));
+            let queue = report_section(&digest, "## Queue Status");
+            let expected_line = format!("- Queue status: {expected} (tickets/queue-status.json).");
+            assert!(
+                has_line(queue, &expected_line),
+                "the {case} queue case is noted as {expected}: {digest}"
+            );
+            assert_eq!(
+                trailing_newline_count(&digest),
+                1,
+                "the digest still ends with exactly one trailing newline: {digest}"
+            );
+            assert!(has_line(
+                report_section(&digest, "## Terminal State"),
+                "- Terminal state unavailable: metrics.json is absent."
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Boundary: a path that is not a directory, or a directory the caller may
+    /// not list, returns the underlying read error unchanged.
+    #[test]
+    fn when_digest_is_rendered_given_file_or_unreadable_session_then_returns_read_error() {
+        let root = scratch_dir("digest-read-errors");
+
+        let file = root.join("regular-file");
+        fs::write(&file, "a regular file is not a session directory")
+            .expect("the regular file should persist");
+        let expected = fs::read_dir(&file).expect_err("a regular file cannot be listed");
+        let error =
+            render_session_digest(&file).expect_err("a regular file is not a session directory");
+        assert_eq!(
+            error.kind(),
+            expected.kind(),
+            "a regular file surfaces its own read error kind"
+        );
+        assert_eq!(
+            error.to_string(),
+            expected.to_string(),
+            "the underlying read error text is returned unchanged"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let denied = root.join("denied");
+            fs::create_dir_all(&denied).expect("the denied directory should be creatable");
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o000))
+                .expect("the directory permissions should be settable");
+            let enforced = fs::read_dir(&denied).is_err();
+            if enforced {
+                let expected =
+                    fs::read_dir(&denied).expect_err("the denied directory cannot be listed");
+                let error = render_session_digest(&denied)
+                    .expect_err("an unreadable directory is not a session directory");
+                assert_eq!(
+                    error.kind(),
+                    expected.kind(),
+                    "an unreadable directory surfaces its own read error kind"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    expected.to_string(),
+                    "the underlying read error text is returned unchanged"
+                );
+            }
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o755))
+                .expect("the directory permissions should be restorable");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The trajectory table header the digest always renders above its rows.
+    const TRAJECTORY_HEADER: &str = "| file | phase | role | model | ticket_id | attempt | steps_taken | exit_status | execute_script_failures | bash_failures | bash_output_spills | rejected_control_tool_calls | truncation_recoveries | repeated_tool_warnings | tier1_compactions | tier2_summaries_accepted | tier2_summary_failures |";
+
+    /// Core entry-point behavior: every usable trajectory renders one
+    /// deterministic table row, in plain lexical filename order, carrying its
+    /// identity, outcome and all nine telemetry counters.
+    #[test]
+    fn when_digest_is_rendered_given_valid_trajectories_then_lists_rows_in_lexical_order_with_telemetry()
+     {
+        let root = scratch_dir("digest-trajectory-rows");
+        write_session_trajectory(
+            &root,
+            "c-review.traj.json",
+            &serde_json::json!({
+                "phase": "review",
+                "role": "giga",
+                "model": "giga-model",
+                "ticket_id": "t3",
+                "attempt": 3,
+                "steps_taken": 9,
+                "exit_status": "step_budget",
+                "messages": [],
+                "telemetry": {
+                    "truncation_recoveries": 21,
+                    "repeated_tool_warnings": 22
+                }
+            }),
+        );
+        write_session_trajectory(
+            &root,
+            "a-plan.traj.json",
+            &serde_json::json!({
+                "phase": "plan",
+                "role": "mid",
+                "model": "mid-model",
+                "ticket_id": "t1",
+                "attempt": 1,
+                "steps_taken": 4,
+                "exit_status": "complete",
+                "messages": [],
+                "telemetry": {
+                    "execute_script_failures": 1,
+                    "bash_failures": 2,
+                    "bash_output_spills": 3,
+                    "rejected_control_tool_calls": 4,
+                    "truncation_recoveries": 5,
+                    "repeated_tool_warnings": 6,
+                    "tier1_compactions": 7,
+                    "tier2_summaries_accepted": 8,
+                    "tier2_summary_failures": 9
+                }
+            }),
+        );
+        write_session_trajectory(
+            &root,
+            "b-code.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "smoll",
+                "model": "smoll-model",
+                "ticket_id": "t2",
+                "attempt": 2,
+                "steps_taken": 7,
+                "exit_status": "turn_end",
+                "messages": [],
+                "telemetry": {
+                    "bash_output_spills": 11,
+                    "tier1_compactions": 12,
+                    "tier2_summaries_accepted": 13
+                }
+            }),
+        );
+
+        let digest = render_session_digest(&root).expect("a session with trajectories is readable");
+        let trajectories = report_section(&digest, "## Trajectories");
+
+        let plan_row = "| a-plan.traj.json | plan | mid | mid-model | t1 | 1 | 4 | complete | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |";
+        let code_row = "| b-code.traj.json | code | smoll | smoll-model | t2 | 2 | 7 | turn_end | 0 | 0 | 11 | 0 | 0 | 0 | 12 | 13 | 0 |";
+        let review_row = "| c-review.traj.json | review | giga | giga-model | t3 | 3 | 9 | step_budget | 0 | 0 | 0 | 0 | 21 | 22 | 0 | 0 | 0 |";
+
+        assert!(
+            has_line(trajectories, TRAJECTORY_HEADER),
+            "the trajectory table names every column: {digest}"
+        );
+        for row in [plan_row, code_row, review_row] {
+            assert!(
+                has_line(trajectories, row),
+                "the trajectory table carries '{row}': {digest}"
+            );
+        }
+        let plan_index = trajectories
+            .find(plan_row)
+            .expect("the plan trajectory row is present");
+        let code_index = trajectories
+            .find(code_row)
+            .expect("the code trajectory row is present");
+        let review_index = trajectories
+            .find(review_row)
+            .expect("the review trajectory row is present");
+        assert!(
+            plan_index < code_index && code_index < review_index,
+            "trajectory rows follow plain lexical filename order: {digest}"
+        );
+        assert!(
+            !trajectories.contains("- None recorded."),
+            "a session with usable trajectories never notes the table empty: {digest}"
+        );
+        assert!(
+            !trajectories.contains("Skipped unusable"),
+            "a fully usable trajectory table reports no skipped files: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest still ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case table: an absent ticket, attempt, identity or telemetry value
+    /// decodes to its empty or zero rendering, and unknown fields are ignored.
+    #[test]
+    fn when_digest_is_rendered_given_missing_optional_trajectory_fields_then_renders_empty_and_zero_values()
+     {
+        let root = scratch_dir("digest-trajectory-defaults");
+        write_session_trajectory(&root, "empty.traj.json", &serde_json::json!({}));
+        write_session_trajectory(
+            &root,
+            "minimal.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "mid",
+                "model": "mid-model",
+                "steps_taken": 3,
+                "exit_status": "turn_end",
+                "unknown_future_field": {"nested": [1, 2, 3]}
+            }),
+        );
+
+        let digest =
+            render_session_digest(&root).expect("a session with minimal trajectories is readable");
+        let trajectories = report_section(&digest, "## Trajectories");
+
+        assert!(
+            has_line(
+                trajectories,
+                "| empty.traj.json |  |  |  |  |  | 0 |  | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"
+            ),
+            "an empty trajectory renders empty identity fields and zero counters: {digest}"
+        );
+        assert!(
+            has_line(
+                trajectories,
+                "| minimal.traj.json | code | mid | mid-model |  |  | 3 | turn_end | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"
+            ),
+            "an absent ticket and attempt render empty while the known fields render: {digest}"
+        );
+        assert!(
+            !trajectories.contains("unknown_future_field"),
+            "unknown trajectory fields are ignored: {digest}"
+        );
+        assert!(
+            !trajectories.contains("Skipped unusable"),
+            "a decodable trajectory with absent fields is never skipped: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case table: a malformed, wrong-type or unreadable trajectory file is
+    /// counted once and reported, while a usable sibling still renders.
+    #[test]
+    fn when_digest_is_rendered_given_malformed_or_unusable_trajectories_then_counts_skipped_and_keeps_siblings()
+     {
+        let root = scratch_dir("digest-trajectory-skips");
+        write_session_trajectory(
+            &root,
+            "good.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "mid",
+                "model": "mid-model",
+                "ticket_id": "t7",
+                "attempt": 1,
+                "steps_taken": 2,
+                "exit_status": "complete",
+                "messages": []
+            }),
+        );
+        let dir = root.join("trajectories");
+        fs::write(dir.join("broken.traj.json"), b"{\"phase\": ")
+            .expect("the malformed trajectory should persist");
+        fs::write(
+            dir.join("wrong-type.traj.json"),
+            br#"{"steps_taken": "many"}"#,
+        )
+        .expect("the wrong-type trajectory should persist");
+        fs::create_dir_all(dir.join("unreadable.traj.json"))
+            .expect("a non-regular trajectory entry should be creatable");
+        fs::write(dir.join("notes.json"), b"not a trajectory at all")
+            .expect("a non-trajectory document should persist");
+
+        let digest = render_session_digest(&root)
+            .unwrap_or_else(|error| panic!("unusable trajectories must not abort: {error}"));
+        let trajectories = report_section(&digest, "## Trajectories");
+
+        assert!(
+            has_line(
+                trajectories,
+                "| good.traj.json | code | mid | mid-model | t7 | 1 | 2 | complete | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"
+            ),
+            "the usable sibling still renders its row: {digest}"
+        );
+        assert!(
+            has_line(trajectories, "- Skipped unusable trajectory files: 3."),
+            "each unusable trajectory is counted once: {digest}"
+        );
+        assert_eq!(
+            trajectories
+                .matches("Skipped unusable trajectory files")
+                .count(),
+            1,
+            "the skipped count is reported exactly once: {digest}"
+        );
+        assert!(
+            !trajectories.contains("broken.traj.json")
+                && !trajectories.contains("wrong-type.traj.json")
+                && !trajectories.contains("unreadable.traj.json"),
+            "an unusable trajectory never renders a row: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Contract and invariant: only Tool-role messages that start with
+    /// [ERROR or Error: after trimming contribute a single-line sample; exact
+    /// duplicates collapse in first-occurrence order, at most 20 samples
+    /// render, and every sample is truncated to at most 200 UTF-8 bytes.
+    #[test]
+    fn when_digest_is_rendered_given_tool_error_messages_then_deduplicates_truncates_and_caps_samples()
+     {
+        let root = scratch_dir("digest-error-samples");
+        let long_sample = format!("[ERROR] {}", "é".repeat(120));
+        write_session_trajectory(
+            &root,
+            "a-errors.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "mid",
+                "model": "mid-model",
+                "messages": [
+                    {"role": "tool", "content": "[ERROR] bash failed: exit 1"},
+                    {"role": "tool", "content": "  Error: script timed out  "},
+                    {"role": "tool", "content": "[ERROR] bash failed: exit 1"},
+                    {"role": "assistant", "content": "[ERROR] assistant narration"},
+                    {"role": "user", "content": "Error: user complaint"},
+                    {"role": "system", "content": "[ERROR] system prompt"},
+                    {"role": "tool", "content": "all green"},
+                    {"role": "tool", "content": "[ERROR] first line\nsecond line"},
+                    {"role": "tool", "content": long_sample}
+                ]
+            }),
+        );
+        let mut many = Vec::new();
+        for index in 1..=25 {
+            many.push(serde_json::json!({
+                "role": "tool",
+                "content": format!("[ERROR] distinct failure {index:02}")
+            }));
+        }
+        write_session_trajectory(
+            &root,
+            "b-many.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "mid",
+                "model": "mid-model",
+                "messages": many
+            }),
+        );
+
+        let digest = render_session_digest(&root).expect("a session with errors is readable");
+        let errors = report_section(&digest, "## Error Samples");
+        let samples: Vec<&str> = errors
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .collect();
+
+        assert_eq!(
+            samples.len(),
+            20,
+            "no more than 20 deduplicated samples render: {digest}"
+        );
+        assert_eq!(samples[0], "- [ERROR] bash failed: exit 1");
+        assert_eq!(samples[1], "- Error: script timed out");
+        assert_eq!(samples[2], "- [ERROR] first line");
+
+        let truncated = samples[3]
+            .strip_prefix("- ")
+            .expect("a rendered sample carries its bullet");
+        assert!(
+            truncated.starts_with("[ERROR] é"),
+            "the multi-byte sample keeps its prefix: {digest}"
+        );
+        assert_eq!(
+            truncated.len(),
+            200,
+            "a long multi-byte sample is truncated to exactly 200 bytes: {digest}"
+        );
+        assert!(
+            truncated.chars().count() == 104 && truncated.ends_with('é'),
+            "the cut lands on a character boundary instead of splitting é: {digest}"
+        );
+        assert_eq!(samples[19], "- [ERROR] distinct failure 16");
+
+        for excluded in [
+            "assistant narration",
+            "user complaint",
+            "system prompt",
+            "all green",
+            "second line",
+        ] {
+            assert!(
+                !errors.contains(excluded),
+                "a non-contributing message never becomes a sample: {digest}"
+            );
+        }
+        assert_eq!(
+            errors.matches("bash failed: exit 1").count(),
+            1,
+            "a duplicated failure text appears once: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: every regular spill log renders its filename,
+    /// exact byte size and originating command in plain lexical filename order.
+    #[test]
+    fn when_digest_is_rendered_given_spill_logs_then_lists_sizes_and_originating_commands_in_lexical_order()
+     {
+        let root = scratch_dir("digest-spill-inventory");
+        write_spill_log(&root, "b-second.log", "bash verify.sh", b"failed\n");
+        write_spill_log(&root, "c-third.log", "git status --short", b"?? x\n");
+        write_spill_log(&root, "a-first.log", "cargo test metrics", b"ok\n");
+
+        let digest = render_session_digest(&root).expect("a session with spill logs is readable");
+        let spills = report_section(&digest, "## Spill Inventory");
+
+        let first = "- a-first.log (40 bytes): cargo test metrics";
+        let second = "- b-second.log (40 bytes): bash verify.sh";
+        let third = "- c-third.log (42 bytes): git status --short";
+        for row in [first, second, third] {
+            assert!(
+                has_line(spills, row),
+                "the spill inventory carries '{row}': {digest}"
+            );
+        }
+        let first_index = spills
+            .find(first)
+            .expect("the first spill entry is present");
+        let second_index = spills
+            .find(second)
+            .expect("the second spill entry is present");
+        let third_index = spills
+            .find(third)
+            .expect("the third spill entry is present");
+        assert!(
+            first_index < second_index && second_index < third_index,
+            "spill entries follow plain lexical filename order: {digest}"
+        );
+        assert!(
+            !spills.contains("- None recorded."),
+            "a session with spill logs never notes the section empty: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case table: a missing or empty spill directory is noted empty, a
+    /// headerless or truncated log is listed by name and size only, and a
+    /// non-regular entry is never listed as a spill file.
+    #[test]
+    fn when_digest_is_rendered_given_missing_or_headerless_spills_then_notes_empty_or_lists_without_command()
+     {
+        let root = scratch_dir("digest-spill-edge");
+        for case in ["missing", "empty"] {
+            let session = root.join(case);
+            fs::create_dir_all(&session).expect("the session directory should be creatable");
+            if case == "empty" {
+                fs::create_dir_all(session.join("tools-output"))
+                    .expect("the empty spill directory should be creatable");
+            }
+            let digest = render_session_digest(&session)
+                .unwrap_or_else(|error| panic!("the {case} spill case must not abort: {error}"));
+            let spills = report_section(&digest, "## Spill Inventory");
+            assert!(
+                has_line(spills, "- None recorded."),
+                "the {case} spill directory is noted empty: {digest}"
+            );
+            assert!(
+                !spills.contains("bytes)"),
+                "the {case} spill directory lists no entries: {digest}"
+            );
+        }
+
+        let session = root.join("headerless");
+        fs::create_dir_all(session.join("tools-output").join("nested"))
+            .expect("the non-regular spill entry should be creatable");
+        fs::write(
+            session.join("tools-output").join("a-headerless.log"),
+            b"raw output only",
+        )
+        .expect("the headerless spill log should persist");
+        fs::write(
+            session.join("tools-output").join("b-truncated.log"),
+            b"Command:\ncargo test\n",
+        )
+        .expect("the truncated spill log should persist");
+        let good_size = write_spill_log(&session, "c-good.log", "echo hello", b"hello\n");
+        assert_eq!(good_size, 35, "the known good spill log is 35 bytes");
+
+        let digest = render_session_digest(&session)
+            .unwrap_or_else(|error| panic!("headerless spills must not abort: {error}"));
+        let spills = report_section(&digest, "## Spill Inventory");
+        for row in [
+            "- a-headerless.log (15 bytes)",
+            "- b-truncated.log (20 bytes)",
+            "- c-good.log (35 bytes): echo hello",
+        ] {
+            assert!(
+                has_line(spills, row),
+                "the spill inventory carries '{row}': {digest}"
+            );
+        }
+        assert!(
+            !spills.contains("cargo test"),
+            "a truncated header contributes no command: {digest}"
+        );
+        assert!(
+            !spills.contains("nested"),
+            "a non-regular spill entry is never listed: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Contract and invariant: a complete session renders every fixed section
+    /// in its declared order and ends with exactly one trailing newline.
+    #[test]
+    fn when_digest_is_rendered_given_complete_session_then_preserves_section_order_and_single_trailing_newline()
+     {
+        let root = scratch_dir("digest-complete");
+        for name in [
+            "plan.md",
+            "spec.md",
+            "ticket-triage.md",
+            "queue-report.md",
+            "review.md",
+            "change-summary.md",
+        ] {
+            fs::write(root.join(name), "handoff").expect("the handoff artifact should persist");
+        }
+        let metrics = base_session("mid", TerminalOutcome::Complete, 1_234);
+        fs::write(
+            root.join(METRICS_FILE_NAME),
+            serde_json::to_vec_pretty(&metrics).expect("the run metrics should serialize"),
+        )
+        .expect("the run metrics should persist");
+        write_queue_status(
+            &root,
+            &serde_json::json!({"t1": "completed", "t2": "failed"}),
+        );
+        write_session_trajectory(
+            &root,
+            "a-code.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "mid",
+                "model": "mid-model",
+                "ticket_id": "t1",
+                "attempt": 1,
+                "steps_taken": 5,
+                "exit_status": "complete",
+                "messages": [
+                    {"role": "tool", "content": "[ERROR] bash failed: exit 7"}
+                ]
+            }),
+        );
+        write_spill_log(&root, "step-1-call-1.log", "cargo test", b"green\n");
+
+        let digest = render_session_digest(&root).expect("a complete session is readable");
+
+        assert!(
+            digest.starts_with("# Session Digest\n"),
+            "the digest begins with its document heading: {digest}"
+        );
+        assert_digest_section_order(&digest);
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "a complete digest ends with exactly one trailing newline: {digest}"
+        );
+        for heading in DIGEST_SECTIONS {
+            assert!(
+                !report_section(&digest, heading).contains("- None recorded."),
+                "the complete session fills {heading}: {digest}"
+            );
+        }
+        assert!(
+            has_line(
+                report_section(&digest, "## Spill Inventory"),
+                "- step-1-call-1.log (35 bytes): cargo test"
+            ),
+            "the complete session inventories its spill log: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

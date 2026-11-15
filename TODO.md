@@ -14,7 +14,7 @@
 | `T38` | `[x]` | — | [Proposal 33: Adaptive retained-tail shrinking during Tier 2 compaction](./.plans/PROPOSAL-33-adaptive-compaction-retained-tail.md) |
 | `T39` | `[x]` | `T38` | [Proposal 20A: `Phase::Diagnose` read-only tool surface and provider routing](./.plans/PROPOSAL-20A-diagnose-phase-and-routing.md) |
 | `T40` | `[x]` | `T39` | [Proposal 20B: Scoped explicit-`.ejaj` discovery and search in `execute_script`](./.plans/PROPOSAL-20B-scoped-ejaj-script-discovery.md) |
-| `T41` | `[ ]` | `T38` | [Proposal 20C: Diagnostic target resolution and single-session digest](./.plans/PROPOSAL-20C-session-diagnostic-digest.md) |
+| `T41` | `[x]` | `T38` | [Proposal 20C: Diagnostic target resolution and single-session digest](./.plans/PROPOSAL-20C-session-diagnostic-digest.md) |
 | `T42` | `[ ]` | `T41` | [Proposal 20D: Multi-session corpus diagnostic digest](./.plans/PROPOSAL-20D-corpus-diagnostic-digest.md) |
 | `T43` | `[ ]` | `T40` | [Proposal 20E: Diagnostic system prompt and read-only session loop](./.plans/PROPOSAL-20E-diagnose-prompt-and-session.md) |
 | `T44` | `[ ]` | `T42`, `T43` | [Proposal 20F: Interactive read-only `ejaj --diagnose [path]` CLI and `diagnose>> ` REPL](./.plans/PROPOSAL-20F-diagnose-cli-and-repl.md) |
