@@ -15128,6 +15128,11 @@ fn revised_goal(mut plan: Plan) -> Plan {
     plan
 }
 
+fn revised_decision_title(mut plan: Plan) -> Plan {
+    plan.decisions[0].title.push_str(" revised");
+    plan
+}
+
 fn revised_decision_content(mut plan: Plan) -> Plan {
     plan.decisions[0]
         .detail
@@ -15168,6 +15173,11 @@ fn reordered_constraints(mut plan: Plan) -> Plan {
     plan
 }
 
+fn revised_open_questions_content(mut plan: Plan) -> Plan {
+    plan.open_questions = vec!["First unanswered question.".to_string()];
+    plan
+}
+
 fn reordered_open_questions(mut plan: Plan) -> Plan {
     plan.open_questions = vec![
         "First unanswered question.".to_string(),
@@ -15177,22 +15187,88 @@ fn reordered_open_questions(mut plan: Plan) -> Plan {
     plan
 }
 
+fn empty_goal(mut plan: Plan) -> Plan {
+    plan.goal.clear();
+    plan
+}
+
+fn empty_decisions(mut plan: Plan) -> Plan {
+    plan.decisions.clear();
+    plan
+}
+
+fn empty_defaults(mut plan: Plan) -> Plan {
+    plan.defaults.clear();
+    plan
+}
+
+fn empty_constraints(mut plan: Plan) -> Plan {
+    plan.constraints.clear();
+    plan
+}
+
+/// The concatenated string values of one recorded request body, with their
+/// real newlines: the external payload a test inspects, not its JSON escaping.
+fn request_text(body: &serde_json::Value) -> String {
+    fn collect(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::String(text) => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item, out);
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for item in fields.values() {
+                    collect(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut text = String::new();
+    collect(body, &mut text);
+    text
+}
+
 #[test]
-fn when_retrying_given_changed_plan_then_generates_and_reuses_replacement_specification() {
+fn when_retrying_given_each_typed_plan_field_or_list_order_changes_then_generates_fresh_specification()
+ {
     let cases: &[(&str, PlanMutation, &str)] = &[
-        ("goal-content", revised_goal, "revised"),
         (
-            "decision-content",
+            "goal-content",
+            revised_goal,
+            "Report one command's output without changing the repository revised",
+        ),
+        (
+            "decision-title",
+            revised_decision_title,
+            "Run the command once revised",
+        ),
+        (
+            "decision-detail",
             revised_decision_content,
             "Revised decision detail.",
         ),
-        ("decision-order", reordered_decisions, "Second decision"),
+        (
+            "decision-order",
+            reordered_decisions,
+            "A distinct second decision.",
+        ),
         (
             "defaults-content",
             revised_defaults_content,
-            "canonical rendering",
+            "Use the canonical rendering.",
         ),
-        ("defaults-order", reordered_defaults, "second default"),
+        (
+            "defaults-order",
+            reordered_defaults,
+            "A second default, ordered before the first.",
+        ),
         (
             "constraints-content",
             revised_constraints_content,
@@ -15201,12 +15277,37 @@ fn when_retrying_given_changed_plan_then_generates_and_reuses_replacement_specif
         (
             "constraints-order",
             reordered_constraints,
-            "second constraint",
+            "A second constraint, ordered before the first.",
+        ),
+        (
+            "open-questions-content",
+            revised_open_questions_content,
+            "First unanswered question.",
         ),
         (
             "open-questions-order",
             reordered_open_questions,
             "Second unanswered question.",
+        ),
+        (
+            "goal-empty",
+            empty_goal,
+            "# \n\n## 1. Decisions\n\n1. **Run the command once**",
+        ),
+        (
+            "decisions-empty",
+            empty_decisions,
+            "## 1. Decisions\n\nNone.",
+        ),
+        (
+            "defaults-empty",
+            empty_defaults,
+            "## 2. Defaults Chosen\n\nNone.",
+        ),
+        (
+            "constraints-empty",
+            empty_constraints,
+            "## 3. Constraints\n\nNone.",
         ),
     ];
 
@@ -15214,8 +15315,7 @@ fn when_retrying_given_changed_plan_then_generates_and_reuses_replacement_specif
         let repository = common::TempRepo::new();
         let first_dir = repository.path().join(".ejaj/run-1");
         let second_dir = repository.path().join(".ejaj/run-2");
-        let third_dir = repository.path().join(".ejaj/run-3");
-        for dir in [&first_dir, &second_dir, &third_dir] {
+        for dir in [&first_dir, &second_dir] {
             fs::create_dir_all(dir).expect("the run directory is creatable");
         }
         repository.commit_baseline();
@@ -15238,11 +15338,7 @@ fn when_retrying_given_changed_plan_then_generates_and_reuses_replacement_specif
                     first_specification.to_markdown(),
                     replacement.to_markdown(),
                 ])
-                .with_tickets_handoff(common::HandoffScript::Turns(&[
-                    common::HandoffReply::TurnEnd,
-                    common::HandoffReply::TurnEnd,
-                    common::HandoffReply::Handoff,
-                ]))
+                .with_tickets_handoff(common::HandoffScript::Handoff)
                 .with_triage(common::TriageScript::Turns(&[
                     common::HandoffReply::TurnEnd,
                 ])),
@@ -15272,63 +15368,177 @@ fn when_retrying_given_changed_plan_then_generates_and_reuses_replacement_specif
             2,
             "case {case}: the changed plan gets exactly one fresh specification request"
         );
-        let revised_spec_request = spec_requests[1].to_string();
+        let fresh_request = request_text(&spec_requests[1]);
         assert!(
-            revised_spec_request.contains(plan_marker),
-            "case {case}: the fresh pass receives the revised plan: {revised_spec_request}"
+            fresh_request.contains(plan_marker),
+            "case {case}: the fresh pass receives the changed plan: {fresh_request}"
         );
-
-        let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
-        assert_eq!(
-            tickets_requests.len(),
-            3,
-            "case {case}: two failed tickets attempts and one replaced handoff"
-        );
-        let replaced_tickets_request = tickets_requests[2].to_string();
+        let written_plan =
+            fs::read_to_string(second_dir.join("plan.md")).expect("the changed plan artifact");
         assert!(
-            replaced_tickets_request.contains("# Replacement specification"),
-            "case {case}: tickets receive the replacement specification: {replaced_tickets_request}"
+            written_plan.contains(plan_marker),
+            "case {case}: the changed plan artifact carries the mutation"
         );
-        assert!(
-            !replaced_tickets_request
-                .contains("# Report one command's output without changing the repository"),
-            "case {case}: tickets never receive the old specification"
-        );
-
-        let (second_text, second_specification) = specification_artifact(&second_dir);
         assert_eq!(
-            second_specification, replacement,
-            "case {case}: the new run's artifact parses to the replacement"
-        );
-        assert_eq!(second_text, replacement.to_markdown());
-        assert_eq!(
-            fs::read_to_string(second_dir.join("plan.md")).expect("the revised plan artifact"),
-            revised_plan.to_markdown()
+            written_plan,
+            revised_plan.to_markdown(),
+            "case {case}: the pipeline validated the changed typed plan"
         );
         assert_eq!(
             persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
             true,
             "case {case}: the changed plan runs a fresh successful specification pass"
         );
-
-        let third = pipeline.ask(&common::harmless_plan_request(), &third_dir);
-        assert!(
-            matches!(third, Step::Retry),
-            "case {case}: the matching clean retry reuses the replacement: {third:?}"
-        );
-        assert_eq!(
-            unattended_requests(&transport, common::SPEC_MARKER).len(),
-            2,
-            "case {case}: the matching clean retry sends no specification request"
-        );
-        let (third_text, third_specification) = specification_artifact(&third_dir);
-        assert_eq!(third_specification, replacement);
-        assert_eq!(third_text, replacement.to_markdown());
-        assert!(
-            persisted_metrics(&third_dir).get("spec_pass").is_none(),
-            "case {case}: the matching clean retry records no specification pass"
-        );
     }
+}
+
+#[test]
+fn when_retrying_given_changed_plan_after_replacement_then_reuses_only_replacement_specification() {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    let third_dir = repository.path().join(".ejaj/run-3");
+    let fourth_dir = repository.path().join(".ejaj/run-4");
+    for dir in [&first_dir, &second_dir, &third_dir, &fourth_dir] {
+        fs::create_dir_all(dir).expect("the run directory is creatable");
+    }
+    repository.commit_baseline();
+
+    let first_plan = common::harmless_plan_fixture();
+    let revised_plan = revised_goal(common::harmless_plan_fixture());
+    assert_ne!(revised_plan, first_plan);
+    let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    let replacement = replacement_specification();
+    assert_ne!(replacement, first_specification);
+
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![
+                first_plan.clone(),
+                revised_plan.clone(),
+                revised_plan.clone(),
+                first_plan.clone(),
+            ])
+            .with_spec_handoffs(vec![
+                first_specification.to_markdown(),
+                replacement.to_markdown(),
+                first_specification.to_markdown(),
+            ])
+            .with_tickets_handoff(common::HandoffScript::Handoff)
+            .with_triage(common::TriageScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+            ])),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the first ask ends in a clean retry: {first:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the first plan gets one fresh specification"
+    );
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the changed plan ends in a clean retry: {second:?}"
+    );
+    let spec_requests = unattended_requests(&transport, common::SPEC_MARKER);
+    assert_eq!(
+        spec_requests.len(),
+        2,
+        "the changed plan gets exactly one fresh specification request"
+    );
+    assert!(
+        request_text(&spec_requests[1])
+            .contains("Report one command's output without changing the repository revised"),
+        "the fresh pass receives the changed plan"
+    );
+
+    let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+    assert_eq!(
+        tickets_requests.len(),
+        2,
+        "the changed plan's tickets handoff follows its fresh specification"
+    );
+    let replaced_tickets_request = tickets_requests[1].to_string();
+    assert!(
+        replaced_tickets_request.contains("# Replacement specification"),
+        "tickets receive the replacement specification: {replaced_tickets_request}"
+    );
+    assert!(
+        !replaced_tickets_request
+            .contains("# Report one command's output without changing the repository"),
+        "tickets never receive the old specification"
+    );
+
+    let (second_text, second_specification) = specification_artifact(&second_dir);
+    assert_eq!(second_specification, replacement);
+    assert_eq!(second_text, replacement.to_markdown());
+    assert!(
+        second_text.contains("# Replacement specification"),
+        "the replaced artifact is the replacement specification: {second_text}"
+    );
+    let written_plan =
+        fs::read_to_string(second_dir.join("plan.md")).expect("the changed plan artifact");
+    assert!(
+        written_plan
+            .contains("Report one command's output without changing the repository revised"),
+        "the run artifact carries the changed plan: {written_plan}"
+    );
+    assert_eq!(written_plan, revised_plan.to_markdown());
+    assert_eq!(
+        persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
+        true,
+        "the changed plan runs a fresh successful specification pass"
+    );
+
+    let third = pipeline.ask(&common::harmless_plan_request(), &third_dir);
+    assert!(
+        matches!(third, Step::Retry),
+        "the exact replacement plan ends in a clean retry: {third:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        2,
+        "the exact replacement plan reuses the replacement without a specification request"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::TICKETS_MARKER).len(),
+        3,
+        "the reuse still runs its own tickets handoff"
+    );
+    let (third_text, third_specification) = specification_artifact(&third_dir);
+    assert_eq!(third_specification, replacement);
+    assert_eq!(third_text, replacement.to_markdown());
+    assert!(
+        third_text.contains("# Replacement specification"),
+        "the reused artifact stays the replacement specification: {third_text}"
+    );
+    assert!(
+        persisted_metrics(&third_dir).get("spec_pass").is_none(),
+        "the reuse records no specification pass"
+    );
+
+    let fourth = pipeline.ask(&common::harmless_plan_request(), &fourth_dir);
+    assert!(
+        matches!(fourth, Step::Retry),
+        "a later original-plan ask ends in a clean retry: {fourth:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        3,
+        "the superseded original plan is not cached beside the replacement"
+    );
+    let (fourth_text, fourth_specification) = specification_artifact(&fourth_dir);
+    assert_eq!(fourth_specification, first_specification);
+    assert_eq!(fourth_text, first_specification.to_markdown());
 }
 
 #[test]
@@ -15415,6 +15625,110 @@ fn when_retrying_given_unsuccessful_specification_handoff_then_does_not_cache_it
             );
         }
     }
+}
+
+/// A queue retry that ran only read-only work leaves the working tree clean.
+/// The next ask on the same pipeline hands over an exactly equal plan, so the
+/// specification this pipeline instance already produced stays reusable: the
+/// retry sends no second spec request and still runs tickets on the cached
+/// specification.
+#[test]
+fn when_retrying_given_queue_retry_leaves_no_uncommitted_changes_then_reuses_cached_specification()
+{
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.write(".gitignore", ".ejaj/\n");
+    repository.commit_baseline();
+
+    let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    let replacement = replacement_specification();
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_spec_handoffs(vec![
+                first_specification.to_markdown(),
+                replacement.to_markdown(),
+            ])
+            .with_gate(common::GateScript::Failing),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the failing queue gate returns to plan>>: {first:?}"
+    );
+    assert_eq!(
+        repository.status(),
+        "",
+        "the incomplete queue retry leaves the working tree clean"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the first run performs exactly one specification pass"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::TICKETS_MARKER).len(),
+        1,
+        "the first run reaches the tickets pass"
+    );
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the equal-plan clean retry runs again and stops in the queue: {second:?}"
+    );
+    assert_eq!(
+        repository.status(),
+        "",
+        "the retry also leaves the working tree clean"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the equal plan on a clean retry sends no additional specification request"
+    );
+
+    let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+    assert_eq!(
+        tickets_requests.len(),
+        2,
+        "the clean retry still runs the tickets pass"
+    );
+    let reused_tickets_request = tickets_requests
+        .last()
+        .expect("the clean retry reaches tickets")
+        .to_string();
+    assert!(
+        reused_tickets_request
+            .contains("# Report one command's output without changing the repository"),
+        "the retry's tickets receive the cached specification: {reused_tickets_request}"
+    );
+    assert!(
+        !reused_tickets_request.contains("# Replacement specification"),
+        "the clean retry never asks the spec phase for the replacement: {reused_tickets_request}"
+    );
+
+    let (second_text, second_artifact) = specification_artifact(&second_dir);
+    assert_eq!(
+        second_artifact, first_specification,
+        "the retry writes the cached specification to its own artifact"
+    );
+    assert_eq!(second_text, first_specification.to_markdown());
+
+    let second_metrics = persisted_metrics(&second_dir);
+    assert_eq!(second_metrics["terminal_outcome"], "retry");
+    assert!(
+        second_metrics.get("spec_pass").is_none(),
+        "the reuse invocation records no specification pass: {second_metrics}"
+    );
+    assert_eq!(second_metrics["tickets_pass"]["succeeded"], true);
 }
 
 /// A run that reaches a downstream queue retry leaves its own uncommitted
@@ -15600,13 +15914,103 @@ fn when_asking_given_pipeline_completed_with_cached_specification_then_performs_
     );
 }
 
+/// A specification retained on one pipeline instance is private to it: a newly
+/// constructed pipeline handling the exact same plan cannot reuse the other
+/// instance's handoff, so it performs its own fresh specification pass.
+#[test]
+fn when_asking_given_new_pipeline_instance_after_another_instance_retains_specification_then_runs_fresh_specification()
+ {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.commit_baseline();
+
+    let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    let replacement = replacement_specification();
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_spec_handoffs(vec![
+                first_specification.to_markdown(),
+                replacement.to_markdown(),
+            ])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::Handoff,
+            ]))
+            .with_triage(common::TriageScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+            ])),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+
+    let mut first_pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let retained = first_pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(retained, Step::Retry),
+        "the tickets stop leaves the first instance with a retained specification: {retained:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the first instance performs one fresh specification pass"
+    );
+    let (first_text, first_artifact) = specification_artifact(&first_dir);
+    assert_eq!(first_artifact, first_specification);
+    assert_eq!(first_text, first_specification.to_markdown());
+
+    let mut second_pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let second = second_pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the new instance reaches its own tickets retry: {second:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        2,
+        "the new instance runs a fresh specification pass for the equal plan"
+    );
+
+    let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+    assert_eq!(
+        tickets_requests.len(),
+        3,
+        "one tickets handoff per attempt and one for the new instance"
+    );
+    let new_instance_tickets_request = tickets_requests
+        .last()
+        .expect("the new instance reaches its tickets handoff")
+        .to_string();
+    assert!(
+        new_instance_tickets_request.contains("# Replacement specification"),
+        "the new instance's tickets receive its own fresh specification: {new_instance_tickets_request}"
+    );
+    assert!(
+        !new_instance_tickets_request
+            .contains("# Report one command's output without changing the repository"),
+        "the new instance's tickets never receive the other instance's specification"
+    );
+
+    let (second_text, second_artifact) = specification_artifact(&second_dir);
+    assert_eq!(second_artifact, replacement);
+    assert_eq!(second_text, replacement.to_markdown());
+    assert_eq!(
+        persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
+        true,
+        "the new instance records its own fresh specification pass"
+    );
+}
+
 /// A retained specification never bypasses the repository preflight: when the
 /// status read fails after a cached handoff exists, the ask returns the staged
 /// Git failure before any plan or specification request and before any artifact
 /// write.
 #[test]
-fn when_asking_given_preflight_fails_after_cached_handoff_then_requests_no_plan_or_specification_and_writes_no_artifacts()
- {
+fn when_asking_given_repository_preflight_cannot_read_then_stops_before_plan_spec_or_artifacts() {
     let repository = common::TempRepo::new();
     let first_dir = repository.path().join(".ejaj/run-1");
     let second_dir = repository.path().join(".ejaj/run-2");

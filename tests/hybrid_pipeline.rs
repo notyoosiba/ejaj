@@ -1347,3 +1347,129 @@ fn when_hybrid_code_work_retries_given_configured_code_phase_then_records_initia
 
     let _ = fs::remove_dir_all(&state);
 }
+
+// ---------------------------------------------------------------------------
+// Specification reuse across an equal clean retry
+// ---------------------------------------------------------------------------
+
+/// How many requests the transport was handed whose body carries `marker`.
+fn request_count(transport: &common::ScriptedTransport, marker: &str) -> usize {
+    transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|body| body.to_string().contains(marker))
+        .count()
+}
+
+/// Regression: a clean downstream retry whose next handoff carries the same
+/// typed plan reuses the retained specification, so no second spec-phase
+/// request runs. The retry still proceeds to tickets, and every phase request
+/// that does run keeps the configured hybrid route: giga for plan, tickets and
+/// triage, mid for code, giga for review and Smoll for the summary.
+#[test]
+fn when_retrying_given_equal_plan_in_hybrid_mode_then_preserves_phase_provider_routing() {
+    let workspace = scratch_dir();
+    let repository = common::TempRepo::at(workspace.clone());
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.commit_baseline();
+
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::Handoff,
+            ]))
+            // The retry's completed queue must record a real change, so the
+            // finished run has something the repository can commit.
+            .with_bash_command("printf 'hybrid change\n' > hybrid-change.txt"),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone())
+        .with_giga(
+            common::test_giga_url(),
+            common::test_giga_model(),
+            Some(common::TEST_API_KEY.to_string()),
+        )
+        .with_mode(Mode::Hybrid);
+    assert_hybrid_routing(&config);
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the tickets stop leaves a clean retry: {first:?}"
+    );
+    let spec_requests_after_first = request_count(&transport, common::SPEC_MARKER);
+    assert_eq!(
+        spec_requests_after_first, 1,
+        "the first ask runs exactly one specification pass"
+    );
+    assert_eq!(
+        request_count(&transport, common::TICKETS_MARKER),
+        2,
+        "the first ask's tickets attempt and its fresh-session retry both run"
+    );
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Complete),
+        "the equal-plan retry reuses the specification and finishes the queue: {second:?}"
+    );
+
+    assert_eq!(
+        request_count(&transport, common::SPEC_MARKER),
+        spec_requests_after_first,
+        "the equal-plan retry sends no additional specification-phase request"
+    );
+    assert_eq!(
+        request_count(&transport, common::TICKETS_MARKER),
+        3,
+        "the retry continues to the tickets phase"
+    );
+
+    let requests = transport.requests.lock().unwrap().clone();
+    let tickets_requests: Vec<&serde_json::Value> = requests
+        .iter()
+        .filter(|body| body.to_string().contains(common::TICKETS_MARKER))
+        .collect();
+    let reused_tickets = tickets_requests
+        .last()
+        .expect("the retry made a tickets request");
+    assert!(
+        reused_tickets
+            .to_string()
+            .contains("The solution involves executing the command"),
+        "the tickets request carries the reused specification: {reused_tickets}"
+    );
+
+    let urls = transport.urls_called.lock().unwrap().clone();
+    let expected = vec![
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_url(),
+        common::test_url(),
+        common::test_giga_url(),
+        common::TEST_SMOLL_URL.to_string(),
+    ];
+    assert_eq!(
+        *urls, expected,
+        "plan, the one spec pass, every tickets attempt, triage, both code turns, review and summary keep their configured hybrid routes"
+    );
+    assert!(
+        second_dir.join("spec.md").is_file(),
+        "the reused run writes its own canonical specification artifact"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}

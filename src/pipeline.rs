@@ -1369,13 +1369,19 @@ impl Pipeline {
             return Step::Complete;
         }
 
-        // A downstream retry makes the pipeline dirty: the working tree the
-        // cached specification described may already have changed, so discard
-        // it at the same transition that marks the retry dirty. The next ask
-        // runs repository preflight first and can only reuse a handoff that a
-        // later clean run retains again.
-        self.dirty_from_retry = true;
-        self.specification_cache = None;
+        // A downstream retry is dirty only when the run left uncommitted
+        // working-tree changes: those changes are what the cached
+        // specification no longer describes. A retry that left the tree clean
+        // keeps the retained pair -- and clean-retry eligibility, so the next
+        // ask still requires the stricter clean-tree preflight -- whereas a
+        // dirty retry discards the pair and only requires a readable
+        // repository for the next ask.
+        if git::preflight(&self.root).is_ok() {
+            self.dirty_from_retry = false;
+        } else {
+            self.dirty_from_retry = true;
+            self.specification_cache = None;
+        }
         let (phase, detail) = retry_termination_detail(&run.termination, &run.report);
         self.downstream_retry(plan, phase, detail)
     }
