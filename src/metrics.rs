@@ -869,6 +869,240 @@ pub fn render_session_digest(dir: &Path) -> io::Result<String> {
     Ok(SessionDigestAccumulator::default().render(dir))
 }
 
+/// Render the offline diagnostic document one resolved target calls for.
+///
+/// A session target renders exactly that session's digest, so a path that is
+/// not a readable directory returns the session digest's own read error
+/// unchanged rather than any fallback document. A corpus target renders the
+/// corpus report followed by its recent-sessions section.
+pub fn render_diagnostic_digest(target: &DiagnoseTarget) -> io::Result<String> {
+    match target {
+        DiagnoseTarget::Session(path) => render_session_digest(path),
+        DiagnoseTarget::Corpus(path) => render_corpus_diagnostic_digest(path),
+    }
+}
+
+/// One direct child session directory of a corpus.
+struct ChildSession {
+    /// The session directory's entry name, used for lexical ordering.
+    name: String,
+    /// The session directory's full path, for reading its artifacts.
+    path: PathBuf,
+}
+
+/// The most recent session names the recent-sessions table always lists.
+const RECENT_SESSION_LIMIT: usize = 15;
+
+/// One session's saturating totals over its usable trajectory records.
+#[derive(Default)]
+struct SessionAggregates {
+    /// The sum of every usable record's steps_taken.
+    steps: u64,
+    /// The sum of execute-script failures, bash failures and rejected control
+    /// tool calls over every usable record.
+    tool_failures: u64,
+    /// The sum of tier-1 compactions and accepted tier-2 summaries over every
+    /// usable record.
+    compactions: u64,
+}
+
+/// One direct child session as the recent-sessions table classifies it.
+struct SessionSummary {
+    /// The session directory's entry name.
+    name: String,
+    /// The session directory's full path, for reading its expansion digest.
+    path: PathBuf,
+    /// The rendered outcome label: a terminal label, absent, or unusable.
+    outcome: String,
+    /// Whether the session's terminal outcome is anything but complete.
+    incomplete: bool,
+    /// The session's saturating trajectory aggregates.
+    aggregates: SessionAggregates,
+}
+
+/// Collect a corpus root's direct child session directories in lexical order.
+///
+/// A missing corpus root has no child sessions rather than a read error, and
+/// any other root read error is returned unchanged so an unreadable corpus is
+/// never mistaken for an empty one.
+fn collect_child_sessions(dir: &Path) -> io::Result<Vec<ChildSession>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut sessions = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sessions.push(ChildSession {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: entry.path(),
+            });
+        }
+    }
+    sessions.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(sessions)
+}
+
+/// Classify one direct child session without ever aborting the table.
+fn classify_session(session: &Path) -> SessionSummary {
+    let name = session
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (outcome, incomplete) = match read_session_metrics(session) {
+        SessionMetrics::Usable(metrics) => {
+            let incomplete = metrics.terminal_outcome != TerminalOutcome::Complete;
+            (terminal_label(&metrics), incomplete)
+        }
+        SessionMetrics::Absent => ("absent".to_string(), true),
+        SessionMetrics::Unusable => ("unusable".to_string(), true),
+    };
+    SessionSummary {
+        name,
+        path: session.to_path_buf(),
+        outcome,
+        incomplete,
+        aggregates: aggregate_session_trajectories(session),
+    }
+}
+
+/// Sum one session's usable trajectory records with saturating addition.
+///
+/// A missing or unreadable trajectories directory has no usable records, and
+/// each malformed or non-regular trajectory file is skipped, so the table
+/// still renders partial totals.
+fn aggregate_session_trajectories(dir: &Path) -> SessionAggregates {
+    let trajectories = dir.join("trajectories");
+    let Ok(entries) = fs::read_dir(&trajectories) else {
+        return SessionAggregates::default();
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(TRAJECTORY_SUFFIX) {
+            files.push((name, entry.path()));
+        }
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut aggregates = SessionAggregates::default();
+    for (_, path) in files {
+        let Some(record) = read_digest_trajectory(&path) else {
+            continue;
+        };
+        let telemetry = &record.telemetry;
+        let tool_failures = telemetry
+            .execute_script_failures
+            .saturating_add(telemetry.bash_failures)
+            .saturating_add(telemetry.rejected_control_tool_calls);
+        let compactions = telemetry
+            .tier1_compactions
+            .saturating_add(telemetry.tier2_summaries_accepted);
+        aggregates.steps = aggregates.steps.saturating_add(record.steps_taken);
+        aggregates.tool_failures = aggregates.tool_failures.saturating_add(tool_failures);
+        aggregates.compactions = aggregates.compactions.saturating_add(compactions);
+    }
+    aggregates
+}
+
+/// Select the union of the fifteen greatest session names and every older
+/// incomplete session, as ascending indexes into the lexically sorted input.
+fn select_table_sessions(sessions: &[SessionSummary]) -> Vec<usize> {
+    let recent_start = sessions.len().saturating_sub(RECENT_SESSION_LIMIT);
+    sessions
+        .iter()
+        .enumerate()
+        .filter(|(index, session)| *index >= recent_start || session.incomplete)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The most full session digests one corpus document ever expands.
+const MAX_FULL_EXPANSIONS: usize = 2;
+
+/// Select the sessions to expand in full: the greatest-name session always,
+/// then the greatest-name incomplete session when it is a different session.
+///
+/// The input is in ascending lexical name order, so the newest session is last
+/// and the newest incomplete session is the last incomplete one. The selection
+/// is bounded so a large corpus never expands more than two sessions.
+fn select_expansions(sessions: &[SessionSummary]) -> Vec<PathBuf> {
+    let mut expansions = Vec::new();
+    if let Some(newest) = sessions.last() {
+        expansions.push(newest.path.clone());
+    }
+    if let Some(incomplete) = sessions.iter().rfind(|session| session.incomplete)
+        && expansions.last() != Some(&incomplete.path)
+    {
+        expansions.push(incomplete.path.clone());
+    }
+    expansions.truncate(MAX_FULL_EXPANSIONS);
+    expansions
+}
+
+/// Append the recent and incomplete sessions table, or the zero-session note
+/// when the corpus holds no direct child directories.
+fn render_recent_sessions_table(lines: &mut Vec<String>, sessions: &[SessionSummary]) {
+    push_heading(lines, "## Recent & Incomplete Sessions");
+    if sessions.is_empty() {
+        lines.push("- No sessions found.".to_string());
+        return;
+    }
+    let columns = [
+        "Session",
+        "Outcome",
+        "Steps",
+        "Tool Failures",
+        "Compactions",
+    ];
+    lines.push(table_row(&columns));
+    let separators = vec!["---"; columns.len()];
+    lines.push(table_row(&separators));
+    for index in select_table_sessions(sessions) {
+        let session = &sessions[index];
+        let cells: Vec<String> = vec![
+            session.name.clone(),
+            session.outcome.clone(),
+            session.aggregates.steps.to_string(),
+            session.aggregates.tool_failures.to_string(),
+            session.aggregates.compactions.to_string(),
+        ];
+        let cells: Vec<&str> = cells.iter().map(String::as_str).collect();
+        lines.push(table_row(&cells));
+    }
+}
+
+/// Render the corpus report, its recent-sessions section and at most two full
+/// session expansions, with exactly one trailing newline.
+///
+/// The corpus report renders first, so a corpus-root read error is returned
+/// before any expansion is attempted. Each expansion is appended verbatim after
+/// a blank-line separator, and an expansion's own read error propagates
+/// unchanged rather than being skipped.
+fn render_corpus_diagnostic_digest(dir: &Path) -> io::Result<String> {
+    let report = render_corpus_report(dir)?;
+    let sessions = collect_child_sessions(dir)?;
+    let summaries: Vec<SessionSummary> = sessions
+        .iter()
+        .map(|session| classify_session(&session.path))
+        .collect();
+    let mut lines: Vec<String> = report.lines().map(str::to_string).collect();
+    render_recent_sessions_table(&mut lines, &summaries);
+    for path in select_expansions(&summaries) {
+        lines.push(String::new());
+        let expansion = render_session_digest(&path)?;
+        lines.extend(expansion.lines().map(str::to_string));
+    }
+    let mut digest = lines.join("\n");
+    digest.push('\n');
+    Ok(digest)
+}
+
 /// Append the handoff files the session actually carries.
 fn push_artifact_inventory(lines: &mut Vec<String>, dir: &Path) {
     push_heading(lines, "## Handoff Artifacts");
@@ -2297,6 +2531,20 @@ mod tests {
         &report[start..end]
     }
 
+    /// The recent-sessions table section, ending before any appended session
+    /// expansion so a table assertion never swallows an expansion section.
+    fn table_section(digest: &str) -> &str {
+        let heading = "## Recent & Incomplete Sessions";
+        let start = digest
+            .find(heading)
+            .unwrap_or_else(|| panic!("the digest must contain {heading}"));
+        let end = digest[start..]
+            .find("\n\n# Session Digest")
+            .map(|offset| start + offset + 1)
+            .unwrap_or(digest.len());
+        &digest[start..end]
+    }
+
     /// Whether the report contains exactly this whole line.
     fn has_line(report: &str, expected: &str) -> bool {
         report.lines().any(|line| line == expected)
@@ -2617,6 +2865,33 @@ mod tests {
         let dir = session.join("trajectories");
         fs::create_dir_all(&dir).expect("the trajectories directory should be creatable");
         write_trajectory(&dir, name, record);
+    }
+
+    /// One session trajectory carrying explicit aggregate counters, in the
+    /// production wire shape.
+    fn aggregate_trajectory(
+        steps_taken: u64,
+        execute_script_failures: u64,
+        bash_failures: u64,
+        rejected_control_tool_calls: u64,
+        tier1_compactions: u64,
+        tier2_summaries_accepted: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "phase": "code",
+            "role": "mid",
+            "model": "mid-model",
+            "steps_taken": steps_taken,
+            "exit_status": "complete",
+            "messages": [],
+            "telemetry": {
+                "execute_script_failures": execute_script_failures,
+                "bash_failures": bash_failures,
+                "rejected_control_tool_calls": rejected_control_tool_calls,
+                "tier1_compactions": tier1_compactions,
+                "tier2_summaries_accepted": tier2_summaries_accepted,
+            },
+        })
     }
 
     /// Write one save_spill-formatted log under a session's tools-output
@@ -5648,6 +5923,765 @@ mod tests {
             ),
             "the complete session inventories its spill log: {digest}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a session target renders exactly the single
+    /// session digest, with no corpus document wrapped around it.
+    #[test]
+    fn when_diagnostic_digest_given_readable_session_then_returns_single_session_digest_byte_for_byte()
+     {
+        let root = scratch_dir("diagnose-digest-session");
+        let metrics = base_session("implement", TerminalOutcome::Complete, 1_500);
+        write_session_metrics(&root, "one", &metrics);
+        let session = root.join("one");
+        fs::write(session.join("plan.md"), "# Plan\n").expect("the plan should persist");
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Session(session.clone()))
+            .expect("a readable session directory renders");
+        let expected = render_session_digest(&session).expect("the session digest renders");
+
+        assert_eq!(
+            digest, expected,
+            "the diagnostic digest is the session digest byte for byte"
+        );
+        assert!(
+            digest.starts_with("# Session Digest\n"),
+            "the digest begins with its own document heading: {digest}"
+        );
+        assert!(
+            !digest.starts_with("# ejaj Execution Metrics"),
+            "no corpus report prefix is prepended: {digest}"
+        );
+        assert!(
+            !digest.contains("Recent & Incomplete Sessions"),
+            "no corpus table is appended: {digest}"
+        );
+        assert!(
+            !digest.contains("# ejaj Execution Metrics"),
+            "no corpus report document appears at all: {digest}"
+        );
+        assert_digest_section_order(&digest);
+        assert!(has_line(
+            report_section(&digest, "## Handoff Artifacts"),
+            "- plan.md"
+        ));
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case: a session target that is not a readable directory returns the
+    /// session digest's own error instead of any fallback document.
+    #[test]
+    fn when_diagnostic_digest_given_non_directory_session_then_propagates_session_digest_error_unchanged()
+     {
+        let root = scratch_dir("diagnose-digest-error");
+        let file = root.join("not-a-directory.md");
+        fs::write(&file, "# not a session\n").expect("the regular file should persist");
+        let missing = root.join("missing-session");
+
+        for path in [&file, &missing] {
+            let expected = render_session_digest(path)
+                .expect_err("a non-directory session has no digest to render");
+            let error = render_diagnostic_digest(&DiagnoseTarget::Session(path.clone()))
+                .expect_err("a non-directory session has no diagnostic digest");
+
+            assert_eq!(
+                error.kind(),
+                expected.kind(),
+                "the session digest's error kind is propagated unchanged"
+            );
+            assert_eq!(
+                error.to_string(),
+                expected.to_string(),
+                "the session digest's error text is propagated unchanged"
+            );
+        }
+
+        let missing_error = render_diagnostic_digest(&DiagnoseTarget::Session(missing.clone()))
+            .expect_err("a missing session has no diagnostic digest");
+        assert_eq!(
+            missing_error.kind(),
+            io::ErrorKind::NotFound,
+            "a missing session reports the missing path itself"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a missing corpus directory renders the
+    /// valid zero-run report followed by the zero-session note, with no
+    /// session expansion and exactly one trailing newline.
+    #[test]
+    fn when_diagnostic_digest_given_missing_corpus_then_returns_zero_run_report_with_no_sessions_note()
+     {
+        let root = scratch_dir("diagnose-digest-missing-corpus");
+        let corpus = root.join("absent");
+
+        let report = render_corpus_report(&corpus)
+            .expect("a missing corpus renders the valid zero-run report");
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("a missing corpus still renders a diagnostic digest");
+
+        assert!(
+            digest.starts_with(&report),
+            "the digest starts with the exact corpus report: {digest}"
+        );
+        assert_eq!(
+            &digest[report.len()..],
+            "\n## Recent & Incomplete Sessions\n\n- No sessions found.\n",
+            "the digest appends exactly the zero-session section: {digest}"
+        );
+        assert!(
+            has_line(&digest, "## Recent & Incomplete Sessions"),
+            "the recent-sessions heading is present: {digest}"
+        );
+        assert!(
+            has_line(&digest, "- No sessions found."),
+            "the single zero-session line is present: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+        assert!(
+            !digest.contains("# Session Digest"),
+            "a zero-session corpus expands no session digest: {digest}"
+        );
+        assert!(
+            !digest.contains("## Handoff Artifacts"),
+            "a zero-session corpus expands no session sections: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case: an existing corpus directory with no direct child
+    /// directories renders the same zero-session note as a missing corpus.
+    #[test]
+    fn when_diagnostic_digest_given_empty_corpus_then_returns_same_zero_session_note() {
+        let root = scratch_dir("diagnose-digest-empty-corpus");
+        let corpus = root.join("empty");
+        fs::create_dir_all(&corpus).expect("the empty corpus should be creatable");
+        fs::write(corpus.join("notes.md"), "not a session\n")
+            .expect("the regular file should persist");
+        let missing = root.join("absent");
+
+        let empty_report = render_corpus_report(&corpus)
+            .expect("an empty corpus renders the valid zero-run report");
+        let missing_report = render_corpus_report(&missing)
+            .expect("a missing corpus renders the valid zero-run report");
+        assert_eq!(
+            empty_report, missing_report,
+            "an empty and a missing corpus share the same zero-run report"
+        );
+
+        let empty_digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("an empty corpus renders a diagnostic digest");
+        let missing_digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(missing.clone()))
+            .expect("a missing corpus renders a diagnostic digest");
+        assert_eq!(
+            empty_digest, missing_digest,
+            "an empty corpus and a missing corpus render the same digest"
+        );
+        assert!(
+            empty_digest.starts_with(&empty_report),
+            "the digest starts with the exact corpus report: {empty_digest}"
+        );
+        assert_eq!(
+            &empty_digest[empty_report.len()..],
+            "\n## Recent & Incomplete Sessions\n\n- No sessions found.\n",
+            "the digest appends exactly the zero-session section: {empty_digest}"
+        );
+        assert!(
+            has_line(&empty_digest, "## Recent & Incomplete Sessions"),
+            "the recent-sessions heading is present: {empty_digest}"
+        );
+        assert!(
+            has_line(&empty_digest, "- No sessions found."),
+            "the single zero-session line is present: {empty_digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&empty_digest),
+            1,
+            "the digest ends with exactly one trailing newline: {empty_digest}"
+        );
+        assert!(
+            !empty_digest.contains("# Session Digest"),
+            "an empty corpus expands no session digest: {empty_digest}"
+        );
+        assert!(
+            !empty_digest.contains("## Handoff Artifacts"),
+            "an empty corpus expands no session sections: {empty_digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a corpus with one run per session renders
+    /// the sessions in ascending lexical order, each with its own outcome and
+    /// independently computed steps, tool-failure and compaction totals.
+    #[test]
+    fn when_diagnostic_digest_given_small_corpus_then_lists_sessions_in_lexicographic_order_with_aggregates()
+     {
+        let root = scratch_dir("diagnose-table-small");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        write_session_metrics(
+            &corpus,
+            "a-run",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+        write_session_trajectory(
+            &corpus.join("a-run"),
+            "first.traj.json",
+            &aggregate_trajectory(10, 1, 2, 3, 4, 5),
+        );
+        write_session_trajectory(
+            &corpus.join("a-run"),
+            "second.traj.json",
+            &aggregate_trajectory(20, 2, 3, 4, 5, 6),
+        );
+
+        let mut retried = base_session("mid", TerminalOutcome::Retry, 10);
+        retried.terminal_detail = Some("review".to_string());
+        write_session_metrics(&corpus, "b-run", &retried);
+        write_session_trajectory(
+            &corpus.join("b-run"),
+            "only.traj.json",
+            &aggregate_trajectory(7, 0, 1, 0, 2, 0),
+        );
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("a corpus with sessions renders");
+        let table = table_section(&digest);
+
+        assert_eq!(
+            table,
+            concat!(
+                "## Recent & Incomplete Sessions\n",
+                "\n",
+                "| Session | Outcome | Steps | Tool Failures | Compactions |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| a-run | complete | 30 | 15 | 20 |\n",
+                "| b-run | retry: review | 7 | 1 | 2 |\n",
+            ),
+            "the table lists both sessions in lexical order with their aggregates: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: the fifteen lexicographically greatest sessions are
+    /// always listed, and every older incomplete session joins them, while an
+    /// older complete session is excluded and absent or unusable metrics never
+    /// abort the table.
+    #[test]
+    fn when_diagnostic_digest_given_large_mixed_corpus_then_includes_only_newest_fifteen_plus_older_incomplete()
+     {
+        let root = scratch_dir("diagnose-table-large");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        write_session_metrics(
+            &corpus,
+            "00-complete",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+
+        fs::create_dir_all(corpus.join("01-absent")).expect("the absent session should exist");
+
+        let malformed = corpus.join("02-malformed");
+        fs::create_dir_all(&malformed).expect("the malformed session should exist");
+        fs::write(malformed.join(METRICS_FILE_NAME), b"{\"schema_version\": ")
+            .expect("the malformed metrics should persist");
+
+        let mut wrong_schema = base_session("mid", TerminalOutcome::Complete, 10);
+        wrong_schema.schema_version = METRICS_SCHEMA_VERSION - 1;
+        write_session_metrics(&corpus, "03-wrong-schema", &wrong_schema);
+
+        let non_regular = corpus.join("04-non-regular");
+        fs::create_dir_all(non_regular.join(METRICS_FILE_NAME))
+            .expect("a non-regular metrics entry should be creatable");
+
+        let mut retried = base_session("mid", TerminalOutcome::Retry, 10);
+        retried.terminal_detail = Some("review".to_string());
+        write_session_metrics(&corpus, "05-retry", &retried);
+        write_session_metrics(
+            &corpus,
+            "06-write-failed",
+            &base_session("mid", TerminalOutcome::WriteFailed, 10),
+        );
+
+        for index in 0..15 {
+            write_session_metrics(
+                &corpus,
+                &format!("10-newest-{index:02}"),
+                &base_session("mid", TerminalOutcome::Complete, 10),
+            );
+        }
+        write_session_trajectory(
+            &corpus.join("10-newest-14"),
+            "only.traj.json",
+            &aggregate_trajectory(9, 1, 2, 3, 4, 5),
+        );
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("mixed metrics dispositions never abort the table");
+        let table = table_section(&digest);
+        let rows: Vec<&str> = table
+            .lines()
+            .filter(|line| {
+                line.starts_with("| ")
+                    && !line.starts_with("| Session")
+                    && !line.starts_with("| ---")
+            })
+            .collect();
+        let names: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                row.split('|')
+                    .nth(1)
+                    .expect("a table row has a session cell")
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+
+        let mut expected_names: Vec<String> = vec![
+            "01-absent",
+            "02-malformed",
+            "03-wrong-schema",
+            "04-non-regular",
+            "05-retry",
+            "06-write-failed",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        for index in 0..15 {
+            expected_names.push(format!("10-newest-{index:02}"));
+        }
+
+        assert_eq!(
+            names, expected_names,
+            "only the fifteen newest plus every older incomplete session render in order: {digest}"
+        );
+        assert!(
+            !table.contains("00-complete"),
+            "an older complete session is excluded: {digest}"
+        );
+        assert!(has_line(table, "| 01-absent | absent | 0 | 0 | 0 |"));
+        assert!(has_line(table, "| 02-malformed | unusable | 0 | 0 | 0 |"));
+        assert!(has_line(
+            table,
+            "| 03-wrong-schema | unusable | 0 | 0 | 0 |"
+        ));
+        assert!(has_line(table, "| 04-non-regular | unusable | 0 | 0 | 0 |"));
+        assert!(has_line(table, "| 05-retry | retry: review | 0 | 0 | 0 |"));
+        assert!(has_line(
+            table,
+            "| 06-write-failed | write_failed: unspecified | 0 | 0 | 0 |"
+        ));
+        assert!(has_line(table, "| 10-newest-14 | complete | 9 | 6 | 9 |"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: malformed and non-regular trajectory entries are
+    /// skipped without aborting, a session with no usable records reports
+    /// zeroes, and a session with no trajectories directory does the same.
+    #[test]
+    fn when_diagnostic_digest_given_malformed_trajectories_then_skips_them_without_aborting() {
+        let root = scratch_dir("diagnose-table-trajectories");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        write_session_metrics(
+            &corpus,
+            "aa-mixed",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+        write_session_trajectory(
+            &corpus.join("aa-mixed"),
+            "a-usable.traj.json",
+            &aggregate_trajectory(5, 1, 1, 1, 1, 1),
+        );
+        let trajectories = corpus.join("aa-mixed").join("trajectories");
+        fs::write(
+            trajectories.join("b-malformed.traj.json"),
+            b"{\"steps_taken\": ",
+        )
+        .expect("the malformed trajectory should persist");
+        fs::create_dir_all(trajectories.join("c-non-regular.traj.json"))
+            .expect("a non-regular trajectory entry should be creatable");
+        write_session_trajectory(
+            &corpus.join("aa-mixed"),
+            "d-usable.traj.json",
+            &aggregate_trajectory(6, 2, 0, 0, 0, 3),
+        );
+        fs::write(trajectories.join("notes.txt"), b"not a trajectory")
+            .expect("a non-trajectory document should persist");
+
+        write_session_metrics(
+            &corpus,
+            "bb-no-directory",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+        write_session_metrics(
+            &corpus,
+            "cc-empty-directory",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+        fs::create_dir_all(corpus.join("cc-empty-directory").join("trajectories"))
+            .expect("an empty trajectories directory should be creatable");
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("unusable trajectories never abort the table");
+        let table = table_section(&digest);
+
+        assert_eq!(
+            table,
+            concat!(
+                "## Recent & Incomplete Sessions\n",
+                "\n",
+                "| Session | Outcome | Steps | Tool Failures | Compactions |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| aa-mixed | complete | 11 | 5 | 5 |\n",
+                "| bb-no-directory | complete | 0 | 0 | 0 |\n",
+                "| cc-empty-directory | complete | 0 | 0 | 0 |\n",
+            ),
+            "only usable trajectories contribute to the aggregates: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: regular files directly under the corpus and nested
+    /// directories inside a session are not sessions of their own.
+    #[test]
+    fn when_diagnostic_digest_given_regular_files_and_nested_dirs_then_excludes_them_from_table() {
+        let root = scratch_dir("diagnose-table-non-sessions");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        write_session_metrics(
+            &corpus,
+            "a-session",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+        let nested = corpus.join("a-session");
+        write_session_metrics(
+            &nested,
+            "nested-session",
+            &base_session("mid", TerminalOutcome::Retry, 10),
+        );
+        write_session_trajectory(
+            &nested.join("nested-session"),
+            "only.traj.json",
+            &aggregate_trajectory(99, 99, 99, 99, 99, 99),
+        );
+
+        fs::write(
+            corpus.join("b-notes.json"),
+            serde_json::to_vec(&base_session("mid", TerminalOutcome::Retry, 10))
+                .expect("the regular file should serialize"),
+        )
+        .expect("the regular corpus file should persist");
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("non-session entries never abort the table");
+        let table = table_section(&digest);
+
+        assert_eq!(
+            table,
+            concat!(
+                "## Recent & Incomplete Sessions\n",
+                "\n",
+                "| Session | Outcome | Steps | Tool Failures | Compactions |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| a-session | complete | 0 | 0 | 0 |\n",
+            ),
+            "only direct child session directories render: {digest}"
+        );
+        assert!(
+            !table.contains("nested-session"),
+            "a nested directory is not a session of its own: {digest}"
+        );
+        assert!(
+            !table.contains("b-notes.json"),
+            "a regular corpus file is not a session: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a corpus whose newest session and newest
+    /// incomplete session differ expands both in full after the table, newest
+    /// first, and the document stays deterministic with one trailing newline.
+    #[test]
+    fn when_diagnostic_digest_given_corpus_with_distinct_newest_incomplete_then_appends_two_expansions_in_order()
+     {
+        let root = scratch_dir("diagnose-expansions-distinct");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        let mut retried = base_session("mid", TerminalOutcome::Retry, 2222);
+        retried.terminal_detail = Some("review".to_string());
+        write_session_metrics(&corpus, "01-incomplete", &retried);
+        write_session_metrics(
+            &corpus,
+            "02-newest",
+            &base_session("mid", TerminalOutcome::Complete, 1111),
+        );
+
+        let newest = render_session_digest(&corpus.join("02-newest"))
+            .expect("the newest session digest renders");
+        let incomplete = render_session_digest(&corpus.join("01-incomplete"))
+            .expect("the newest incomplete session digest renders");
+        assert_ne!(
+            newest, incomplete,
+            "the two expanded sessions must be distinguishable"
+        );
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("a corpus with sessions renders");
+        let newest_at = digest
+            .find(&newest)
+            .expect("the newest expansion is present");
+        let incomplete_at = digest
+            .find(&incomplete)
+            .expect("the newest incomplete expansion is present");
+        let table_at = digest
+            .find("## Recent & Incomplete Sessions")
+            .expect("the recent-sessions table is present");
+
+        assert!(
+            table_at < newest_at && newest_at < incomplete_at,
+            "the table precedes the newest expansion, which precedes the incomplete one: {digest}"
+        );
+        assert_eq!(
+            digest.matches("# Session Digest").count(),
+            2,
+            "exactly two sessions are expanded: {digest}"
+        );
+        assert!(
+            digest.ends_with(&format!("\n\n{newest}\n{incomplete}")),
+            "both expansions are appended verbatim in newest-first order: {digest}"
+        );
+        assert!(has_line(&digest, "- Elapsed: 1111 ms"));
+        assert!(has_line(&digest, "- Elapsed: 2222 ms"));
+        assert!(has_line(&digest, "- Terminal outcome: retry: review"));
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let repeated = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("the corpus renders deterministically");
+        assert_eq!(digest, repeated, "a fixed corpus tree renders identically");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: when the newest session is itself the newest
+    /// incomplete session, or every session is complete, exactly one expansion
+    /// is appended.
+    #[test]
+    fn when_diagnostic_digest_given_newest_is_newest_incomplete_then_appends_single_expansion() {
+        let root = scratch_dir("diagnose-expansions-single");
+        let coincident = root.join("coincident");
+        fs::create_dir_all(&coincident).expect("the corpus should be creatable");
+        write_session_metrics(
+            &coincident,
+            "01-complete",
+            &base_session("mid", TerminalOutcome::Complete, 1000),
+        );
+        let mut retried = base_session("mid", TerminalOutcome::Retry, 2000);
+        retried.terminal_detail = Some("review".to_string());
+        write_session_metrics(&coincident, "02-incomplete", &retried);
+
+        let newest = render_session_digest(&coincident.join("02-incomplete"))
+            .expect("the newest session digest renders");
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(coincident.clone()))
+            .expect("a corpus with sessions renders");
+
+        assert_eq!(
+            digest.matches("# Session Digest").count(),
+            1,
+            "the newest session is the newest incomplete session, so it expands once: {digest}"
+        );
+        assert!(
+            digest.ends_with(&format!("\n\n{newest}")),
+            "the single expansion is the newest session digest verbatim: {digest}"
+        );
+        assert!(has_line(&digest, "- Elapsed: 2000 ms"));
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let all_complete = root.join("all-complete");
+        fs::create_dir_all(&all_complete).expect("the corpus should be creatable");
+        write_session_metrics(
+            &all_complete,
+            "01-complete",
+            &base_session("mid", TerminalOutcome::Complete, 1000),
+        );
+        write_session_metrics(
+            &all_complete,
+            "02-complete",
+            &base_session("mid", TerminalOutcome::Complete, 2000),
+        );
+
+        let newest = render_session_digest(&all_complete.join("02-complete"))
+            .expect("the newest session digest renders");
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(all_complete.clone()))
+            .expect("a corpus with no incomplete session renders");
+
+        assert_eq!(
+            digest.matches("# Session Digest").count(),
+            1,
+            "a corpus with no incomplete session expands only its newest session: {digest}"
+        );
+        assert!(
+            digest.ends_with(&format!("\n\n{newest}")),
+            "the single expansion is the newest complete session digest verbatim: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case: however many sessions a corpus holds, expansions stay capped
+    /// at two -- the newest session and the newest incomplete one.
+    #[test]
+    fn when_diagnostic_digest_given_large_corpus_then_never_expands_third_session() {
+        let root = scratch_dir("diagnose-expansions-large");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        for index in 0..20 {
+            let retried = index % 3 == 0;
+            let outcome = if retried {
+                TerminalOutcome::Retry
+            } else {
+                TerminalOutcome::Complete
+            };
+            let mut metrics = base_session("mid", outcome, 1000 + index);
+            if retried {
+                metrics.terminal_detail = Some("review".to_string());
+            }
+            write_session_metrics(&corpus, &format!("session-{index:02}"), &metrics);
+        }
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("a large corpus renders");
+        let expansion_count = digest.matches("# Session Digest").count();
+
+        assert!(
+            expansion_count <= 2,
+            "no third session is ever expanded: {expansion_count} expansions in {digest}"
+        );
+        let newest = render_session_digest(&corpus.join("session-19"))
+            .expect("the newest session digest renders");
+        let newest_incomplete = render_session_digest(&corpus.join("session-18"))
+            .expect("the newest incomplete session digest renders");
+        assert!(
+            digest.ends_with(&format!("\n\n{newest}\n{newest_incomplete}")),
+            "only the newest and newest-incomplete sessions expand, in that order: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Boundary: an unreadable corpus root and an unreadable expansion session
+    /// both surface their own read error instead of a partial document. The
+    /// assertions are only meaningful where permissions are reliably enforced.
+    #[test]
+    fn when_diagnostic_digest_given_unreadable_expansion_session_then_propagates_error() {
+        let root = scratch_dir("diagnose-expansions-errors");
+        let corpus = root.join("corpus");
+        write_session_metrics(
+            &corpus,
+            "aa-readable",
+            &base_session("mid", TerminalOutcome::Complete, 1000),
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let denied = corpus.join("zz-denied");
+            fs::create_dir_all(&denied).expect("the denied session should be creatable");
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o000))
+                .expect("the session permissions should be settable");
+            let enforced = fs::read_dir(&denied).is_err();
+            if enforced {
+                let expected =
+                    fs::read_dir(&denied).expect_err("the denied session cannot be listed");
+                let error = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+                    .expect_err("an unreadable expansion session aborts the corpus digest");
+                assert_eq!(
+                    error.kind(),
+                    expected.kind(),
+                    "the expansion's own read error kind propagates unchanged"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    expected.to_string(),
+                    "the expansion's own read error text propagates unchanged"
+                );
+            }
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o755))
+                .expect("the session permissions should be restorable");
+
+            fs::set_permissions(&corpus, fs::Permissions::from_mode(0o000))
+                .expect("the corpus permissions should be settable");
+            let enforced = fs::read_dir(&corpus).is_err();
+            if enforced {
+                let expected =
+                    fs::read_dir(&corpus).expect_err("the denied corpus cannot be listed");
+                let error = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+                    .expect_err("an unreadable corpus root aborts the corpus digest");
+                assert_eq!(
+                    error.kind(),
+                    expected.kind(),
+                    "the corpus root's own read error kind propagates unchanged"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    expected.to_string(),
+                    "the corpus root's own read error text propagates unchanged"
+                );
+            }
+            fs::set_permissions(&corpus, fs::Permissions::from_mode(0o755))
+                .expect("the corpus permissions should be restorable");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
