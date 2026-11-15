@@ -191,6 +191,151 @@ fn when_preserving_given_existing_plan_prompt_contract_then_opening_marker_and_t
     assert_template_headings_in_order();
 }
 
+/// The working-tree inspection bullet the plan agent relies on after an
+/// incomplete in-process run left uncommitted changes behind.
+const PLAN_DIFF_INSPECTION_BULLET: &str = "- To inspect uncommitted working-tree changes left by an incomplete in-process run, use: `tools.diff()`";
+
+/// Core entry-point behavior: an incomplete in-process run leaves uncommitted
+/// working-tree changes, so the read-only inspection list documents
+/// `tools.diff()` right after `tools.read` and before the one-script
+/// preference. The three existing inspection entries, the opening marker and
+/// the ordered template headings stay verbatim; the prompt is static text, so
+/// an empty or clean working tree changes no instruction.
+#[test]
+fn when_inspecting_given_incomplete_run_then_plan_prompt_documents_working_tree_diff() {
+    assert_plan_prompt_contains(&[
+        "- To list or find files, use: `tools.list(glob?)`",
+        "- To search file contents, use: `tools.grep(pattern, glob?)`",
+        "- To read files or 1-based inclusive line slices, use: `tools.read(path, startLine?, endLine?)`",
+        PLAN_DIFF_INSPECTION_BULLET,
+    ]);
+    assert!(
+        PLAN_SYSTEM_PROMPT.contains(
+            "- To read files or 1-based inclusive line slices, use: `tools.read(path, startLine?, endLine?)`\n- To inspect uncommitted working-tree changes left by an incomplete in-process run, use: `tools.diff()`\n- Prefer one script that gathers the facts you need over many separate calls."
+        ),
+        "PLAN_SYSTEM_PROMPT must document `tools.diff()` immediately after the `tools.read` bullet and before the one-script preference"
+    );
+    assert!(
+        PLAN_SYSTEM_PROMPT.starts_with(OPENING_MARKER),
+        "PLAN_SYSTEM_PROMPT must keep its opening marker while documenting the working-tree diff"
+    );
+    assert_template_headings_in_order();
+}
+
+/// The plan-prompt section that recovers from an in-memory downstream retry.
+/// Each entry is a literal instruction the plan agent must carry: the marker
+/// and where it sits, the active agreed plan, the reported stop reason, the
+/// user's reply as blocker resolution rather than a replacement goal, scope
+/// preservation unless the user narrows or replaces the goal, live-repository
+/// inspection through `tools.diff()` for uncommitted changes and the affected
+/// modules, preserving valid work already present, revising the plan, and the
+/// immediate handoff. A clean working tree still satisfies the same static
+/// instruction, and an explicit narrowing or replacement is the one exception.
+const RECOVERY_INSTRUCTIONS: &[&str] = &[
+    "Downstream retry recovery.",
+    "When the prior assistant turn ends with the downstream retry marker `[DOWNSTREAM RETRY]`, the markdown above that marker is the active agreed plan from the previous pass in the same session.",
+    "The `phase:` and `outcome:` lines in the marker report why that pass stopped.",
+    "Treat the user's reply as resolving the reported downstream blocker against that active plan, not as a standalone replacement goal.",
+    "Preserve every unaffected decision, default, and constraint from the active plan unless the user explicitly asks to remove, replace, or narrow the overall goal.",
+    "Before you ask a question or hand off a plan, inspect the live repository with the read-only inspection tools, including `tools.diff()`, to check uncommitted working-tree changes and the affected source modules",
+    "preserve valid work already present",
+    "revise the plan to resolve the downstream blocker",
+    "Call `finish_plan` immediately when no genuinely blocking human question remains.",
+];
+
+/// Core entry-point behavior and contract check for a downstream retry: the
+/// marker and the plan above it stay authoritative, the reply resolves the
+/// reported blocker instead of replacing the goal, unaffected scope survives
+/// unless the user narrows or replaces it, and the agent inspects the live
+/// repository -- including `tools.diff()` -- and keeps valid work before it
+/// either asks one genuinely blocking question or hands the revised plan off
+/// immediately. The opening marker and the ordered template headings still
+/// hold, and the ticket-01 `tools.diff()` bullet is still documented.
+#[test]
+fn when_recovering_given_downstream_retry_then_plan_prompt_preserves_active_plan_scope() {
+    assert_plan_prompt_contains(RECOVERY_INSTRUCTIONS);
+    assert_plan_prompt_contains(&[PLAN_DIFF_INSPECTION_BULLET]);
+    assert!(
+        PLAN_SYSTEM_PROMPT.starts_with(OPENING_MARKER),
+        "PLAN_SYSTEM_PROMPT must keep its opening marker after the recovery section"
+    );
+    assert_template_headings_in_order();
+
+    let finding_facts_paragraph = PLAN_SYSTEM_PROMPT
+        .find("- If a fact cannot be resolved from the repository, ask the user directly.")
+        .expect("PLAN_SYSTEM_PROMPT must keep the finding-facts inspection paragraph");
+    let recovery = PLAN_SYSTEM_PROMPT
+        .find("Downstream retry recovery.")
+        .expect("PLAN_SYSTEM_PROMPT must state the recovery section");
+    let not_prolonging = PLAN_SYSTEM_PROMPT
+        .find("Do not prolong the interview.")
+        .expect("PLAN_SYSTEM_PROMPT must keep the terminal handoff paragraph");
+    assert!(
+        finding_facts_paragraph < recovery && recovery < not_prolonging,
+        "the recovery section must follow the finding-facts paragraph and precede the no-prolonging paragraph"
+    );
+
+    let section = &PLAN_SYSTEM_PROMPT[recovery..not_prolonging];
+    assert!(
+        section.contains(
+            "unless the user explicitly asks to remove, replace, or narrow the overall goal"
+        ),
+        "the recovery section must state the only scope-reduction exception: an explicit request to remove, replace, or narrow the overall goal"
+    );
+    assert!(
+        !section.contains("if the working tree is dirty"),
+        "the live-inspection instruction must hold for a clean working tree with no valid work to preserve as well, not only a dirty one"
+    );
+}
+
+/// The two run-artifact prohibitions that close the recovery section: retry
+/// state is recovered in memory only, never from a recorded run artifact and
+/// never by persisting or reconstructing it across process restarts.
+const RUN_ARTIFACT_PROHIBITIONS: &[&str] = &[
+    "Never list, grep, read, or otherwise rely on run-artifact records to recover retry state",
+    "never persist or reconstruct retry state across process restarts",
+];
+
+/// Contract and invariant check at the unauthorized/forbidden boundary: a
+/// downstream retry is recovered from the marker and the plan above it in the
+/// same session, so the prompt forbids recovering retry state from run-artifact
+/// records and forbids persisting or reconstructing it across process restarts.
+/// Run-artifact records are named only as a prohibited record class: the prompt
+/// never names the `.ejaj` path, so no readable source is offered. The opening
+/// marker and the ordered template headings still hold, and the prohibitions
+/// close the recovery section right after the immediate handoff sentence.
+#[test]
+fn when_recovering_given_run_artifact_records_then_plan_prompt_prohibits_recovery_from_records() {
+    assert_plan_prompt_contains(RUN_ARTIFACT_PROHIBITIONS);
+    assert!(
+        !PLAN_SYSTEM_PROMPT.contains(".ejaj"),
+        "PLAN_SYSTEM_PROMPT must name run-artifact records only as a prohibited record class, never the `.ejaj` path"
+    );
+    assert!(
+        PLAN_SYSTEM_PROMPT.starts_with(OPENING_MARKER),
+        "PLAN_SYSTEM_PROMPT must keep its opening marker while prohibiting run-artifact recovery"
+    );
+    assert_template_headings_in_order();
+
+    let immediate_handoff = PLAN_SYSTEM_PROMPT
+        .find("Call `finish_plan` immediately when no genuinely blocking human question remains.")
+        .expect(
+            "PLAN_SYSTEM_PROMPT must keep the immediate handoff sentence in the recovery section",
+        );
+    let prohibition = PLAN_SYSTEM_PROMPT
+        .find(
+            "Never list, grep, read, or otherwise rely on run-artifact records to recover retry state, and never persist or reconstruct retry state across process restarts.",
+        )
+        .expect("PLAN_SYSTEM_PROMPT must state the run-artifact prohibitions");
+    let not_prolonging = PLAN_SYSTEM_PROMPT
+        .find("Do not prolong the interview.")
+        .expect("PLAN_SYSTEM_PROMPT must keep the terminal handoff paragraph");
+    assert!(
+        immediate_handoff < prohibition && prohibition < not_prolonging,
+        "the run-artifact prohibitions must close the recovery section immediately after the immediate handoff sentence and before the no-prolonging paragraph"
+    );
+}
+
 /// Empty/zero boundary: with no blocking decision left, the prompt permits
 /// completion without asking a question, and the exported constant is not
 /// empty.

@@ -3568,6 +3568,11 @@ fn downstream_outcome(transport: &common::ScriptedTransport) -> String {
     let requests = transport.requests.lock().unwrap();
     for body in requests.iter() {
         for message in body["messages"].as_array().into_iter().flatten() {
+            // The plan system prompt documents the marker too, so only the
+            // assistant handover carries the actual retry outcome.
+            if message["role"] != "assistant" {
+                continue;
+            }
             let Some(text) = message["content"].as_str() else {
                 continue;
             };
