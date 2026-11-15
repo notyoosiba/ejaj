@@ -925,16 +925,11 @@ impl Pipeline {
         dir: &Path,
     ) -> Result<(TicketSet, TriageReport), Step> {
         self.record_repair_metrics(true, false);
-        let repaired = match self.repair_pass(plan, specification, &prior, initial_report, dir) {
-            Ok(repaired) => repaired,
-            Err(step) => return Err(step),
-        };
+        let repaired = self.repair_pass(plan, specification, &prior, initial_report, dir)?;
         // The replacement comes before the follow-up audit: the audit reads the
         // typed repaired set, and the artifacts must already describe exactly
         // that set so no stale Markdown file survives a removed or renamed id.
-        if let Err(step) = replace_tickets(tickets_dir, &repaired.tickets) {
-            return Err(step);
-        }
+        replace_tickets(tickets_dir, &repaired.tickets)?;
         let report = match self.triage_pass(plan, specification, &repaired, dir) {
             Ok(report) => report,
             Err(step) => {
