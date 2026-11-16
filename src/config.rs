@@ -14,6 +14,7 @@ pub struct Config {
     mode: llm::Mode,
     mid: llm::factory::ProviderSettings,
     giga: Option<llm::factory::ProviderSettings>,
+    jeff: Option<llm::factory::ProviderSettings>,
     smoll: Option<llm::factory::SmollSettings>,
     transport: Arc<dyn api::Transport>,
 }
@@ -23,6 +24,7 @@ pub struct Config {
 fn missing_key_message(url: &str, role: &str) -> String {
     let hint = match role {
         "giga" => "Set LLM_GIGA_API_KEY, or set LLM_GIGA_AUTH=none for a keyless endpoint.",
+        "jeff" => "Set LLM_JEFF_API_KEY, or set LLM_JEFF_AUTH=none for a keyless endpoint.",
         _ => "Set LLM_MID_API_KEY, or set LLM_MID_AUTH=none for a keyless endpoint.",
     };
     format!("[ERROR] No API key configured for the remote {role} endpoint {url}.\n{hint}")
@@ -59,6 +61,19 @@ impl Config {
     pub fn from_environment(environment: llm::factory::Environment<'_>) -> Result<Config, String> {
         let mode = llm::factory::mode_from_environment(environment)?;
 
+        // Check the optional Jeff coordinates as raw reads before resolving the
+        // block, so a block carrying only one of them gets the exact
+        // half-configured report rather than collapsing to "absent".
+        let jeff_url = environment("LLM_JEFF_URL");
+        let jeff_model = environment("LLM_JEFF_MODEL");
+        if let Some(missing) =
+            llm::factory::missing_jeff_variable(jeff_url.as_deref(), jeff_model.as_deref())
+        {
+            return Err(format!(
+                "The jeff provider is half-configured: {missing} is not set. Set it, or unset the other one."
+            ));
+        }
+
         // Read the two required giga coordinates raw, so a block carrying only
         // one of them is caught here rather than collapsing to "absent".
         let giga_url = environment("LLM_GIGA_URL");
@@ -78,11 +93,13 @@ impl Config {
 
         let smoll = llm::factory::smoll_from_environment(environment)?;
         let mid = llm::factory::mid_from_environment(environment)?;
+        let jeff = llm::factory::jeff_from_environment(environment)?;
 
         Ok(Config {
             mode,
             mid,
             giga,
+            jeff,
             smoll: Some(smoll),
             transport: Arc::new(api::HttpTransport),
         })
@@ -113,6 +130,7 @@ impl Config {
                 output_price_per_million_usd: None,
             },
             giga: None,
+            jeff: None,
             smoll: None,
             transport: Arc::new(api::HttpTransport),
         }
@@ -166,6 +184,28 @@ impl Config {
         self
     }
 
+    /// Add the optional Jeff block used to decide batches. Auth stays enabled
+    /// and no thinking override is requested, mirroring [`Config::new`], and
+    /// every price stays unset until an environment supplies a rate.
+    pub fn with_jeff(
+        mut self,
+        url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Config {
+        self.jeff = Some(llm::factory::ProviderSettings {
+            url: url.into(),
+            model: model.into(),
+            api_key,
+            auth_disabled: false,
+            reasoning_effort: None,
+            input_price_per_million_usd: None,
+            cached_input_price_per_million_usd: None,
+            output_price_per_million_usd: None,
+        });
+        self
+    }
+
     /// Add the dedicated Smoll provider block Summary always uses. The API key
     /// is required: this endpoint has no keyless mode and no auth-disable
     /// switch, so a blank key is rejected here, loudly, rather than becoming a
@@ -182,6 +222,35 @@ impl Config {
                 .unwrap_or_else(|message| panic!("{message}")),
         );
         self
+    }
+
+    /// Whether the optional Jeff block is configured.
+    pub fn has_jeff(&self) -> bool {
+        self.jeff.is_some()
+    }
+
+    /// The configured Jeff input rate in USD per million tokens, or `None` when
+    /// Jeff is absent or was resolved without a rate.
+    pub fn jeff_input_price(&self) -> Option<f64> {
+        self.jeff
+            .as_ref()
+            .and_then(|settings| settings.input_price_per_million_usd)
+    }
+
+    /// A decision handle over the configured Jeff block and this
+    /// configuration's shared transport, or `None` when Jeff is not configured.
+    /// The runner takes ownership of a clone of the block, so every request it
+    /// sends is addressed to the configured Jeff endpoint and model through the
+    /// same transport instance the rest of the configuration uses.
+    pub fn jeff_decision_handle(&self) -> Option<llm::decisions::DecisionHandle> {
+        self.jeff.as_ref().map(|settings| {
+            llm::decisions::DecisionHandle::new(Arc::new(
+                llm::decisions::ParallelDecisionRunner::new(
+                    settings.clone(),
+                    Arc::clone(&self.transport),
+                ),
+            ))
+        })
     }
 
     /// The provider that serves `phase`. Summary is routed before the mode is
@@ -483,7 +552,10 @@ impl Config {
     /// https endpoint without a key (and without auth explicitly disabled) is
     /// fatal too: fail fast instead of silently falling back elsewhere. Every
     /// provider the mode actually uses is checked, named by its canonical role --
-    /// the mid provider first in hybrid mode.
+    /// the mid provider first in hybrid mode. The optional Jeff block is checked
+    /// in every mode whenever it is configured: the decision role is not part of
+    /// a mode's phase routing, but a request it serves would still be sent
+    /// unauthenticated to a remote endpoint.
     pub fn validate(&self) {
         if self.smoll.is_none() {
             fatal(
@@ -499,6 +571,10 @@ impl Config {
                 self.validate_role(&self.mid, "mid");
                 self.validate_role(&self.giga_settings(), "giga");
             }
+        }
+
+        if let Some(jeff) = self.jeff.as_ref() {
+            self.validate_role(jeff, "jeff");
         }
     }
 
@@ -524,6 +600,7 @@ mod tests {
     use super::*;
     use crate::api::{Auth, Message};
     use crate::llm::Mode;
+    use crate::metrics::RunMetrics;
     use crate::tools::Phase;
     use serde_json::json;
 
@@ -533,6 +610,8 @@ mod tests {
     const GIGA_MODEL: &str = "giga-model";
     const SMOLL_URL: &str = "https://smoll.test/v1/messages";
     const SMOLL_MODEL: &str = "smoll-model";
+    const JEFF_URL: &str = "https://jeff.test/v1/decisions";
+    const JEFF_MODEL: &str = "jeff-model";
 
     const PHASES: [Phase; 8] = [
         Phase::Plan,
@@ -2659,5 +2738,411 @@ mod tests {
         assert_eq!(hybrid.input_price(Phase::Code), Some(1.25));
         assert_eq!(hybrid.input_price(Phase::Plan), Some(2.5));
         assert_eq!(hybrid.input_price(Phase::Summary), Some(3.75));
+    }
+
+    /// The environment for the Jeff regression: every canonical provider block
+    /// with a distinct input, cached-input and output rate.
+    fn priced_canonical_environment(mode: &'static str) -> Vec<(&'static str, &'static str)> {
+        let mut values = canonical_environment(mode, "high", "high");
+        values.extend([
+            ("LLM_MID_INPUT_PRICE_PER_MILLION_USD", "1.5"),
+            ("LLM_MID_CACHED_INPUT_PRICE_PER_MILLION_USD", "0.5"),
+            ("LLM_MID_OUTPUT_PRICE_PER_MILLION_USD", "3.5"),
+            ("LLM_GIGA_INPUT_PRICE_PER_MILLION_USD", "2.5"),
+            ("LLM_GIGA_CACHED_INPUT_PRICE_PER_MILLION_USD", "1.25"),
+            ("LLM_GIGA_OUTPUT_PRICE_PER_MILLION_USD", "7.5"),
+            ("LLM_SMOLL_INPUT_PRICE_PER_MILLION_USD", "4.5"),
+            ("LLM_SMOLL_CACHED_INPUT_PRICE_PER_MILLION_USD", "2.25"),
+            ("LLM_SMOLL_OUTPUT_PRICE_PER_MILLION_USD", "9.5"),
+        ]);
+        values
+    }
+
+    /// The pre-change description for one mode, as an independent literal.
+    fn expected_description(mode: Mode) -> &'static str {
+        match mode {
+            Mode::Mid => {
+                "mode mid: plan/spec/tickets/triage/code/review -> chat-completions (mid-model), \
+                 summary -> anthropic-messages (smoll-model)"
+            }
+            Mode::Giga => {
+                "mode giga: plan/spec/tickets/triage/code/review -> responses (giga-model), \
+                 summary -> anthropic-messages (smoll-model)"
+            }
+            Mode::Hybrid => {
+                "mode hybrid: plan/spec/tickets/triage/review -> responses (giga-model), code -> \
+                 chat-completions (mid-model), summary -> anthropic-messages (smoll-model)"
+            }
+        }
+    }
+
+    /// The pre-change active role/model list for one mode, as an independent
+    /// literal.
+    fn expected_active_models(mode: Mode) -> Vec<(&'static str, &'static str)> {
+        match mode {
+            Mode::Mid => vec![("mid", MID_MODEL), ("smoll", SMOLL_MODEL)],
+            Mode::Giga => vec![("giga", GIGA_MODEL), ("smoll", SMOLL_MODEL)],
+            Mode::Hybrid => vec![
+                ("giga", GIGA_MODEL),
+                ("mid", MID_MODEL),
+                ("smoll", SMOLL_MODEL),
+            ],
+        }
+    }
+
+    /// The pre-change model serving one phase, as an independent literal.
+    fn expected_phase_model(mode: Mode, phase: Phase) -> &'static str {
+        match (mode, phase) {
+            (_, Phase::Summary) => SMOLL_MODEL,
+            (Mode::Mid, _) => MID_MODEL,
+            (Mode::Giga, _) => GIGA_MODEL,
+            (Mode::Hybrid, Phase::Code) => MID_MODEL,
+            (Mode::Hybrid, _) => GIGA_MODEL,
+        }
+    }
+
+    /// The pre-change input, cached-input and output rates for one phase, as
+    /// independent literals.
+    fn expected_phase_rates(mode: Mode, phase: Phase) -> (f64, f64, f64) {
+        match (mode, phase) {
+            (_, Phase::Summary) => (4.5, 2.25, 9.5),
+            (Mode::Mid, _) => (1.5, 0.5, 3.5),
+            (Mode::Giga, _) => (2.5, 1.25, 7.5),
+            (Mode::Hybrid, Phase::Code) => (1.5, 0.5, 3.5),
+            (Mode::Hybrid, _) => (2.5, 1.25, 7.5),
+        }
+    }
+
+    /// Regression (empty/zero dimension): an absent or wholly blank Jeff block
+    /// changes no existing routing, description, active model, price or
+    /// metrics-facing surface in any mode, and no Jeff value leaks into them
+    /// even when stray Jeff price and key variables are present.
+    #[test]
+    fn when_resolving_configuration_given_jeff_absent_or_blank_then_matches_pre_change_routing_describe_models_prices_and_metrics_surface()
+     {
+        let jeff_cases: Vec<Vec<(&'static str, &'static str)>> = vec![
+            Vec::new(),
+            vec![("LLM_JEFF_URL", "   "), ("LLM_JEFF_MODEL", "\t ")],
+            vec![("LLM_JEFF_URL", "  "), ("LLM_JEFF_MODEL", "")],
+        ];
+
+        for mode in [Mode::Mid, Mode::Giga, Mode::Hybrid] {
+            for (case, jeff) in jeff_cases.iter().enumerate() {
+                let mut values = priced_canonical_environment(mode.label());
+                values.extend(jeff.iter().copied());
+                // Stray values that must never be absorbed by an absent block.
+                values.extend([
+                    ("LLM_JEFF_INPUT_PRICE_PER_MILLION_USD", "99.5"),
+                    ("LLM_JEFF_API_KEY", "jeff-secret-key"),
+                ]);
+
+                let config =
+                    Config::from_environment(&environment(&values)).unwrap_or_else(|message| {
+                        panic!("{mode:?} case {case} must resolve: {message}")
+                    });
+                assert_eq!(config.mode, mode, "{mode:?} case {case} mode");
+
+                for phase in PHASES {
+                    let (provider, role) = expected_route(mode, phase);
+                    assert_eq!(
+                        config.provider(phase).name(),
+                        provider,
+                        "{mode:?} case {case} phase {phase:?} protocol"
+                    );
+                    assert_eq!(
+                        config.provider_role(phase),
+                        role,
+                        "{mode:?} case {case} phase {phase:?} role"
+                    );
+                    assert_eq!(
+                        config.provider_model(phase),
+                        expected_phase_model(mode, phase),
+                        "{mode:?} case {case} phase {phase:?} model"
+                    );
+                    let (input, cached, output) = expected_phase_rates(mode, phase);
+                    assert_eq!(
+                        config.input_price(phase),
+                        Some(input),
+                        "{mode:?} case {case} phase {phase:?} input price"
+                    );
+                    assert_eq!(
+                        config.cached_input_price(phase),
+                        Some(cached),
+                        "{mode:?} case {case} phase {phase:?} cached input price"
+                    );
+                    assert_eq!(
+                        config.output_price(phase),
+                        Some(output),
+                        "{mode:?} case {case} phase {phase:?} output price"
+                    );
+                }
+
+                assert_eq!(
+                    config.describe(),
+                    expected_description(mode),
+                    "{mode:?} case {case} description"
+                );
+                let active = config.active_provider_models();
+                assert_eq!(
+                    active,
+                    expected_active_models(mode),
+                    "{mode:?} case {case} active models"
+                );
+                assert!(
+                    !config.has_provider_role("jeff"),
+                    "{mode:?} case {case}: jeff must not be an active role"
+                );
+
+                let mut metrics = RunMetrics::default();
+                metrics.record_provider_models(&config);
+                let expected_metrics: std::collections::BTreeMap<String, String> =
+                    expected_active_models(mode)
+                        .into_iter()
+                        .map(|(role, model)| (role.to_string(), model.to_string()))
+                        .collect();
+                assert_eq!(
+                    metrics.provider_models, expected_metrics,
+                    "{mode:?} case {case} metrics provider models"
+                );
+
+                let mut metrics_surface = config.describe();
+                metrics_surface.push_str(&format!("{active:?}{:?}", metrics.provider_models));
+                let lowered = metrics_surface.to_ascii_lowercase();
+                for forbidden in [JEFF_URL, JEFF_MODEL, "jeff-secret-key", "99.5"] {
+                    assert!(
+                        !metrics_surface.contains(forbidden),
+                        "{mode:?} case {case}: {forbidden} leaked into a metrics-facing surface: {metrics_surface}"
+                    );
+                }
+                assert!(
+                    !lowered.contains("jeff"),
+                    "{mode:?} case {case}: jeff leaked into a metrics-facing surface: {metrics_surface}"
+                );
+            }
+        }
+    }
+
+    /// Contract: a Jeff block carrying exactly one coordinate fails with the
+    /// exact half-configured message naming the missing variable, before any
+    /// Jeff price or key concern can change the report.
+    #[test]
+    fn when_resolving_configuration_given_half_configured_jeff_then_fails_with_exact_message_before_price_or_key_checks()
+     {
+        const URL_MISSING: &str = "The jeff provider is half-configured: LLM_JEFF_URL is not set. Set it, or unset the other one.";
+        const MODEL_MISSING: &str = "The jeff provider is half-configured: LLM_JEFF_MODEL is not set. Set it, or unset the other one.";
+
+        let cases: Vec<(Vec<(&'static str, &'static str)>, &'static str)> = vec![
+            (vec![("LLM_JEFF_URL", JEFF_URL)], MODEL_MISSING),
+            (vec![("LLM_JEFF_MODEL", JEFF_MODEL)], URL_MISSING),
+            (
+                vec![("LLM_JEFF_URL", "   "), ("LLM_JEFF_MODEL", JEFF_MODEL)],
+                URL_MISSING,
+            ),
+            (
+                vec![("LLM_JEFF_URL", JEFF_URL), ("LLM_JEFF_MODEL", "\t ")],
+                MODEL_MISSING,
+            ),
+        ];
+
+        for mode in [Mode::Mid, Mode::Giga, Mode::Hybrid] {
+            for (case, (jeff, expected)) in cases.iter().enumerate() {
+                let mut values = canonical_environment(mode.label(), "high", "high");
+                values.extend(jeff.iter().copied());
+                // An invalid Jeff price and a blank Jeff key must not change the
+                // exact half-configured report.
+                values.extend([
+                    ("LLM_JEFF_INPUT_PRICE_PER_MILLION_USD", "not-a-rate"),
+                    ("LLM_JEFF_CACHED_INPUT_PRICE_PER_MILLION_USD", "-1"),
+                    ("LLM_JEFF_OUTPUT_PRICE_PER_MILLION_USD", "NaN"),
+                    ("LLM_JEFF_API_KEY", "   "),
+                ]);
+
+                assert_eq!(
+                    resolution_error(&values),
+                    *expected,
+                    "{mode:?} case {case} half-configured jeff"
+                );
+            }
+        }
+    }
+
+    /// One boolean decision question for exercising the decision handle.
+    fn sample_questions() -> Vec<crate::llm::decisions::DecisionQuestion> {
+        vec![crate::llm::decisions::DecisionQuestion::Bool {
+            name: "ready".to_string(),
+            instructions: "decide whether the state is ready".to_string(),
+            true_criteria: "the state is ready".to_string(),
+            false_criteria: "the state is not ready".to_string(),
+        }]
+    }
+
+    /// Core entry-point behavior: a Jeff block added explicitly is reported as
+    /// configured with an unpriced builder rate and a present handle, whose
+    /// request shows enabled authentication and no reasoning override; an
+    /// environment-resolved block reports its exact configured input price and
+    /// stays unpriced when no rate is configured.
+    #[test]
+    fn when_building_configuration_given_jeff_added_then_reports_configured_with_exact_price_and_present_handle()
+     {
+        let transport = Arc::new(RecordingTransport::default());
+        let config = mid_config()
+            .with_jeff(JEFF_URL, JEFF_MODEL, Some("jeff-key".to_string()))
+            .with_transport(transport.clone());
+        assert!(config.has_jeff(), "the added Jeff block must be configured");
+        assert_eq!(
+            config.jeff_input_price(),
+            None,
+            "the builder must leave every Jeff price unset"
+        );
+        for phase in PHASES {
+            assert_eq!(
+                config.provider(phase).name(),
+                expected_route(Mode::Mid, phase).0,
+                "Jeff must not become the provider for {phase:?}"
+            );
+            assert_eq!(
+                config.provider_model(phase),
+                expected_phase_model(Mode::Mid, phase),
+                "Jeff must not become the model for {phase:?}"
+            );
+        }
+        assert_eq!(
+            config.active_provider_models(),
+            expected_active_models(Mode::Mid),
+            "Jeff must not appear as an active provider role"
+        );
+
+        let handle = config
+            .jeff_decision_handle()
+            .expect("a configured Jeff block yields a decision handle");
+        let results = handle.decide_batch(&[json!({"ticket": 7})], &sample_questions());
+        assert_eq!(results.len(), 1);
+
+        {
+            let sent = transport
+                .sent
+                .lock()
+                .expect("the recording transport is never poisoned");
+            assert_eq!(sent.len(), 1, "the handle sends one request per state");
+            let (url, auth, body) = &sent[0];
+            assert_eq!(url, JEFF_URL);
+            assert_eq!(
+                auth,
+                &Auth::Bearer("jeff-key".to_string()),
+                "the builder must keep authentication enabled"
+            );
+            assert_eq!(body["model"], json!(JEFF_MODEL));
+            let body = body.as_object().expect("the decisions body is an object");
+            assert_eq!(
+                body.len(),
+                3,
+                "the request carries no reasoning-effort override: {body:?}"
+            );
+            assert!(body.get("reasoning").is_none());
+            assert!(body.get("reasoning_effort").is_none());
+        }
+
+        let mut priced = canonical_environment("mid", "high", "high");
+        priced.extend([
+            ("LLM_JEFF_URL", JEFF_URL),
+            ("LLM_JEFF_MODEL", JEFF_MODEL),
+            ("LLM_JEFF_INPUT_PRICE_PER_MILLION_USD", "4.25"),
+        ]);
+        let priced = Config::from_environment(&environment(&priced))
+            .expect("a complete Jeff block with a price resolves");
+        assert!(priced.has_jeff());
+        assert_eq!(priced.jeff_input_price(), Some(4.25));
+        assert!(
+            priced.jeff_decision_handle().is_some(),
+            "a priced Jeff block still yields a handle"
+        );
+
+        let mut unpriced = canonical_environment("mid", "high", "high");
+        unpriced.extend([("LLM_JEFF_URL", JEFF_URL), ("LLM_JEFF_MODEL", JEFF_MODEL)]);
+        let unpriced = Config::from_environment(&environment(&unpriced))
+            .expect("a complete unpriced Jeff block resolves");
+        assert!(unpriced.has_jeff());
+        assert_eq!(unpriced.jeff_input_price(), None);
+        assert!(
+            unpriced.jeff_decision_handle().is_some(),
+            "an unpriced Jeff block still yields a handle"
+        );
+    }
+
+    /// Core entry-point behavior (absent/zero boundary): a configuration built
+    /// with or without an environment Jeff block reports it as not configured,
+    /// with no input price and no decision handle.
+    #[test]
+    fn when_building_configuration_given_no_jeff_then_reports_not_configured_no_price_and_no_handle()
+     {
+        let configured = mid_config();
+        assert!(!configured.has_jeff());
+        assert_eq!(configured.jeff_input_price(), None);
+        assert!(configured.jeff_decision_handle().is_none());
+
+        let mut values = canonical_environment("hybrid", "high", "high");
+        values.extend([
+            ("LLM_JEFF_URL", "   "),
+            ("LLM_JEFF_MODEL", "\t "),
+            ("LLM_JEFF_INPUT_PRICE_PER_MILLION_USD", "9.5"),
+        ]);
+        let resolved = Config::from_environment(&environment(&values))
+            .expect("a blank Jeff block resolves as absent");
+        assert!(!resolved.has_jeff());
+        assert_eq!(resolved.jeff_input_price(), None);
+        assert!(resolved.jeff_decision_handle().is_none());
+    }
+
+    /// Core entry-point behavior: the handle decides batches through exactly the
+    /// transport instance the configuration was built with, addressing every
+    /// request to the configured Jeff URL and model.
+    #[test]
+    fn when_deciding_through_handle_given_shared_transport_then_request_is_observed_on_same_transport_to_jeff_url_and_model()
+     {
+        let transport = Arc::new(RecordingTransport::default());
+        let config = mid_config()
+            .with_jeff(JEFF_URL, JEFF_MODEL, Some("jeff-key".to_string()))
+            .with_transport(transport.clone());
+        let handle = config
+            .jeff_decision_handle()
+            .expect("a configured Jeff block yields a decision handle");
+
+        let states = vec![json!({"ticket": 7}), json!({"ticket": 8})];
+        let results = handle.decide_batch(&states, &sample_questions());
+        assert_eq!(results.len(), states.len());
+
+        let sent = transport
+            .sent
+            .lock()
+            .expect("the recording transport is never poisoned");
+        assert_eq!(sent.len(), states.len());
+        for (url, auth, body) in sent.iter() {
+            assert_eq!(url, JEFF_URL, "the request uses the configured Jeff URL");
+            assert_eq!(
+                auth,
+                &Auth::Bearer("jeff-key".to_string()),
+                "the request uses the configured Jeff credentials"
+            );
+            assert_eq!(
+                body["model"],
+                json!(JEFF_MODEL),
+                "the request uses the configured Jeff model"
+            );
+        }
+        let mut inputs: Vec<String> = sent
+            .iter()
+            .map(|(_, _, body)| {
+                body["input"]
+                    .as_str()
+                    .expect("the decisions body carries the state as a string")
+                    .to_string()
+            })
+            .collect();
+        inputs.sort();
+        assert_eq!(
+            inputs,
+            vec!["{\"ticket\":7}".to_string(), "{\"ticket\":8}".to_string()],
+            "every state is sent exactly once"
+        );
     }
 }

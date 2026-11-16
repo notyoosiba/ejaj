@@ -25,6 +25,8 @@ const GIGA_URL: &str = "http://giga.test/v1/responses";
 const GIGA_MODEL: &str = "giga-model";
 const MID_HTTPS: &str = "https://mid.test/v1/chat/completions";
 const GIGA_HTTPS: &str = "https://giga.test/v1/responses";
+const JEFF_HTTPS: &str = "https://jeff.test/v1/decisions";
+const JEFF_MODEL: &str = "jeff-model";
 const SMOLL_URL: &str = "https://smoll.test/v1/messages";
 const SMOLL_MODEL: &str = "smoll-model";
 const SMOLL_DEFAULT_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -1072,4 +1074,103 @@ fn when_no_arguments_are_supplied_given_missing_provider_credentials_then_preser
         "no-argument startup must not print a metrics report\nstdout:\n{}",
         run.stdout
     );
+}
+// -- Optional Jeff startup validation
+
+/// The mode's own mid and giga coordinates, so every Jeff case exercises Jeff's
+/// startup rule rather than a mode requirement.
+fn mode_provider_environment(mode: &'static str) -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("AGENT_MODE", mode),
+        ("LLM_MID_URL", MID_URL),
+        ("LLM_MID_MODEL", MID_MODEL),
+        ("LLM_GIGA_URL", GIGA_URL),
+        ("LLM_GIGA_MODEL", GIGA_MODEL),
+    ]
+}
+
+/// The same coordinates plus one complete remote Jeff block with no key.
+fn remote_jeff_environment(mode: &'static str) -> Vec<(&'static str, &'static str)> {
+    let mut envs = mode_provider_environment(mode);
+    envs.push(("LLM_JEFF_URL", JEFF_HTTPS));
+    envs.push(("LLM_JEFF_MODEL", JEFF_MODEL));
+    envs
+}
+
+/// The startup description each mode prints for
+/// [`mode_provider_environment`].
+fn mode_description(mode: &'static str) -> String {
+    match mode {
+        "giga" => giga_description(),
+        "hybrid" => hybrid_description(),
+        _ => mid_description(),
+    }
+}
+
+/// Core entry-point behavior, unauthorized/forbidden boundary: in every mode a
+/// remote Jeff endpoint with no key and auth still enabled is fatal -- one
+/// [ERROR] line naming the jeff role and the Jeff endpoint, Jeff's own hint,
+/// and exit status 1 -- regardless of the mode-selected providers present.
+#[test]
+fn when_starting_given_remote_jeff_without_key_or_auth_disable_then_prints_single_fatal_error_and_exits_1()
+ {
+    for mode in ["mid", "giga", "hybrid"] {
+        let run = start_with_smoll(&remote_jeff_environment(mode));
+        let error = assert_one_error(&run);
+
+        assert_eq!(
+            error,
+            format!("[ERROR] No API key configured for the remote jeff endpoint {JEFF_HTTPS}.")
+                .as_str(),
+            "{mode} startup must name the jeff role and the Jeff endpoint"
+        );
+        assert!(
+            run.stderr.contains(
+                "Set LLM_JEFF_API_KEY, or set LLM_JEFF_AUTH=none for a keyless endpoint."
+            ),
+            "{mode} startup must print the Jeff hint\nstderr:\n{}",
+            run.stderr
+        );
+        assert!(
+            !run.stderr.contains("LLM_MID_API_KEY") && !run.stderr.contains("LLM_GIGA_API_KEY"),
+            "a Jeff error must print only Jeff's own variables\nstderr:\n{}",
+            run.stderr
+        );
+    }
+}
+/// Core entry-point behavior: the same remote Jeff endpoint starts in every
+/// mode when auth is explicitly disabled with no key, and when a non-blank key
+/// is supplied -- and the usual startup description is still printed.
+#[test]
+fn when_starting_given_remote_jeff_with_auth_none_or_with_key_then_startup_validation_accepts() {
+    for mode in ["mid", "giga", "hybrid"] {
+        let mut keyless = remote_jeff_environment(mode);
+        keyless.push(("LLM_JEFF_AUTH", "none"));
+        let disabled = start_with_smoll(&keyless);
+        disabled.assert_success();
+        disabled.assert_reports(&mode_description(mode));
+
+        let mut keyed = remote_jeff_environment(mode);
+        keyed.push(("LLM_JEFF_API_KEY", "sk-jeff"));
+        let authenticated = start_with_smoll(&keyed);
+        authenticated.assert_success();
+        authenticated.assert_reports(&mode_description(mode));
+    }
+}
+
+/// Regression: with no Jeff coordinates at all, startup keeps the pre-change
+/// outcome in every mode -- success, and the same routing description -- so the
+/// added Jeff rule never changes an existing configuration.
+#[test]
+fn when_starting_given_jeff_absent_then_startup_matches_pre_change_outcome() {
+    for mode in ["mid", "giga", "hybrid"] {
+        let run = start_with_smoll(&mode_provider_environment(mode));
+        assert!(
+            run.error_lines().is_empty(),
+            "{mode} startup without Jeff must print no [ERROR] line\nstderr:\n{}",
+            run.stderr
+        );
+        run.assert_success();
+        run.assert_reports(&mode_description(mode));
+    }
 }

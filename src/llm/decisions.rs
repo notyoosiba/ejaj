@@ -8,7 +8,7 @@
 //! environment, no filesystem -- so the module is exercised against literal
 //! JSON with no fixture and no key.
 
-use crate::api::{CallError, Outgoing, RawResponse, TokenUsage};
+use crate::api::{CallError, Outgoing, RawResponse, TokenUsage, Transport};
 use crate::llm::factory::ProviderSettings;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -21,6 +21,10 @@ pub const MIN_DECIDE_BATCH_ITEMS: usize = 8;
 /// The most questions one batch request may carry. This module exports the
 /// bound only; it does not enforce it.
 pub const MAX_DECIDE_BATCH_ITEMS: usize = 64;
+
+/// The most workers one batch decision may run at once. This bounds how many
+/// requests a single batch keeps in flight; the batch size itself is unbounded.
+pub const DECISION_WORKER_LIMIT: usize = 8;
 
 /// One question in a decisions batch, in the shape the caller speaks.
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +129,87 @@ impl PartialEq for DecisionHandle {
 }
 
 impl Eq for DecisionHandle {}
+
+/// The production batch runner: one decisions request per state value over a
+/// shared transport, decided by a bounded pool of scoped worker threads.
+///
+/// The runner owns only the request coordinates and a shared transport, so
+/// cloning is never needed: one runner decides every batch a caller hands it,
+/// and the transport is the single place a network would be touched.
+pub struct ParallelDecisionRunner {
+    settings: ProviderSettings,
+    transport: Arc<dyn Transport>,
+}
+
+impl ParallelDecisionRunner {
+    /// Build a runner from the provider coordinates and the shared transport.
+    pub fn new(
+        settings: ProviderSettings,
+        transport: Arc<dyn Transport>,
+    ) -> ParallelDecisionRunner {
+        ParallelDecisionRunner {
+            settings,
+            transport,
+        }
+    }
+
+    /// Decide one state value: build its request, send it once, and decode the
+    /// single response. Any failure becomes the plain display form the caller
+    /// sees for that item alone.
+    fn decide_one(
+        &self,
+        state: &Value,
+        questions: &[DecisionQuestion],
+    ) -> Result<DecisionResponse, String> {
+        let outgoing = prepare_decisions(&self.settings, state, questions);
+        match self.transport.send(&outgoing) {
+            Ok(raw) => decode_decisions(raw, questions).map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+impl DecisionRunner for ParallelDecisionRunner {
+    /// Decide every state value and return one result per item in input order.
+    ///
+    /// The batch is decided by at most the exported worker limit of workers,
+    /// each taking every n-th item; results are collected under their item
+    /// index so completion order never changes the returned order. No item is
+    /// ever retried, queued or timed out here.
+    fn decide_batch(
+        &self,
+        states: &[Value],
+        questions: &[DecisionQuestion],
+    ) -> Vec<Result<DecisionResponse, String>> {
+        let workers = DECISION_WORKER_LIMIT.min(states.len());
+        if workers == 0 {
+            return Vec::new();
+        }
+
+        let mut decided: Vec<(usize, Result<DecisionResponse, String>)> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|worker| {
+                        scope.spawn(move || {
+                            (worker..states.len())
+                                .step_by(workers)
+                                .map(|index| (index, self.decide_one(&states[index], questions)))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|handle| handle.join().unwrap_or_default())
+                    .collect()
+            });
+
+        // Each item carries its input index, so completion order is forgotten
+        // here and the caller sees exactly the order it asked in.
+        decided.sort_by_key(|(index, _)| *index);
+        decided.into_iter().map(|(_, result)| result).collect()
+    }
+}
 
 /// Build the decisions request for the questions about the state.
 ///
@@ -463,7 +548,9 @@ mod tests {
     use super::*;
     use crate::api::{Auth, RawResponse};
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// Settings with the auth shape each test asks for; the request
     /// coordinates are fixed so the encoding assertions are literal.
@@ -1327,7 +1414,7 @@ mod tests {
 
     #[test]
     fn when_handle_cloned_given_same_and_different_runner_instances_then_clone_equals_original_and_same_runner_but_not_different_runner()
-    {
+     {
         let runner: Arc<dyn DecisionRunner> = Arc::new(FakeRunner::new(Vec::new()));
         let handle = DecisionHandle::new(Arc::clone(&runner));
         let clone = handle.clone();
@@ -1341,7 +1428,7 @@ mod tests {
 
     #[test]
     fn when_decide_batch_called_given_a_batch_of_states_then_one_ordered_result_per_state_and_exact_slices_forwarded_to_runner()
-    {
+     {
         let results = vec![
             Ok(answered_response(0.25, 3)),
             Err("the second state failed".to_string()),
@@ -1364,14 +1451,16 @@ mod tests {
     }
 
     #[test]
-    fn when_debug_representation_produced_given_handle_with_non_debug_runner_then_it_identifies_the_handle() {
+    fn when_debug_representation_produced_given_handle_with_non_debug_runner_then_it_identifies_the_handle()
+     {
         let handle = DecisionHandle::new(Arc::new(FakeRunner::new(Vec::new())));
 
         assert_eq!(format!("{handle:?}"), "DecisionHandle");
     }
 
     #[test]
-    fn when_decide_batch_called_given_a_single_state_then_a_one_element_result_vector_is_returned() {
+    fn when_decide_batch_called_given_a_single_state_then_a_one_element_result_vector_is_returned()
+    {
         let result = Ok(answered_response(0.5, 4));
         let runner = Arc::new(FakeRunner::new(vec![result.clone()]));
         let handle = DecisionHandle::new(runner);
@@ -1379,5 +1468,419 @@ mod tests {
         let decided = handle.decide_batch(&[json!({"only": true})], &[bool_question()]);
 
         assert_eq!(decided, vec![result]);
+    }
+
+    /// One scripted answer at the transport boundary: a raw response handed
+    /// back after an optional delay, or a failure raised before any response
+    /// exists.
+    enum ScriptedAnswer {
+        Respond {
+            status: i32,
+            body: String,
+            delay_ms: u64,
+        },
+        Fail(CallError),
+    }
+
+    impl ScriptedAnswer {
+        /// The 2xx body the existing decoder reads as one bool answer.
+        fn answered(probability: f64, input_tokens: u64) -> ScriptedAnswer {
+            ScriptedAnswer::Respond {
+                status: 200,
+                body: json!({
+                    "answers": [
+                        {"name": "is_helpful", "type": "predicate", "probability": probability}
+                    ],
+                    "usage": {"input_tokens": input_tokens},
+                })
+                .to_string(),
+                delay_ms: 0,
+            }
+        }
+
+        /// The same answer, held back long enough for a sibling to finish first.
+        fn delayed(mut self, delay_ms: u64) -> ScriptedAnswer {
+            if let ScriptedAnswer::Respond {
+                delay_ms: ref mut delay,
+                ..
+            } = self
+            {
+                *delay = delay_ms;
+            }
+            self
+        }
+    }
+
+    /// The transport-boundary stand-in: one scripted answer per encoded state
+    /// in the request body, a log of every request body received, the order
+    /// sends completed in, and the peak number of concurrent sends. It stands
+    /// only where a network would be.
+    struct ScriptedTransport {
+        answers: Mutex<BTreeMap<String, ScriptedAnswer>>,
+        requests: Mutex<Vec<Value>>,
+        completed: Mutex<Vec<String>>,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl ScriptedTransport {
+        fn new(answers: Vec<(String, ScriptedAnswer)>) -> ScriptedTransport {
+            ScriptedTransport {
+                answers: Mutex::new(answers.into_iter().collect()),
+                requests: Mutex::new(Vec::new()),
+                completed: Mutex::new(Vec::new()),
+                active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            }
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.requests
+                .lock()
+                .expect("the stand-in's request log is never poisoned")
+                .clone()
+        }
+
+        fn completed(&self) -> Vec<String> {
+            self.completed
+                .lock()
+                .expect("the stand-in's completion log is never poisoned")
+                .clone()
+        }
+
+        fn peak_concurrency(&self) -> usize {
+            self.peak.load(Ordering::SeqCst)
+        }
+
+        fn request_inputs(&self) -> Vec<String> {
+            let mut inputs: Vec<String> = self
+                .requests()
+                .iter()
+                .map(|body| body["input"].as_str().unwrap_or_default().to_string())
+                .collect();
+            inputs.sort();
+            inputs
+        }
+    }
+
+    impl crate::api::Transport for ScriptedTransport {
+        fn send(&self, outgoing: &Outgoing) -> Result<RawResponse, CallError> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            self.requests
+                .lock()
+                .expect("the stand-in's request log is never poisoned")
+                .push(outgoing.body.clone());
+
+            let key = encoded_state_key(outgoing);
+            let scripted = self
+                .answers
+                .lock()
+                .expect("the stand-in's script is never poisoned")
+                .remove(&key);
+            let sent = match scripted {
+                Some(ScriptedAnswer::Respond {
+                    status,
+                    body,
+                    delay_ms,
+                }) => {
+                    if delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    Ok(RawResponse { status, body })
+                }
+                Some(ScriptedAnswer::Fail(error)) => Err(error),
+                None => Err(CallError::Transport(format!(
+                    "unscripted request for state {key}"
+                ))),
+            };
+
+            self.completed
+                .lock()
+                .expect("the stand-in's completion log is never poisoned")
+                .push(key);
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            sent
+        }
+    }
+
+    /// The encoded state a request carries, which is the key its answer is
+    /// scripted under.
+    fn encoded_state_key(outgoing: &Outgoing) -> String {
+        outgoing.body["input"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The wire state text for the item at an index.
+    fn state_key(index: usize) -> String {
+        format!("{{\"item\":{index}}}")
+    }
+
+    /// The state value for the item at an index.
+    fn state_value(index: usize) -> Value {
+        json!({"item": index})
+    }
+
+    #[test]
+    fn when_deciding_batch_given_n_states_then_sends_one_request_per_item_and_returns_results_in_input_order()
+     {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            (state_key(0), ScriptedAnswer::answered(0.1, 11)),
+            (state_key(1), ScriptedAnswer::answered(0.2, 22)),
+            (state_key(2), ScriptedAnswer::answered(0.3, 33)),
+        ]));
+        let runner = ParallelDecisionRunner::new(
+            settings(Some("decision-secret"), false),
+            transport.clone(),
+        );
+
+        let decided = runner.decide_batch(
+            &[state_value(0), state_value(1), state_value(2)],
+            &[bool_question()],
+        );
+
+        assert_eq!(
+            decided,
+            vec![
+                Ok(answered_response(0.1, 11)),
+                Ok(answered_response(0.2, 22)),
+                Ok(answered_response(0.3, 33)),
+            ]
+        );
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            transport.request_inputs(),
+            vec![state_key(0), state_key(1), state_key(2)]
+        );
+        assert_eq!(requests[0]["model"], json!("decision-model"));
+        assert_eq!(requests[0]["questions"][0]["name"], json!("is_helpful"));
+    }
+
+    #[test]
+    fn when_deciding_batch_given_more_than_eight_items_then_completes_all_with_at_most_eight_concurrent_workers()
+     {
+        let items = 20;
+        let states: Vec<Value> = (0..items).map(state_value).collect();
+        let answers: Vec<(String, ScriptedAnswer)> = (0..items)
+            .map(|index| {
+                let probability = index as f64 / 100.0;
+                (
+                    state_key(index),
+                    ScriptedAnswer::answered(probability, index as u64).delayed(5),
+                )
+            })
+            .collect();
+        let transport = Arc::new(ScriptedTransport::new(answers));
+        let runner = ParallelDecisionRunner::new(
+            settings(Some("decision-secret"), false),
+            transport.clone(),
+        );
+
+        let decided = runner.decide_batch(&states, &[bool_question()]);
+
+        let expected: Vec<Result<DecisionResponse, String>> = (0..items)
+            .map(|index| Ok(answered_response(index as f64 / 100.0, index as u64)))
+            .collect();
+        assert_eq!(decided, expected);
+        assert_eq!(transport.request_inputs().len(), items);
+
+        let peak = transport.peak_concurrency();
+        assert!(
+            peak <= 8,
+            "the batch ran {peak} sends at once, above the 8-worker limit"
+        );
+        assert!(
+            peak > 1,
+            "the batch never sent two requests at once: peak {peak}"
+        );
+    }
+
+    #[test]
+    fn when_deciding_batch_given_http_504_then_sends_exactly_one_request_for_that_item() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            (
+                state_key(0),
+                ScriptedAnswer::Respond {
+                    status: 504,
+                    body: r#"{"detail": "upstream timed out"}"#.to_string(),
+                    delay_ms: 0,
+                },
+            ),
+            (state_key(1), ScriptedAnswer::answered(0.5, 5)),
+        ]));
+        let runner = ParallelDecisionRunner::new(
+            settings(Some("decision-secret"), false),
+            transport.clone(),
+        );
+
+        let decided = runner.decide_batch(&[state_value(0), state_value(1)], &[bool_question()]);
+
+        assert_eq!(
+            decided,
+            vec![
+                Err("API error 504: {\"detail\": \"upstream timed out\"}".to_string()),
+                Ok(answered_response(0.5, 5)),
+            ]
+        );
+        let timed_out_requests = transport
+            .requests()
+            .iter()
+            .filter(|body| body["input"] == json!("{\"item\":0}"))
+            .count();
+        assert_eq!(
+            timed_out_requests, 1,
+            "a 504 must be sent exactly once, never retried"
+        );
+    }
+
+    #[test]
+    fn when_deciding_batch_given_empty_single_or_over_sixty_four_states_then_executes_without_enforcing_batch_bounds()
+     {
+        // Zero items: no request, no result.
+        let empty_transport = Arc::new(ScriptedTransport::new(Vec::new()));
+        let empty_runner = ParallelDecisionRunner::new(
+            settings(Some("decision-secret"), false),
+            empty_transport.clone(),
+        );
+        let empty = empty_runner.decide_batch(&[], &[bool_question()]);
+        assert_eq!(empty, Vec::new());
+        assert_eq!(empty_transport.requests().len(), 0);
+
+        // The minimum: one item below the exported batch minimum still runs.
+        let single_transport = Arc::new(ScriptedTransport::new(vec![(
+            state_key(0),
+            ScriptedAnswer::answered(0.4, 4),
+        )]));
+        let single_runner = ParallelDecisionRunner::new(
+            settings(Some("decision-secret"), false),
+            single_transport.clone(),
+        );
+        let single = single_runner.decide_batch(&[state_value(0)], &[bool_question()]);
+        assert_eq!(single, vec![Ok(answered_response(0.4, 4))]);
+        assert_eq!(single_transport.requests().len(), 1);
+
+        // Above the exported batch maximum: the slice is decided as given.
+        let items = 65;
+        let many_states: Vec<Value> = (0..items).map(state_value).collect();
+        let many_answers: Vec<(String, ScriptedAnswer)> = (0..items)
+            .map(|index| {
+                (
+                    state_key(index),
+                    ScriptedAnswer::answered(index as f64 / 100.0, index as u64),
+                )
+            })
+            .collect();
+        let many_transport = Arc::new(ScriptedTransport::new(many_answers));
+        let many_runner = ParallelDecisionRunner::new(
+            settings(Some("decision-secret"), false),
+            many_transport.clone(),
+        );
+
+        let many = many_runner.decide_batch(&many_states, &[bool_question()]);
+
+        let expected: Vec<Result<DecisionResponse, String>> = (0..items)
+            .map(|index| Ok(answered_response(index as f64 / 100.0, index as u64)))
+            .collect();
+        assert_eq!(many, expected);
+        assert_eq!(many_transport.requests().len(), items);
+    }
+
+    #[test]
+    fn when_deciding_batch_given_one_item_fails_then_isolates_its_error_string_and_siblings_succeed()
+     {
+        let cases = [
+            (
+                "a transport failure",
+                ScriptedAnswer::Fail(CallError::Transport("connection reset by peer".to_string())),
+                "transport error: connection reset by peer",
+            ),
+            (
+                "an API error body",
+                ScriptedAnswer::Respond {
+                    status: 500,
+                    body: r#"{"detail": "boom"}"#.to_string(),
+                    delay_ms: 0,
+                },
+                "API error 500: {\"detail\": \"boom\"}",
+            ),
+            (
+                "a malformed answer set",
+                ScriptedAnswer::Respond {
+                    status: 200,
+                    body: "{}".to_string(),
+                    delay_ms: 0,
+                },
+                "malformed response: the response carried no answer for `is_helpful`",
+            ),
+            (
+                "a body that is not a JSON object",
+                ScriptedAnswer::Respond {
+                    status: 200,
+                    body: "[]".to_string(),
+                    delay_ms: 0,
+                },
+                "transport error: invalid JSON response (HTTP 200): invalid type: expected a JSON object",
+            ),
+        ];
+
+        for (case, failing, expected_error) in cases {
+            let transport = Arc::new(ScriptedTransport::new(vec![
+                (state_key(0), ScriptedAnswer::answered(0.2, 2)),
+                (state_key(1), failing),
+                (state_key(2), ScriptedAnswer::answered(0.6, 6)),
+            ]));
+            let runner = ParallelDecisionRunner::new(
+                settings(Some("decision-secret"), false),
+                transport.clone(),
+            );
+
+            let decided = runner.decide_batch(
+                &[state_value(0), state_value(1), state_value(2)],
+                &[bool_question()],
+            );
+
+            assert_eq!(
+                decided,
+                vec![
+                    Ok(answered_response(0.2, 2)),
+                    Err(expected_error.to_string()),
+                    Ok(answered_response(0.6, 6)),
+                ],
+                "case {case}"
+            );
+            assert_eq!(transport.requests().len(), 3, "case {case}");
+        }
+    }
+
+    #[test]
+    fn when_deciding_batch_given_later_item_completes_before_earlier_one_then_earlier_result_stays_in_earlier_position()
+     {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            (state_key(0), ScriptedAnswer::answered(0.1, 10).delayed(100)),
+            (state_key(1), ScriptedAnswer::answered(0.9, 90)),
+        ]));
+        let runner = ParallelDecisionRunner::new(
+            settings(Some("decision-secret"), false),
+            transport.clone(),
+        );
+
+        let decided = runner.decide_batch(&[state_value(0), state_value(1)], &[bool_question()]);
+
+        assert_eq!(
+            transport.completed(),
+            vec![state_key(1), state_key(0)],
+            "the later item must finish first for this case to mean anything"
+        );
+        assert_eq!(
+            decided,
+            vec![
+                Ok(answered_response(0.1, 10)),
+                Ok(answered_response(0.9, 90))
+            ],
+            "the earlier item keeps the earlier position"
+        );
     }
 }
