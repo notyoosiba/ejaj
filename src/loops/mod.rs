@@ -7,11 +7,14 @@
 //! writes and before the queue), `code` owns the code agent (one fresh
 //! transcript per ticket), `review` owns the review pass (one fresh audit per
 //! resolved queue round), `summary` owns the change-summary pass (one fresh
-//! read-only transcript per queue run), and `agent` holds the one tool loop
-//! every one of them runs on. `agent` is never an agent name.
+//! read-only transcript per queue run), `diagnose` owns the read-only
+//! diagnostic session opened over the run corpus or one session's artifacts,
+//! and `agent` holds the one tool loop every one of them runs on. `agent` is
+//! never an agent name.
 
 mod agent;
 pub mod code;
+pub mod diagnose;
 pub mod plan;
 pub mod review;
 pub mod spec;
