@@ -17,7 +17,7 @@
 | `T41` | `[x]` | `T38` | [Proposal 20C: Diagnostic target resolution and single-session digest](./.plans/PROPOSAL-20C-session-diagnostic-digest.md) |
 | `T42` | `[x]` | `T41` | [Proposal 20D: Multi-session corpus diagnostic digest](./.plans/PROPOSAL-20D-corpus-diagnostic-digest.md) |
 | `T43` | `[x]` | `T40` | [Proposal 20E: Diagnostic system prompt and read-only session loop](./.plans/PROPOSAL-20E-diagnose-prompt-and-session.md) |
-| `T44` | `[ ]` | `T42`, `T43` | [Proposal 20F: Interactive read-only `ejaj --diagnose [path]` CLI and `diagnose>> ` REPL](./.plans/PROPOSAL-20F-diagnose-cli-and-repl.md) |
+| `T44` | `[x]` | `T42`, `T43` | [Proposal 20F: Interactive read-only `ejaj --diagnose [path]` CLI and `diagnose>> ` REPL](./.plans/PROPOSAL-20F-diagnose-cli-and-repl.md) |
 | `T45` | `[ ]` | `T44` | [Proposal 34A: OpenAI Decisions (`POST /v1/decisions`) wire module and `DecisionHandle`](./.plans/PROPOSAL-34A-decisions-wire-format.md) |
 | `T46` | `[ ]` | `T45` | [Proposal 34B: Optional `LLM_JEFF_*` configuration and parallel batch `DecisionRunner`](./.plans/PROPOSAL-34B-jeff-config-and-batch-runner.md) |
 | `T47` | `[ ]` | `T46` | [Proposal 34C: Synchronous batch `tools.decide` and guardrails in `execute_script`](./.plans/PROPOSAL-34C-script-decide-tool.md) |

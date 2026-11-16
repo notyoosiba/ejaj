@@ -52,6 +52,15 @@ impl Session {
         Ok(Session::seeded(config, root, scope))
     }
 
+    /// Open a diagnostic session at `root` through the crate's public
+    /// boundary: the same repository preflight and the same seeded transcript
+    /// as the crate-private opener, with the staged Git failure reduced to its
+    /// human-readable reason so no caller outside the crate ever names the
+    /// private Git module or its failure type.
+    pub fn open_session(config: &Config, root: &Path, scope: &str) -> Result<Session, String> {
+        Session::open(config, root, scope).map_err(|failure| failure.reason)
+    }
+
     /// Test-only: build the same seeded session without running any Git
     /// subprocess, so a test can exercise the transcript on a non-repository
     /// root.
@@ -278,6 +287,27 @@ mod tests {
         MissingPath,
     }
 
+    /// Build the scratch root a table row names: a committed repository, that
+    /// repository with one untracked change, a plain directory, or a path that
+    /// does not exist. The scratch directory is returned with the root so the
+    /// caller keeps it alive for the duration of the row.
+    fn root_in_state(state: RootState, label: &str) -> (ScratchDir, PathBuf) {
+        let scratch = ScratchDir::new(label);
+        let root = match state {
+            RootState::CleanRepository | RootState::DirtyRepository => {
+                git_repository(scratch.path());
+                if matches!(state, RootState::DirtyRepository) {
+                    fs::write(scratch.path().join("untracked.txt"), "dirty\n")
+                        .expect("the dirty file is writable");
+                }
+                scratch.path().to_path_buf()
+            }
+            RootState::NotARepository => scratch.path().to_path_buf(),
+            RootState::MissingPath => scratch.path().join("missing"),
+        };
+        (scratch, root)
+    }
+
     #[test]
     fn when_session_is_opened_given_repository_state_then_validates_root() {
         let table = [
@@ -288,19 +318,7 @@ mod tests {
         ];
 
         for (state, label) in table {
-            let scratch = ScratchDir::new(label);
-            let root = match state {
-                RootState::CleanRepository | RootState::DirtyRepository => {
-                    git_repository(scratch.path());
-                    if matches!(state, RootState::DirtyRepository) {
-                        fs::write(scratch.path().join("untracked.txt"), "dirty\n")
-                            .expect("the dirty file is writable");
-                    }
-                    scratch.path().to_path_buf()
-                }
-                RootState::NotARepository => scratch.path().to_path_buf(),
-                RootState::MissingPath => scratch.path().join("missing"),
-            };
+            let (_scratch, root) = root_in_state(state, label);
 
             let opened = Session::open(&config(), &root, "the run corpus");
 
@@ -352,6 +370,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn when_opening_diagnose_session_given_clean_repository_then_seeds_system_message() {
+        let scratch = ScratchDir::new("open-session-clean");
+        git_repository(scratch.path());
+        let scope = "# the run corpus under .diagnose";
+
+        let session = Session::open_session(&config(), scratch.path(), scope)
+            .expect("a clean Git repository opens through the public wrapper");
+
+        assert_single_system_message(&session, &format!("{DIAGNOSE_SYSTEM_PROMPT}{scope}"));
+    }
+
+    #[test]
+    fn when_opening_diagnose_session_given_repository_state_then_returns_seeded_session_or_preflight_reason()
+     {
+        let table = [
+            (RootState::CleanRepository, "open-session-clean-repository"),
+            (RootState::DirtyRepository, "open-session-dirty-repository"),
+            (RootState::NotARepository, "open-session-not-a-repository"),
+            (RootState::MissingPath, "open-session-missing-path"),
+        ];
+        let scope = "# the run corpus state table";
+
+        for (state, label) in table {
+            let (_scratch, root) = root_in_state(state, label);
+
+            let opened = Session::open_session(&config(), &root, scope);
+
+            match state {
+                RootState::CleanRepository | RootState::DirtyRepository => {
+                    let session = opened.unwrap_or_else(|reason| {
+                        panic!("{label}: a readable Git repository must open, got {reason}")
+                    });
+                    assert_single_system_message(
+                        &session,
+                        &format!("{DIAGNOSE_SYSTEM_PROMPT}{scope}"),
+                    );
+                }
+                RootState::NotARepository | RootState::MissingPath => {
+                    let reason = match opened {
+                        Ok(_) => panic!(
+                            "{label}: a root that is not a readable Git repository must not open"
+                        ),
+                        Err(reason) => reason,
+                    };
+                    assert!(!reason.is_empty(), "{label}: the reason is a diagnostic");
+                    assert!(
+                        reason.contains(&root.display().to_string()),
+                        "{label}: the reason names the root it refused: {reason}"
+                    );
+                    assert!(
+                        reason.contains("git status --porcelain --untracked-files=all"),
+                        "{label}: the reason names the status read that failed: {reason}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn when_opening_diagnose_session_given_non_repository_root_then_returns_reason_string() {
+        let scratch = ScratchDir::new("open-session-reason-string");
+        let root = scratch.path();
+
+        let reason = Session::open_session(&config(), root, "# the run corpus")
+            .err()
+            .expect("a root that is not a Git repository must not open");
+
+        assert!(!reason.is_empty(), "the wrapper returns a diagnostic");
+        assert!(
+            !reason.starts_with("preflight"),
+            "the wrapper returns the bare reason, not a stage label: {reason}"
+        );
+        assert!(
+            reason.contains(&root.display().to_string()),
+            "the reason names the refused root: {reason}"
+        );
+
+        let failure = Session::open(&config(), root, "# the run corpus")
+            .err()
+            .expect("the crate-private opener refuses the same root");
+        assert_eq!(
+            failure.stage, "preflight",
+            "the internal failure keeps its preflight stage"
+        );
+        assert_eq!(
+            reason, failure.reason,
+            "the wrapper returns exactly the preflight reason"
+        );
     }
 
     #[test]

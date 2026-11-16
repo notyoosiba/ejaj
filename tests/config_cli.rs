@@ -136,6 +136,14 @@ fn start_in(scratch: &Scratch, envs: &[(&str, &str)], args: &[&str]) -> Run {
     }
 }
 
+/// Give one scratch directory a .env whose duplicate key would be reported if
+/// the process loaded it, so a diagnostic failure can prove validation ran
+/// first.
+fn duplicate_dotenv_key(scratch: &Scratch) {
+    fs::write(scratch.path().join(".env"), "PROBE=first\nPROBE=second\n")
+        .expect("the probe .env is written");
+}
+
 /// Assert the one-line fatal contract for an unsuccessful startup.
 fn assert_one_error(run: &Run) -> &str {
     assert_eq!(
@@ -887,7 +895,7 @@ fn when_unknown_arguments_are_supplied_given_metrics_cli_then_prints_one_usage_e
         let run = start_with_args(&[], args);
         let error = assert_one_error(&run);
         assert_eq!(
-            error, "[ERROR] Usage: ejaj [--metrics [ejaj-dir]]",
+            error, "[ERROR] Usage: ejaj [--metrics [ejaj-dir]] [--diagnose [path]]",
             "wrong usage diagnostic for {args:?}"
         );
         assert!(
@@ -901,6 +909,122 @@ fn when_unknown_arguments_are_supplied_given_metrics_cli_then_prints_one_usage_e
             run.stdout
         );
     }
+}
+
+/// Core entry-point behavior: an explicit diagnostic target that does not
+/// exist fails with one [ERROR] line naming the path exactly as supplied,
+/// before any dotenv load or provider configuration can run.
+#[test]
+fn when_running_diagnose_given_missing_explicit_path_then_exits_one_error_before_configuration() {
+    let scratch = Scratch::new();
+    duplicate_dotenv_key(&scratch);
+
+    let run = start_in(&scratch, &[], &["--diagnose", "missing-corpus"]);
+    let error = assert_one_error(&run);
+
+    assert!(
+        error.starts_with("[ERROR] Could not diagnose the target at missing-corpus: "),
+        "the diagnostic must name the supplied target: {error}"
+    );
+    assert_eq!(
+        run.stdout, "",
+        "a failed diagnostic target must print no configuration description"
+    );
+    assert_eq!(
+        run.stderr.lines().count(),
+        1,
+        "validation must run before the .env load: {}",
+        run.stderr
+    );
+}
+
+/// Edge-case table: a regular file is not a diagnostic directory, so it fails
+/// with the same single-line shape and status 1, again before configuration.
+#[test]
+fn when_running_diagnose_given_regular_file_explicit_path_then_exits_one_error_before_configuration()
+ {
+    let scratch = Scratch::new();
+    duplicate_dotenv_key(&scratch);
+    fs::write(scratch.path().join("target.md"), "not a directory")
+        .expect("the regular file is written");
+
+    let run = start_in(&scratch, &[], &["--diagnose", "target.md"]);
+    let error = assert_one_error(&run);
+
+    assert!(
+        error.starts_with("[ERROR] Could not diagnose the target at target.md: "),
+        "the diagnostic must name the supplied regular file: {error}"
+    );
+    assert_eq!(
+        run.stdout, "",
+        "a failed diagnostic target must print no configuration description"
+    );
+    assert_eq!(
+        run.stderr.lines().count(),
+        1,
+        "validation must run before the .env load: {}",
+        run.stderr
+    );
+}
+
+/// Core entry-point behavior: a relative explicit target is resolved against
+/// the process working directory and an absolute one is used as supplied, so
+/// both pass target validation and reach provider configuration afterwards.
+#[test]
+fn when_running_diagnose_given_relative_or_absolute_directory_then_reaches_configuration() {
+    let scratch = Scratch::new();
+    fs::create_dir(scratch.path().join("corpus")).expect("the corpus directory is created");
+
+    let relative = start_in(&scratch, &[], &["--diagnose", "corpus"]);
+    let error = assert_one_error(&relative);
+    assert!(
+        error.contains("LLM_SMOLL_MODEL") || error.contains("LLM_SMOLL_API_KEY"),
+        "a relative directory under the working directory must pass validation and reach configuration: {error}"
+    );
+    assert!(
+        !error.contains("Could not diagnose the target"),
+        "a relative directory under the working directory must pass target validation: {error}"
+    );
+
+    let absolute_path = scratch.path().join("corpus");
+    let absolute_text = absolute_path
+        .to_str()
+        .expect("the scratch path is valid UTF-8");
+    let absolute = start_in(&scratch, &[], &["--diagnose", absolute_text]);
+    let error = assert_one_error(&absolute);
+    assert!(
+        error.contains("LLM_SMOLL_MODEL") || error.contains("LLM_SMOLL_API_KEY"),
+        "an absolute directory must pass validation and reach configuration: {error}"
+    );
+    assert!(
+        !error.contains("Could not diagnose the target"),
+        "an absolute directory must pass target validation: {error}"
+    );
+}
+
+/// Core entry-point behavior: with otherwise valid provider configuration, a
+/// root that is not a Git repository passes configuration and root entry, then
+/// fails at session opening with exactly one Git preflight [ERROR] line and
+/// status 1.
+#[test]
+fn when_running_diagnose_given_non_repository_root_then_exits_one_git_preflight_error() {
+    let scratch = Scratch::new();
+    let run = start_in(
+        &scratch,
+        &with_smoll(&[("AGENT_MODE", "mid")]),
+        &["--diagnose"],
+    );
+    let error = assert_one_error(&run);
+
+    assert!(
+        error.starts_with("[ERROR] Cannot start the diagnose session: Git preflight failed: "),
+        "the one fatal line must be the Git preflight failure: {error}"
+    );
+    assert!(
+        run.stdout.contains("[INFO] mode mid:"),
+        "configuration must be reported before the session opens\nstdout:\n{}",
+        run.stdout
+    );
 }
 
 /// Contract: a corpus scan failure is one [ERROR] diagnostic on stderr and a
