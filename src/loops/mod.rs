@@ -25,3 +25,12 @@ pub mod triage;
 pub use agent::FailureKind;
 pub(crate) use agent::InvocationContext;
 pub use agent::LoopTelemetry;
+
+/// Test-only fixtures shared by the loop startup tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// The exact decision guidance every Jeff-enabled phase carries. It is
+    /// copied here as a known literal so a startup test asserts the contract
+    /// instead of recomputing the value it is checking.
+    pub(crate) const JEFF_GUIDANCE: &str = "When Jeff is enabled, `tools.decide(states, questions)` is available inside `execute_script`. Use it when an exploratory search or a run-artifact scan yields 8 to 64 candidates that benefit from semantic filtering or ranking in JavaScript before returning a compact result: give each candidate its own state and ask a focused question. Never use `tools.decide` for exact symbol or text searches, which belong to the repository search tools (`tools.grep` and `tools.list`), and never for candidate sets of fewer than 8 items, which are inspected directly.";
+}

@@ -76,9 +76,10 @@ impl Session {
             config: config.clone(),
             root: root.to_path_buf(),
             messages: vec![Message::system(format!(
-                "{}{}",
+                "{}{}{}",
                 prompts::DIAGNOSE_SYSTEM_PROMPT,
-                scope
+                scope,
+                prompts::decision_guidance(Phase::Diagnose, config.has_jeff())
             ))],
         }
     }
@@ -133,6 +134,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::api::{CallError, FunctionCall, Outgoing, RawResponse, Role, ToolCall, Transport};
+    use crate::loops::test_support::JEFF_GUIDANCE;
     use crate::prompts::DIAGNOSE_SYSTEM_PROMPT;
     use std::fs;
     use std::process::Command;
@@ -906,5 +908,42 @@ mod tests {
             persisted.is_empty(),
             "the read-only session persisted a diagnostic trajectory: {persisted:?}"
         );
+    }
+
+    /// Regression: the seeded transcript stays exactly one system message, and
+    /// with Jeff configured that message is the diagnose prompt, then the
+    /// scope, then the diagnose phase's guidance, in that order.
+    #[test]
+    fn when_diagnose_session_seeded_given_jeff_configured_then_single_system_message_matches_prompt_scope_guidance_shape()
+     {
+        let scratch = ScratchDir::new("seeded-jeff");
+        let config = config().with_jeff(
+            "http://jeff.test/v1/chat/completions",
+            "jeff-model",
+            Some("jeff-key".to_string()),
+        );
+        let scope = "# the run corpus under .ejaj";
+
+        let session = Session::for_test(&config, scratch.path(), scope);
+
+        assert_single_system_message(
+            &session,
+            &format!("{DIAGNOSE_SYSTEM_PROMPT}{scope}{JEFF_GUIDANCE}"),
+        );
+    }
+
+    /// Empty/zero/nil boundary: without Jeff configured the appended guidance is
+    /// empty, so the seeded system message is exactly the prompt followed by the
+    /// scope, byte for byte.
+    #[test]
+    fn when_session_started_given_jeff_not_configured_then_first_message_is_byte_identical_to_before()
+     {
+        let scratch = ScratchDir::new("seeded-without-jeff");
+        let config = config();
+        let scope = "# the run corpus under .ejaj";
+
+        let session = Session::for_test(&config, scratch.path(), scope);
+
+        assert_single_system_message(&session, &format!("{DIAGNOSE_SYSTEM_PROMPT}{scope}"));
     }
 }

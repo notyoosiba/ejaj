@@ -50,7 +50,12 @@ impl Session {
     /// Seed the plan agent's transcript with its system prompt, followed by the
     /// scope notice.
     pub fn new(config: &Config, scope: &str) -> Session {
-        let system = Message::system(format!("{}{}", prompts::PLAN_SYSTEM_PROMPT, scope));
+        let system = Message::system(format!(
+            "{}{}{}",
+            prompts::PLAN_SYSTEM_PROMPT,
+            scope,
+            prompts::decision_guidance(Phase::Plan, config.has_jeff())
+        ));
         Session {
             config: config.clone(),
             system: system.clone(),
@@ -196,6 +201,7 @@ fn ceil_char_boundary(text: &str, index: usize) -> usize {
 mod tests {
     use super::*;
     use crate::api::{CallError, Outgoing, RawResponse, Role, Transport};
+    use crate::loops::test_support::JEFF_GUIDANCE;
     use std::sync::{Arc, Mutex};
 
     /// A transport that serves canned chat-completions replies in order and
@@ -300,6 +306,62 @@ mod tests {
             sent.last().and_then(|message| message.content.as_deref()),
             Some("refine the plan"),
             "the new plan user input is appended after the cleared transcript"
+        );
+    }
+
+    /// The first system message the plan session sends is the unchanged plan
+    /// prompt, then the scope, then the plan phase's guidance, in that order.
+    #[test]
+    fn when_session_started_given_jeff_configured_then_first_message_is_prompt_scope_and_guidance_in_order()
+     {
+        let script = Script::new(vec![answer("ready for the plan")]);
+        let config = config(script.clone()).with_jeff(
+            "http://jeff.test/v1/chat/completions",
+            "jeff-model",
+            Some("jeff-key".to_string()),
+        );
+        let scope = "# the approved plan scope";
+        let mut session = Session::new(&config, scope);
+
+        assert!(matches!(session.ask("begin the plan"), Outcome::TurnEnd));
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 1, "the plan session sent one request");
+        let first = requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("the first request carries a system message");
+        assert_eq!(
+            first,
+            format!("{}{}{}", prompts::PLAN_SYSTEM_PROMPT, scope, JEFF_GUIDANCE),
+            "the plan system prompt, scope and plan guidance keep their order"
+        );
+    }
+
+    /// Empty/zero/nil boundary: without Jeff configured the appended guidance is
+    /// empty, so the first system message is exactly the prompt followed by the
+    /// scope, byte for byte.
+    #[test]
+    fn when_session_started_given_jeff_not_configured_then_first_message_is_byte_identical_to_before()
+     {
+        let script = Script::new(vec![answer("ready for the plan")]);
+        let config = config(script.clone());
+        let scope = "# the approved plan scope";
+        let mut session = Session::new(&config, scope);
+
+        assert!(matches!(session.ask("begin the plan"), Outcome::TurnEnd));
+
+        let requests = script.requests();
+        let first = requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("the first request carries a system message");
+        assert_eq!(
+            first,
+            format!("{}{}", prompts::PLAN_SYSTEM_PROMPT, scope),
+            "no guidance is appended while Jeff is not configured"
+        );
+        assert!(
+            !first.contains("tools.decide"),
+            "the disabled first message carries no decision guidance"
         );
     }
 }

@@ -705,6 +705,11 @@ struct CallRunner<'a, 'b> {
     contributions: Option<&'b mut crate::timing::QueueContributions>,
     telemetry: &'b mut LoopTelemetry,
     bash_calls: usize,
+    /// The invocation's one optional decision handle, cloned per dispatch so
+    /// a configured non-summary phase can offer `tools.decide` inside
+    /// `execute_script`. It is resolved once at invocation start, never per
+    /// call, and Summary never carries one.
+    decision_handle: Option<crate::llm::decisions::DecisionHandle>,
 }
 
 impl CallRunner<'_, '_> {
@@ -874,9 +879,14 @@ impl CallRunner<'_, '_> {
             }
         };
         let session_dir = self.invocation.session_dir;
-        let run_tool = || match self.invocation.root {
-            Some(root) => tool.run_with_context_in(root, self.phase, context, session_dir),
-            None => tool.run_with_context(self.phase, context),
+        let run_tool = || {
+            tool.run_with_decisions(
+                self.invocation.root,
+                self.phase,
+                context,
+                session_dir,
+                self.decision_handle.clone(),
+            )
         };
         let (result, elapsed) = match &tool {
             Tool::Bash(_) | Tool::ExecuteScript(_) => {
@@ -1088,6 +1098,16 @@ fn run_agent_loop_inner(
     // The signature and consecutive count of the newest tool-call turn. It is
     // invocation-local, and a tool-free turn clears it.
     let mut repeated_tool_turns: Option<(Vec<(String, String)>, usize)> = None;
+    // The optional decision handle this invocation exposes to its scripts. It
+    // is resolved once, here, and every dispatch in every turn receives a
+    // clone of it: a configured Jeff block reaches a non-summary phase, and
+    // Summary never carries a handle even when Jeff is configured, so
+    // `tools.decide` stays out of the summary pass entirely.
+    let decision_handle = if phase == Phase::Summary {
+        None
+    } else {
+        config.jeff_decision_handle()
+    };
     for step_idx in 0..MAX_STEPS {
         let step = step_idx + 1;
         let provider = config.provider(phase);
@@ -1263,6 +1283,7 @@ fn run_agent_loop_inner(
             contributions: contributions.as_deref_mut(),
             telemetry: &mut *telemetry,
             bash_calls: 0,
+            decision_handle: decision_handle.clone(),
         };
         let outcome = runner.run(messages, assistant_index, &tool_calls, waiting);
         if redirect_repeated_turn {
@@ -12930,5 +12951,239 @@ mod tests {
         );
         assert!(matches!(exhausted_stop, Stop::TurnEnd));
         assert_eq!(exhausted_script.requests(), 3);
+    }
+
+    // -----------------------------------------------------------------------
+    // Decision handles through the loop
+    //
+    // One loop invocation resolves the optional Jeff handle once and hands a
+    // clone to each dispatch, so a script can ask for decisions exactly where
+    // the configuration allows it -- and never in Summary.
+    // -----------------------------------------------------------------------
+
+    /// The decision-presence probe: `function` when the dispatch granted the
+    /// script a decision handle, `undefined` when it did not. It only inspects
+    /// the binding; it never calls it.
+    const DECIDE_PRESENCE_PROBE: &str = "return typeof tools.decide;";
+
+    /// One `execute_script` call carrying `code`.
+    fn script_call(code: &str) -> (&'static str, String) {
+        (
+            "execute_script",
+            serde_json::json!({ "code": code }).to_string(),
+        )
+    }
+
+    /// The reply shape the phase's provider decodes: the summary pass speaks the
+    /// native Messages wire, every other pass the chat-completions wire.
+    fn probe_reply(phase: Phase, content: Option<&str>, calls: &[(&str, String)]) -> String {
+        if phase == Phase::Summary {
+            native_reply(content, calls)
+        } else {
+            reply(content, calls)
+        }
+    }
+
+    /// The tool-call id a scripted reply gives its `index`-th call in `phase`:
+    /// the native Messages wire names them `toolu_<n>`, the chat-completions
+    /// wire `call-<n>`.
+    fn probe_call_id(phase: Phase, index: usize) -> String {
+        if phase == Phase::Summary {
+            format!("toolu_{index}")
+        } else {
+            format!("call-{index}")
+        }
+    }
+
+    /// A scripted configuration with the optional Jeff block attached or left
+    /// out, both routed through the one scripted transport.
+    fn jeff_config(script: Arc<Script>, configured: bool) -> Config {
+        let configuration = config(script);
+        if configured {
+            configuration.with_jeff(
+                "http://script.test/v1/decisions",
+                "jeff-model",
+                Some("jeff-key".to_string()),
+            )
+        } else {
+            configuration
+        }
+    }
+
+    /// One scripted turn: its optional narration and its `(name, arguments)`
+    /// tool calls.
+    type ProbeTurn<'a> = (Option<&'a str>, Vec<(&'static str, String)>);
+
+    /// Run one loop invocation over the given tool-call turns and then a
+    /// tool-free turn that ends the pass, returning the transcript and the
+    /// script it drove.
+    fn run_probe_loop(
+        phase: Phase,
+        jeff: bool,
+        turns: &[ProbeTurn<'_>],
+    ) -> (Vec<Message>, Arc<Script>) {
+        let mut replies: Vec<String> = turns
+            .iter()
+            .map(|(content, calls)| probe_reply(phase, *content, calls))
+            .collect();
+        // Summary's provider rejects a reply without usable content, and every
+        // other phase ends the pass on a tool-free reply that says nothing:
+        // text there would be premature commentary and cost another turn.
+        let closing = if phase == Phase::Summary {
+            Some("the pass is finished")
+        } else {
+            None
+        };
+        replies.push(probe_reply(phase, closing, &[]));
+        let script = Script::new(replies);
+        let configuration = jeff_config(script.clone(), jeff);
+        let mut messages = plan_transcript();
+
+        let stop = run_agent_loop(&mut messages, &configuration, phase, Source::None);
+
+        assert!(
+            matches!(stop, Stop::TurnEnd | Stop::Summary(_)),
+            "phase {phase:?} must end on its tool-free turn"
+        );
+        (messages, script)
+    }
+
+    /// Core entry-point behavior: every non-summary phase a configured Jeff
+    /// handle reaches -- Tickets included -- exposes `tools.decide` inside
+    /// `execute_script`.
+    #[test]
+    fn when_loop_runs_script_probe_given_jeff_configured_in_non_summary_phase_then_decide_is_a_function()
+     {
+        for phase in [
+            Phase::Plan,
+            Phase::Spec,
+            Phase::Tickets,
+            Phase::Triage,
+            Phase::Code,
+            Phase::Review,
+            Phase::Diagnose,
+        ] {
+            let (messages, script) = run_probe_loop(
+                phase,
+                true,
+                &[(None, vec![script_call(DECIDE_PRESENCE_PROBE)])],
+            );
+
+            assert_eq!(
+                script.requests(),
+                2,
+                "phase {phase:?} sends the probe turn and one tool-free turn"
+            );
+            assert_eq!(
+                tool_result_for(&messages, &probe_call_id(phase, 0))
+                    .expect("the probe dispatch must deliver a result"),
+                "function",
+                "phase {phase:?} must expose tools.decide"
+            );
+        }
+    }
+
+    /// Edge-case table: across all eight phases and both configurations, only a
+    /// configured non-summary phase grants the script a handle. Summary stays
+    /// closed even with Jeff configured, and every unconfigured row is absent.
+    #[test]
+    fn when_loop_runs_script_probe_given_phase_and_configuration_table_then_presence_matches_rules()
+    {
+        for phase in [
+            Phase::Plan,
+            Phase::Spec,
+            Phase::Tickets,
+            Phase::Triage,
+            Phase::Code,
+            Phase::Review,
+            Phase::Summary,
+            Phase::Diagnose,
+        ] {
+            for jeff in [true, false] {
+                let (messages, _) = run_probe_loop(
+                    phase,
+                    jeff,
+                    &[(None, vec![script_call(DECIDE_PRESENCE_PROBE)])],
+                );
+                let expected = if jeff && phase != Phase::Summary {
+                    "function"
+                } else {
+                    "undefined"
+                };
+
+                assert_eq!(
+                    tool_result_for(&messages, &probe_call_id(phase, 0))
+                        .expect("the probe dispatch must deliver a result"),
+                    expected,
+                    "phase {phase:?} with jeff configured: {jeff}"
+                );
+            }
+        }
+    }
+
+    /// Regression: an unconfigured loop keeps `tools.decide` out of every
+    /// phase, pinning the behavior the loop had before decisions existed.
+    #[test]
+    fn when_loop_runs_script_probe_given_jeff_not_configured_then_decide_stays_absent_in_every_phase()
+     {
+        for phase in [
+            Phase::Plan,
+            Phase::Spec,
+            Phase::Tickets,
+            Phase::Triage,
+            Phase::Code,
+            Phase::Review,
+            Phase::Summary,
+            Phase::Diagnose,
+        ] {
+            let (messages, script) = run_probe_loop(
+                phase,
+                false,
+                &[(None, vec![script_call(DECIDE_PRESENCE_PROBE)])],
+            );
+
+            assert_eq!(
+                script.requests(),
+                2,
+                "phase {phase:?} sends the probe turn and one tool-free turn"
+            );
+            assert_eq!(
+                tool_result_for(&messages, &probe_call_id(phase, 0))
+                    .expect("the probe dispatch must deliver a result"),
+                "undefined",
+                "phase {phase:?} without Jeff must not expose tools.decide"
+            );
+        }
+    }
+
+    /// Contract: one invocation resolves the handle once and every dispatch in
+    /// it receives a clone, so several scripts in the same turn all see
+    /// `tools.decide` and none of them calls it.
+    #[test]
+    fn when_loop_invocation_runs_given_jeff_configured_then_one_handle_is_cloned_per_dispatch_without_reconstruction()
+     {
+        let calls = vec![
+            script_call(DECIDE_PRESENCE_PROBE),
+            script_call("const handle = tools.decide; return typeof handle;"),
+            script_call("return [typeof tools.decide, typeof tools.read].join(',');"),
+        ];
+        let (messages, script) = run_probe_loop(Phase::Code, true, &[(None, calls)]);
+
+        assert_eq!(
+            script.requests(),
+            2,
+            "the probes inspect the binding only: one probe turn plus the tool-free turn"
+        );
+        for (index, expected) in ["function", "function", "function,function"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                tool_result_for(&messages, &probe_call_id(Phase::Code, index))
+                    .expect("every probe dispatch must deliver a result"),
+                expected,
+                "dispatch {index} in the one invocation"
+            );
+        }
     }
 }

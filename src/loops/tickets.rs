@@ -148,6 +148,7 @@ fn outcome(stop: Stop) -> Outcome {
 mod tests {
     use super::*;
     use crate::api::{CallError, Outgoing, RawResponse, Transport};
+    use crate::loops::test_support::JEFF_GUIDANCE;
     use crate::specification::{
         DeferredItems, ImplementationDecisions, TestingDecisions, UserStory,
     };
@@ -726,6 +727,41 @@ cargo test tickets
             transcript[1].1,
             format!("{STANDARD_KICKOFF_LITERAL}{SPECIFICATION_MARKDOWN_LITERAL}"),
             "the standard tickets pass must keep its existing kickoff unchanged"
+        );
+    }
+
+    /// Boundary/unauthorized case: the tickets pass is excluded from decision
+    /// guidance even when Jeff is configured, so its system message stays the
+    /// unchanged tickets prompt followed by the scope.
+    #[test]
+    fn when_tickets_or_summary_pass_built_given_jeff_configured_then_no_guidance_appended() {
+        let specification = specification();
+        let script = Script::new(vec![reply(None, &[])]);
+        let config = config(script.clone()).with_jeff(
+            "http://jeff.test/v1/chat/completions",
+            "jeff-model",
+            Some("jeff-key".to_string()),
+        );
+        let scope = "# the approved tickets scope";
+
+        assert!(matches!(
+            to_tickets_in(&config, scope, &specification, InvocationContext::default()),
+            Outcome::TurnEnd
+        ));
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 1, "the tickets pass sent one request");
+        let first = requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("the first request carries a system message");
+        assert_eq!(
+            first,
+            format!("{}{}", prompts::TICKETS_SYSTEM_PROMPT, scope),
+            "the tickets system message stays prompt and scope only"
+        );
+        assert!(
+            !first.contains(JEFF_GUIDANCE),
+            "the tickets pass carries no decision guidance"
         );
     }
 }

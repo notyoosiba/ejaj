@@ -689,53 +689,37 @@ impl Tool {
     /// The agent loop uses [`Tool::run_with_context`] so an oversized Bash log
     /// is named for the step and call that produced it.
     pub fn run(&self, phase: Phase) -> Result<String, String> {
-        self.run_with_context(phase, ToolContext::default())
+        self.run_with_decisions(None, phase, ToolContext::default(), None, None)
     }
 
-    /// The same dispatch anchored to an explicit project root and an explicit
-    /// optional invocation session directory. A script runs with the phase's
-    /// capabilities rooted at this project, so a caller that runs from a
-    /// directory other than the project root still reads and writes the project
-    /// it selected. Bash runs in this root and resolves an oversized log's
-    /// destination against it, so the reported spill path is root-relative. The
-    /// session directory stays a separate argument so the public [`ToolContext`]
-    /// remains context-free and `Copy`.
-    pub(crate) fn run_with_context_in(
+    /// The decisions-aware dispatch every other entry point delegates to.
+    ///
+    /// `root` is optional only as routing: a supplied root is the project Bash
+    /// runs in and the project a script is confined to, while no root falls
+    /// back to the process working directory exactly as the context-free entry
+    /// points always did, so both reach the same script path. `session_dir`
+    /// stays a separate argument so the public [`ToolContext`] remains
+    /// context-free and `Copy`. `decision_handle` is attached to the phase
+    /// capabilities the script engine runs with; `None` leaves `tools.decide`
+    /// absent entirely, which is what keeps the legacy entry points
+    /// byte-identical to their behavior before decisions existed.
+    pub(crate) fn run_with_decisions(
         &self,
-        root: &Path,
+        root: Option<&Path>,
         phase: Phase,
         context: ToolContext,
         session_dir: Option<&Path>,
+        decision_handle: Option<crate::llm::decisions::DecisionHandle>,
     ) -> Result<String, String> {
+        let effective_root = root
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         match self {
-            Tool::Bash(args) => bash_in(root, args, context, session_dir),
+            Tool::Bash(args) => bash_in(&effective_root, args, context, session_dir),
             Tool::ExecuteScript(args) => {
-                let caps = Capabilities::for_phase(phase).with_root(root);
-                QuickJsEngine::new()
-                    .run(&args.code, &caps)
-                    .map_err(format_script_error)
-            }
-            _ => self.run_with_context(phase, context),
-        }
-    }
-
-    /// Run the tool at the one-based model step and Bash-call index of the
-    /// dispatch. `execute_script` runs against the production
-    /// [`QuickJsEngine`] with the capabilities of `phase`. This context-free
-    /// entry point carries no invocation session directory, so an oversized
-    /// Bash result is reported as a save failure rather than written to a
-    /// project-global location. A session-aware caller passes the directory
-    /// separately through [`Tool::run_with_context_in`]. There is no
-    /// injectable engine, so the dispatch a unit test exercises is exactly the
-    /// dispatch the agent loop runs.
-    pub fn run_with_context(&self, phase: Phase, context: ToolContext) -> Result<String, String> {
-        match self {
-            Tool::Bash(args) => {
-                let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                bash_in(&root, args, context, None)
-            }
-            Tool::ExecuteScript(args) => {
-                let caps = Capabilities::for_phase(phase);
+                let caps = Capabilities::for_phase(phase)
+                    .with_root(&effective_root)
+                    .with_decision_handle(decision_handle);
                 QuickJsEngine::new()
                     .run(&args.code, &caps)
                     .map_err(format_script_error)
@@ -775,6 +759,43 @@ impl Tool {
                     .to_string(),
             ),
         }
+    }
+
+    /// The same dispatch anchored to an explicit project root and an explicit
+    /// optional invocation session directory. A script runs with the phase's
+    /// capabilities rooted at this project, so a caller that runs from a
+    /// directory other than the project root still reads and writes the project
+    /// it selected. Bash runs in this root and resolves an oversized log's
+    /// destination against it, so the reported spill path is root-relative. The
+    /// session directory stays a separate argument so the public [`ToolContext`]
+    /// remains context-free and `Copy`. No decision handle is attached, so this
+    /// entry point behaves exactly as it did before decisions existed.
+    // The agent loop no longer takes this path -- it dispatches through the
+    // decisions-aware entry point with its own root -- so only the tests that
+    // pin the pre-decisions entry points still call it.
+    #[allow(dead_code)]
+    pub(crate) fn run_with_context_in(
+        &self,
+        root: &Path,
+        phase: Phase,
+        context: ToolContext,
+        session_dir: Option<&Path>,
+    ) -> Result<String, String> {
+        self.run_with_decisions(Some(root), phase, context, session_dir, None)
+    }
+
+    /// Run the tool at the one-based model step and Bash-call index of the
+    /// dispatch. `execute_script` runs against the production
+    /// [`QuickJsEngine`] with the capabilities of `phase`. This context-free
+    /// entry point carries no invocation session directory, so an oversized
+    /// Bash result is reported as a save failure rather than written to a
+    /// project-global location. A session-aware caller passes the directory
+    /// separately through [`Tool::run_with_context_in`]. There is no
+    /// injectable engine, so the dispatch a unit test exercises is exactly the
+    /// dispatch the agent loop runs. No decision handle is attached, so this
+    /// entry point behaves exactly as it did before decisions existed.
+    pub fn run_with_context(&self, phase: Phase, context: ToolContext) -> Result<String, String> {
+        self.run_with_decisions(None, phase, context, None, None)
     }
 }
 
@@ -8104,6 +8125,262 @@ None.
         assert!(
             !process_cwd_path(&name).exists(),
             "the code-phase write must not land in the process directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The decisions seam's only double: the decision runner is the external
+    /// boundary (a decisions transport answers every batch), so the probe fake
+    /// answers an empty batch and nothing else. Every dispatch test observes
+    /// behavior through the script's own `tools` object, never the fake.
+    struct ProbeRunner;
+
+    impl crate::llm::decisions::DecisionRunner for ProbeRunner {
+        fn decide_batch(
+            &self,
+            _states: &[serde_json::Value],
+            _questions: &[crate::llm::decisions::DecisionQuestion],
+        ) -> Vec<Result<crate::llm::decisions::DecisionResponse, String>> {
+            Vec::new()
+        }
+    }
+
+    /// A real decision handle over the probe runner.
+    fn probe_handle() -> crate::llm::decisions::DecisionHandle {
+        crate::llm::decisions::DecisionHandle::new(std::sync::Arc::new(ProbeRunner))
+    }
+
+    /// Dispatch an `execute_script` call through the decisions-aware entry
+    /// point with the real QuickJS engine.
+    fn run_script_with_decisions(
+        root: Option<&std::path::Path>,
+        phase: Phase,
+        session_dir: Option<&std::path::Path>,
+        code: &str,
+        handle: Option<crate::llm::decisions::DecisionHandle>,
+    ) -> Result<String, String> {
+        let arguments = serde_json::json!({ "code": code }).to_string();
+        let tool = Tool::parse("execute_script", &arguments, phase, Source::None)
+            .expect("valid execute_script arguments must parse");
+        tool.run_with_decisions(root, phase, ToolContext::default(), session_dir, handle)
+    }
+
+    /// The decision-presence probe: `function` when the dispatch granted the
+    /// script a decision handle, `undefined` when it did not.
+    const DECIDE_PRESENCE_PROBE: &str = "return typeof tools.decide;";
+
+    /// Core entry-point behavior: the decisions-aware dispatch hands a supplied
+    /// handle to the script engine, so `tools.decide` is callable.
+    #[test]
+    fn when_script_probes_decision_availability_given_handle_supplied_then_decide_is_a_function() {
+        let root = scratch_dir("decisions-handle-supplied");
+
+        let result = run_script_with_decisions(
+            Some(&root),
+            Phase::Code,
+            None,
+            DECIDE_PRESENCE_PROBE,
+            Some(probe_handle()),
+        )
+        .expect("a decision-available probe must run");
+
+        assert_eq!(result, "function");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: the optional root is only a routing choice, so a
+    /// rooted and an unrooted call reach the same script path and see the same
+    /// decision presence.
+    #[test]
+    fn when_script_probed_given_rooted_or_unrooted_dispatch_then_same_decision_presence() {
+        let root = scratch_dir("decisions-rooted-unrooted");
+
+        let rooted = run_script_with_decisions(
+            Some(&root),
+            Phase::Code,
+            None,
+            DECIDE_PRESENCE_PROBE,
+            Some(probe_handle()),
+        )
+        .expect("a rooted decision-available probe must run");
+        let unrooted = run_script_with_decisions(
+            None,
+            Phase::Code,
+            None,
+            DECIDE_PRESENCE_PROBE,
+            Some(probe_handle()),
+        )
+        .expect("an unrooted decision-available probe must run");
+
+        assert_eq!(rooted, "function");
+        assert_eq!(unrooted, rooted);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: at the dispatch level the handle alone decides whether
+    /// the script sees `decide`, for the summary phase as much as for a
+    /// non-summary phase.
+    #[test]
+    fn when_script_probed_given_summary_and_non_summary_phases_then_handle_decides_decide_presence()
+    {
+        let root = scratch_dir("decisions-phase-table");
+
+        for phase in [Phase::Code, Phase::Plan, Phase::Summary, Phase::Diagnose] {
+            let present = run_script_with_decisions(
+                Some(&root),
+                phase,
+                None,
+                DECIDE_PRESENCE_PROBE,
+                Some(probe_handle()),
+            )
+            .expect("a decision-available probe must run");
+            assert_eq!(present, "function", "phase {phase:?} with a handle");
+
+            let absent =
+                run_script_with_decisions(Some(&root), phase, None, DECIDE_PRESENCE_PROBE, None)
+                    .expect("a decision-less probe must run");
+            assert_eq!(absent, "undefined", "phase {phase:?} without a handle");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression: the three established entry points supply no decision
+    /// handle, so a script they dispatch still sees no `tools.decide` -- the
+    /// delegation is behavior-preserving, not merely signature-preserving.
+    #[test]
+    fn when_script_probes_decision_availability_given_existing_entry_points_then_decide_stays_absent()
+     {
+        let root = scratch_dir("decisions-legacy-entry-points");
+        let arguments = serde_json::json!({ "code": DECIDE_PRESENCE_PROBE }).to_string();
+
+        for phase in [Phase::Code, Phase::Summary] {
+            let tool = Tool::parse("execute_script", &arguments, phase, Source::None)
+                .expect("valid execute_script arguments must parse");
+
+            let identities = [
+                ("run", tool.run(phase)),
+                (
+                    "run_with_context",
+                    tool.run_with_context(phase, ToolContext::default()),
+                ),
+                (
+                    "run_with_context_in",
+                    tool.run_with_context_in(&root, phase, ToolContext::default(), None),
+                ),
+            ];
+
+            for (entry_point, result) in identities {
+                assert_eq!(
+                    result.expect("an existing entry point must run the probe"),
+                    "undefined",
+                    "the {entry_point} entry point must not grant a decision handle"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Contract and invariant: adding the decisions-aware dispatch changes
+    /// neither the loud not-a-command errors of the handoff tools nor Bash's
+    /// root and session-directory handling, at any entry point and with or
+    /// without a decision handle.
+    #[test]
+    fn when_handoff_tool_run_as_command_given_any_entry_point_then_same_loud_error_and_bash_unchanged()
+     {
+        let root = scratch_dir("decisions-dispatch-contract");
+        let session = session_at(&root, "run");
+
+        let finish_plan = Tool::parse(
+            "finish_plan",
+            VALID_PLAN_ARGUMENTS,
+            Phase::Plan,
+            Source::None,
+        )
+        .expect("valid finish_plan arguments must parse");
+        let plan_error = "[ERROR] `finish_plan` is not a command and cannot be run; the \
+                          handoff is handled by the loop";
+        let plan_attempts = [
+            finish_plan.run(Phase::Plan),
+            finish_plan.run_with_context(Phase::Plan, ToolContext::default()),
+            finish_plan.run_with_context_in(&root, Phase::Plan, ToolContext::default(), None),
+            finish_plan.run_with_decisions(None, Phase::Plan, ToolContext::default(), None, None),
+            finish_plan.run_with_decisions(
+                Some(&root),
+                Phase::Plan,
+                ToolContext::default(),
+                None,
+                Some(probe_handle()),
+            ),
+        ];
+        for attempt in plan_attempts {
+            assert_eq!(
+                attempt.expect_err("a handoff tool must never run as a command"),
+                plan_error
+            );
+        }
+
+        let task_complete = Tool::parse("task_complete", "{}", Phase::Code, Source::None)
+            .expect("valid task_complete arguments must parse");
+        assert_eq!(
+            task_complete
+                .run_with_decisions(
+                    Some(&root),
+                    Phase::Code,
+                    ToolContext::default(),
+                    None,
+                    Some(probe_handle()),
+                )
+                .expect_err("completion is not a command"),
+            "[ERROR] `task_complete` is not a command and cannot be run; completion is handled \
+             by the loop"
+        );
+
+        let bash_arguments = serde_json::json!({ "command": "pwd" }).to_string();
+        let bash = Tool::parse("bash", &bash_arguments, Phase::Code, Source::None)
+            .expect("valid bash arguments must parse");
+        let printed = bash
+            .run_with_decisions(
+                Some(&root),
+                Phase::Code,
+                ToolContext::default(),
+                None,
+                Some(probe_handle()),
+            )
+            .expect("`pwd` should succeed");
+        assert_eq!(
+            std::fs::canonicalize(printed.trim()).expect("`pwd` must name an existing directory"),
+            std::fs::canonicalize(&root).expect("the scratch root should canonicalize"),
+            "Bash must still run in the supplied project root"
+        );
+
+        let command = repeat_command('c', crate::script::OUTPUT_LIMIT_BYTES + 1);
+        let spill_arguments = serde_json::json!({ "command": command }).to_string();
+        let oversized = Tool::parse("bash", &spill_arguments, Phase::Code, Source::None)
+            .expect("valid bash arguments must parse");
+        let digest = oversized
+            .run_with_decisions(
+                Some(&root),
+                Phase::Code,
+                ToolContext {
+                    step: 2,
+                    call_index: 3,
+                },
+                Some(&session),
+                Some(probe_handle()),
+            )
+            .expect("an oversized command should still spill");
+        assert!(
+            digest.contains(".ejaj/run/tools-output/step-2-call-3.log"),
+            "an oversized result must still name the session spill file: {digest:?}"
+        );
+        assert!(
+            session_output(&session).join("step-2-call-3.log").exists(),
+            "the complete output must still be saved under the supplied session directory"
         );
 
         let _ = std::fs::remove_dir_all(&root);
