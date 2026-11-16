@@ -20,6 +20,6 @@
 | `T44` | `[x]` | `T42`, `T43` | [Proposal 20F: Interactive read-only `ejaj --diagnose [path]` CLI and `diagnose>> ` REPL](./.plans/PROPOSAL-20F-diagnose-cli-and-repl.md) |
 | `T45` | `[x]` | `T44` | [Proposal 34A: OpenAI Decisions (`POST /v1/decisions`) wire module and `DecisionHandle`](./.plans/PROPOSAL-34A-decisions-wire-format.md) |
 | `T46` | `[x]` | `T45` | [Proposal 34B: Optional `LLM_JEFF_*` configuration and parallel batch `DecisionRunner`](./.plans/PROPOSAL-34B-jeff-config-and-batch-runner.md) |
-| `T47` | `[ ]` | `T46` | [Proposal 34C: Synchronous batch `tools.decide` and guardrails in `execute_script`](./.plans/PROPOSAL-34C-script-decide-tool.md) |
+| `T47` | `[x]` | `T46` | [Proposal 34C: Synchronous batch `tools.decide` and guardrails in `execute_script`](./.plans/PROPOSAL-34C-script-decide-tool.md) |
 | `T48` | `[ ]` | `T47` | [Proposal 34D: Agent-loop `DecisionHandle` dispatch and dynamic `jeff` guidance](./.plans/PROPOSAL-34D-agent-loop-jeff-wiring.md) |
 | `T49` | `[ ]` | `T48` | [Proposal 34E: Optional `Jeff` semantic corpus pre-triage in `ejaj --diagnose`](./.plans/PROPOSAL-34E-jeff-corpus-triage-digest.md) |

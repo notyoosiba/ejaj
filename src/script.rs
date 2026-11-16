@@ -17,6 +17,7 @@ use rquickjs::{
     Object, Runtime, Value,
 };
 
+use crate::llm::decisions::{DecisionAnswer, DecisionHandle, DecisionQuestion, DecisionResponse};
 use crate::tools::Phase;
 
 /// Maximum heap memory a single script execution may allocate (32 MiB).
@@ -37,6 +38,13 @@ pub const GREP_MATCH_LIMIT: usize = 1_000;
 /// Maximum UTF-8 bytes retained for one matched `tools.grep` line (2,000).
 pub const GREP_LINE_MAX_BYTES: usize = 2_000;
 
+/// Maximum UTF-8 byte length of one state item handed to `tools.decide`
+/// (32 KiB).
+pub const DECIDE_STATE_ITEM_LIMIT_BYTES: usize = 32 * 1024;
+
+/// Maximum number of `tools.decide` calls one script run may make (4).
+pub const DECIDE_CALL_LIMIT_PER_RUN: usize = 4;
+
 /// Per-phase capability set and root directory confinement for [`ScriptEngine`].
 ///
 /// `Phase::Code` receives all six bindings (`read`, `write`, `replace`, `list`,
@@ -55,6 +63,11 @@ pub struct Capabilities {
     /// Whether the read-only bindings may reach the run's artifacts. Granted to
     /// `Phase::Diagnose` only; never implies write access.
     pub artifact_access: bool,
+    /// The decision runner behind `tools.decide`, when this run is allowed to
+    /// ask for decisions. `None` keeps `decide` out of the `tools` object
+    /// entirely, so capabilities without a handle expose exactly the bindings
+    /// they exposed before decision support existed.
+    pub decision_handle: Option<crate::llm::decisions::DecisionHandle>,
 }
 
 impl Capabilities {
@@ -65,6 +78,7 @@ impl Capabilities {
             root,
             writable: matches!(phase, Phase::Code),
             artifact_access: matches!(phase, Phase::Diagnose),
+            decision_handle: None,
         }
     }
 
@@ -74,6 +88,7 @@ impl Capabilities {
             root: root.into(),
             writable: false,
             artifact_access: false,
+            decision_handle: None,
         }
     }
 
@@ -84,6 +99,7 @@ impl Capabilities {
             root: root.into(),
             writable: true,
             artifact_access: false,
+            decision_handle: None,
         }
     }
 
@@ -98,6 +114,17 @@ impl Capabilities {
     /// the root. Used by tests to exercise both directions of the flag.
     pub fn with_artifact_access(mut self, enabled: bool) -> Self {
         self.artifact_access = enabled;
+        self
+    }
+
+    /// Attach or clear the decision handle. `Some` exposes `tools.decide`,
+    /// `None` removes it, and every other capability field -- root, write
+    /// access and artifact access -- is left untouched in both directions.
+    pub fn with_decision_handle(
+        mut self,
+        handle: Option<crate::llm::decisions::DecisionHandle>,
+    ) -> Self {
+        self.decision_handle = handle;
         self
     }
 }
@@ -237,11 +264,28 @@ impl ScriptEngine for QuickJsEngine {
         })?;
         runtime.set_memory_limit(self.memory_limit);
 
+        // Per-run cells shared with the tool bindings: the accumulated host-I/O
+        // deadline offset and the number of decide calls made so far. Both
+        // start at zero for every fresh run.
+        let host_io_offset: Arc<Mutex<Duration>> = Arc::new(Mutex::new(Duration::ZERO));
+        let decide_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+
+        // The interrupt handler charges host-I/O time against the wall-clock
+        // deadline: it starts from this run's start instant, adds the base
+        // deadline and the host time already spent in decide calls. The lock
+        // is held only for the comparison, and a poisoned lock counts as zero
+        // so the handler itself never panics.
         let timed_out = Arc::new(AtomicBool::new(false));
         let timed_out_flag = Arc::clone(&timed_out);
-        let deadline = Instant::now() + self.deadline;
+        let start = Instant::now();
+        let base_deadline = self.deadline;
+        let interrupt_offset = Arc::clone(&host_io_offset);
         runtime.set_interrupt_handler(Some(Box::new(move || {
-            if Instant::now() >= deadline {
+            let offset = interrupt_offset
+                .lock()
+                .map(|offset| *offset)
+                .unwrap_or(Duration::ZERO);
+            if Instant::now() >= start + base_deadline + offset {
                 timed_out_flag.store(true, Ordering::Relaxed);
                 true
             } else {
@@ -258,7 +302,7 @@ impl ScriptEngine for QuickJsEngine {
         let raw_output = context.with(|ctx| -> Result<String, String> {
             install_console(&ctx, Arc::clone(&logs))
                 .map_err(|e| format_script_error(format!("failed to install console: {e}")))?;
-            install_tools(&ctx, caps)
+            install_tools(&ctx, caps, decide_calls, host_io_offset)
                 .map_err(|e| format_script_error(format!("failed to install tools: {e}")))?;
 
             let value = evaluate_script(&ctx, code, &timed_out, self.deadline, self.memory_limit)?;
@@ -440,7 +484,17 @@ impl<'js> IntoJs<'js> for GrepMatch {
 }
 
 /// Install the `tools` namespace on `globalThis` according to `caps`.
-fn install_tools<'js>(ctx: &Ctx<'js>, caps: &Capabilities) -> rquickjs::Result<()> {
+///
+/// `tools.decide` is installed only when `caps` carries a decision handle;
+/// without one the namespace is byte-for-byte the pre-decision binding set.
+/// The per-run cells are threaded through so the binding can charge host-I/O
+/// time and decide calls against this run's budget.
+fn install_tools<'js>(
+    ctx: &Ctx<'js>,
+    caps: &Capabilities,
+    decide_calls: Arc<Mutex<usize>>,
+    host_io_offset: Arc<Mutex<Duration>>,
+) -> rquickjs::Result<()> {
     let tools = Object::new(ctx.clone())?;
 
     let read_root = caps.root.clone();
@@ -533,8 +587,336 @@ fn install_tools<'js>(ctx: &Ctx<'js>, caps: &Capabilities) -> rquickjs::Result<(
         )?;
     }
 
+    if let Some(decision_handle) = caps.decision_handle.clone() {
+        let decide_calls = Arc::clone(&decide_calls);
+        let host_io_offset = Arc::clone(&host_io_offset);
+        tools.set(
+            "decide",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      states: Value<'js>,
+                      questions: Value<'js>|
+                      -> rquickjs::Result<Value<'js>> {
+                    // Charge the per-run call budget first: the fifth call is
+                    // rejected before any other guardrail runs. Host-I/O
+                    // accounting stays untouched by validation failures.
+                    let call_count = {
+                        let mut calls = decide_calls
+                            .lock()
+                            .expect("the decide call counter is never poisoned");
+                        *calls += 1;
+                        *calls
+                    };
+                    if call_count > DECIDE_CALL_LIMIT_PER_RUN {
+                        return Err(Exception::throw_message(
+                            &ctx,
+                            &format!(
+                                "tools.decide: at most {DECIDE_CALL_LIMIT_PER_RUN} decide calls are allowed in a single script run"
+                            ),
+                        ));
+                    }
+                    let parsed_states = parse_decide_states(&ctx, &states)
+                        .map_err(|error| Exception::throw_message(&ctx, &error))?;
+                    let parsed_questions = parse_decide_questions(&questions)
+                        .map_err(|error| Exception::throw_message(&ctx, &error))?;
+                    let results = host_decide(
+                        &decision_handle,
+                        &parsed_states,
+                        &parsed_questions,
+                        &host_io_offset,
+                    );
+                    let converted = convert_decide_results(&results, parsed_states.len());
+                    let serialized = serde_json::to_string(&converted).map_err(|error| {
+                        Exception::throw_message(
+                            &ctx,
+                            &format!(
+                                "tools.decide: failed to encode the decision results: {error}"
+                            ),
+                        )
+                    })?;
+                    ctx.json_parse(serialized).map_err(|error| {
+                        Exception::throw_message(
+                            &ctx,
+                            &format!(
+                                "tools.decide: failed to convert the decision results to JavaScript: {error}"
+                            ),
+                        )
+                    })
+                },
+            )?,
+        )?;
+    }
+
     ctx.globals().set("tools", tools)?;
     Ok(())
+}
+
+/// Run one decision batch, charging its host time to the run's deadline
+/// offset. The runner's results are returned unchanged; only the measured
+/// elapsed time is added, and only after the call has actually run.
+fn host_decide(
+    handle: &DecisionHandle,
+    states: &[serde_json::Value],
+    questions: &[DecisionQuestion],
+    host_io_offset: &Arc<Mutex<Duration>>,
+) -> Vec<Result<DecisionResponse, String>> {
+    let started = Instant::now();
+    let results = handle.decide_batch(states, questions);
+    let elapsed = started.elapsed();
+    if let Ok(mut offset) = host_io_offset.lock() {
+        *offset += elapsed;
+    }
+    results
+}
+
+/// Parse and validate the "states" argument of "tools.decide".
+///
+/// The argument must be an array of 8..=64 JSON-serializable objects, each at
+/// most DECIDE_STATE_ITEM_LIMIT_BYTES of serialized UTF-8. The states keep
+/// their input order and reach the runner only after every item has passed.
+fn parse_decide_states<'js>(
+    ctx: &Ctx<'js>,
+    states: &Value<'js>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let Some(array) = states.as_array() else {
+        return Err("tools.decide: states must be an array of state objects".to_string());
+    };
+
+    let count = array.len();
+    if count < crate::llm::decisions::MIN_DECIDE_BATCH_ITEMS {
+        return Err(format!(
+            "tools.decide: batch must contain at least {} states (got {count}); inspect small candidate sets directly in JavaScript or with the existing read/search tools",
+            crate::llm::decisions::MIN_DECIDE_BATCH_ITEMS
+        ));
+    }
+    if count > crate::llm::decisions::MAX_DECIDE_BATCH_ITEMS {
+        return Err(format!(
+            "tools.decide: batch must contain at most {} states (got {count})",
+            crate::llm::decisions::MAX_DECIDE_BATCH_ITEMS
+        ));
+    }
+
+    let mut parsed = Vec::with_capacity(count);
+    for index in 0..count {
+        let item: Value<'_> = array
+            .get(index)
+            .map_err(|_| non_object_state_error(index))?;
+        let Some(serialized) = ctx
+            .json_stringify(item)
+            .map_err(|_| non_object_state_error(index))?
+        else {
+            return Err(non_object_state_error(index));
+        };
+        let text = serialized
+            .to_string()
+            .map_err(|_| non_object_state_error(index))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|_| non_object_state_error(index))?;
+        if !value.is_object() {
+            return Err(non_object_state_error(index));
+        }
+        let size = text.len();
+        if size > DECIDE_STATE_ITEM_LIMIT_BYTES {
+            return Err(format!(
+                "tools.decide: state at index {index} is {size} bytes serialized, which exceeds the {DECIDE_STATE_ITEM_LIMIT_BYTES}-byte per-state limit"
+            ));
+        }
+        parsed.push(value);
+    }
+
+    Ok(parsed)
+}
+
+/// The rejection shape for a state item that is not a serializable object.
+fn non_object_state_error(index: usize) -> String {
+    format!("tools.decide: state at index {index} must be a JSON-serializable object")
+}
+
+/// Parse and validate the "questions" argument of "tools.decide".
+///
+/// The argument must be a non-empty object whose keys are question ids and
+/// whose values are one of the three question definitions. The rquickjs object
+/// is iterated directly so the caller's key order reaches the runner unchanged.
+fn parse_decide_questions(questions: &Value<'_>) -> Result<Vec<DecisionQuestion>, String> {
+    const SHAPE: &str = "tools.decide: questions must be a non-empty object mapping question ids to question definitions";
+
+    if questions.is_array() {
+        return Err(SHAPE.to_string());
+    }
+    let Some(object) = questions.as_object() else {
+        return Err(SHAPE.to_string());
+    };
+    if object.is_empty() {
+        return Err(SHAPE.to_string());
+    }
+
+    let entries = object.props::<String, Value<'_>>();
+    let mut parsed = Vec::new();
+    for entry in entries {
+        let (id, definition) = entry.map_err(|_| SHAPE.to_string())?;
+        parsed.push(parse_decide_question(&id, &definition)?);
+    }
+
+    Ok(parsed)
+}
+
+/// Parse one question definition under its caller-supplied id.
+fn parse_decide_question(id: &str, definition: &Value<'_>) -> Result<DecisionQuestion, String> {
+    let invalid = || {
+        format!(
+            "tools.decide: question \"{id}\" must have type \"bool\", \"choice\", or \"score\" with its required fields"
+        )
+    };
+
+    let Some(object) = definition.as_object() else {
+        return Err(invalid());
+    };
+    let instructions = non_empty_string_field(object, "instructions").ok_or_else(invalid)?;
+    let kind = string_field(object, "type").ok_or_else(invalid)?;
+
+    match kind.as_str() {
+        "bool" => {
+            let true_criteria =
+                non_empty_string_field(object, "true_criteria").ok_or_else(invalid)?;
+            let false_criteria =
+                non_empty_string_field(object, "false_criteria").ok_or_else(invalid)?;
+            Ok(DecisionQuestion::Bool {
+                name: id.to_string(),
+                instructions,
+                true_criteria,
+                false_criteria,
+            })
+        }
+        "choice" => {
+            let choices_value = object
+                .get::<_, Value<'_>>("choices")
+                .map_err(|_| invalid())?;
+            let Some(choices_object) = choices_value.as_object() else {
+                return Err(invalid());
+            };
+            if choices_object.is_empty() {
+                return Err(invalid());
+            }
+            let entries = choices_object.props::<String, Value<'_>>();
+            let mut choices = Vec::new();
+            for entry in entries {
+                let (value, description) = entry.map_err(|_| invalid())?;
+                let Some(description) = string_value(&description).filter(|text| !text.is_empty())
+                else {
+                    return Err(invalid());
+                };
+                choices.push((value, description));
+            }
+            Ok(DecisionQuestion::Choice {
+                name: id.to_string(),
+                instructions,
+                choices,
+            })
+        }
+        "score" => {
+            let criteria_value = object
+                .get::<_, Value<'_>>("criteria")
+                .map_err(|_| invalid())?;
+            let Some(criteria_array) = criteria_value.as_array() else {
+                return Err(invalid());
+            };
+            if criteria_array.is_empty() {
+                return Err(invalid());
+            }
+            let mut criteria = Vec::new();
+            for index in 0..criteria_array.len() {
+                let criterion: Value<'_> = criteria_array.get(index).map_err(|_| invalid())?;
+                let Some(criterion) = string_value(&criterion).filter(|text| !text.is_empty())
+                else {
+                    return Err(invalid());
+                };
+                criteria.push(criterion);
+            }
+            Ok(DecisionQuestion::Score {
+                name: id.to_string(),
+                instructions,
+                criteria,
+            })
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// The text of an object field when it is a non-empty string.
+fn non_empty_string_field<'js>(object: &Object<'js>, field: &str) -> Option<String> {
+    let value: Value<'js> = object.get(field).ok()?;
+    string_value(&value).filter(|text| !text.is_empty())
+}
+
+/// The text of an object field when it is a string.
+fn string_field(object: &Object<'_>, field: &str) -> Option<String> {
+    let value: Value<'_> = object.get(field).ok()?;
+    string_value(&value)
+}
+
+/// The text of a value when it is a string.
+fn string_value(value: &Value<'_>) -> Option<String> {
+    value.as_string()?.to_string().ok()
+}
+
+/// Convert the runner's per-item results into the index-aligned JavaScript
+/// result array, exactly `expected_len` entries long.
+///
+/// A success carries its whole answer set keyed by question id and is marked
+/// `ok: true`; a failure carries the runner's string unchanged under
+/// `ok: false`. Missing indices become locally generated per-item failures so
+/// one item never fails the batch, and results beyond the input length are
+/// ignored.
+fn convert_decide_results(
+    results: &[Result<DecisionResponse, String>],
+    expected_len: usize,
+) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = (0..expected_len)
+        .map(|index| match results.get(index) {
+            Some(Ok(response)) => {
+                let answers: serde_json::Map<String, serde_json::Value> = response
+                    .answers
+                    .iter()
+                    .map(|(id, answer)| (id.clone(), convert_decision_answer(answer)))
+                    .collect();
+                serde_json::json!({ "ok": true, "answers": answers })
+            }
+            Some(Err(error)) => serde_json::json!({ "ok": false, "error": error }),
+            None => serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "tools.decide: decision runner returned no result for state at index {index}"
+                ),
+            }),
+        })
+        .collect();
+    serde_json::Value::Array(entries)
+}
+
+/// Convert one decoded answer into the JavaScript-facing answer object, with
+/// the runner's numeric values carried through unchanged.
+fn convert_decision_answer(answer: &DecisionAnswer) -> serde_json::Value {
+    match answer {
+        DecisionAnswer::Bool { probability } => {
+            serde_json::json!({ "type": "bool", "probability": probability })
+        }
+        DecisionAnswer::Choice {
+            choice,
+            confidence,
+            probabilities,
+        } => serde_json::json!({
+            "type": "choice",
+            "choice": choice,
+            "confidence": confidence,
+            "probabilities": probabilities,
+        }),
+        DecisionAnswer::Score { score, confidence } => serde_json::json!({
+            "type": "score",
+            "score": score,
+            "confidence": confidence,
+        }),
+    }
 }
 
 /// Resolve a relative path under `root`, rejecting empty paths, absolute paths,
@@ -1442,6 +1824,12 @@ fn new_file_diff(root: &Path, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::TokenUsage;
+    use crate::llm::decisions::{
+        DecisionAnswer, DecisionHandle, DecisionQuestion, DecisionResponse, DecisionRunner,
+    };
+    use serde_json::Value as JsonValue;
+    use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
 
     /// Create a fresh temporary directory for one test.
@@ -4143,6 +4531,1003 @@ mod tests {
         assert!(
             !dir.join(".ejaj").exists(),
             "rejected discovery created the absent artifact directory"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The trait-boundary fake: mirrors the decisions module's fake runner,
+    /// recording every batch it is asked to decide and returning a fixed
+    /// result sequence. Interior mutability is test-harness scaffolding, not
+    /// production state.
+    struct FakeRunner {
+        results: Vec<Result<DecisionResponse, String>>,
+        calls: Mutex<Vec<(Vec<JsonValue>, Vec<DecisionQuestion>)>>,
+        delay: Duration,
+    }
+
+    impl FakeRunner {
+        fn new(results: Vec<Result<DecisionResponse, String>>) -> FakeRunner {
+            FakeRunner {
+                results,
+                calls: Mutex::new(Vec::new()),
+                delay: Duration::ZERO,
+            }
+        }
+
+        /// The same recording fake, but every batch it handles takes the given
+        /// amount of host time before it answers.
+        fn sleeping(results: Vec<Result<DecisionResponse, String>>, delay: Duration) -> FakeRunner {
+            FakeRunner {
+                results,
+                calls: Mutex::new(Vec::new()),
+                delay,
+            }
+        }
+
+        fn calls(&self) -> Vec<(Vec<JsonValue>, Vec<DecisionQuestion>)> {
+            self.calls
+                .lock()
+                .expect("the fake runner's call log is never poisoned")
+                .clone()
+        }
+    }
+
+    impl DecisionRunner for FakeRunner {
+        fn decide_batch(
+            &self,
+            states: &[JsonValue],
+            questions: &[DecisionQuestion],
+        ) -> Vec<Result<DecisionResponse, String>> {
+            self.calls
+                .lock()
+                .expect("the fake runner's call log is never poisoned")
+                .push((states.to_vec(), questions.to_vec()));
+            std::thread::sleep(self.delay);
+            self.results.clone()
+        }
+    }
+
+    /// One decoded decisions response carrying exactly the given answers.
+    fn decision_response(answers: Vec<(&str, DecisionAnswer)>) -> DecisionResponse {
+        DecisionResponse {
+            answers: answers
+                .into_iter()
+                .map(|(id, answer)| (id.to_string(), answer))
+                .collect(),
+            usage: TokenUsage::default(),
+        }
+    }
+
+    /// The eight state objects used by the conversion tests, in input order.
+    const DECIDE_STATES: &str = r#"[
+        {"index": 0, "label": "alpha"},
+        {"index": 1, "label": "beta"},
+        {"index": 2, "label": "gamma"},
+        {"index": 3, "label": "delta"},
+        {"index": 4, "label": "epsilon"},
+        {"index": 5, "label": "zeta"},
+        {"index": 6, "label": "eta"},
+        {"index": 7, "label": "theta"}
+    ]"#;
+
+    /// One question of each kind, in the JavaScript object's key order.
+    const THREE_QUESTIONS: &str = r#"{
+        "is_helpful": {"type": "bool", "instructions": "Judge the state carefully.", "true_criteria": "the state is helpful", "false_criteria": "the state is not helpful"},
+        "next_step": {"type": "choice", "instructions": "Pick the next step.", "choices": {"first": "do the first thing", "second": "do the second thing"}},
+        "quality": {"type": "score", "instructions": "Rate the quality.", "criteria": ["poor", "fair", "excellent"]}
+    }"#;
+
+    /// Contract and invariant check: the runner sees the state slice exactly as
+    /// the caller supplied it and the questions as typed values in JavaScript
+    /// key order, with choice pairs and score criteria in their source order.
+    #[test]
+    fn when_decide_called_given_three_question_kinds_then_runner_receives_ordered_typed_questions_and_exact_state_slices()
+     {
+        let dir = scratch_dir("decide-ordered-inputs");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let code = format!("return tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});");
+        engine
+            .run(&code, &caps)
+            .expect("a valid batch of three question kinds must run");
+
+        let calls = fake.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "the batch must reach the runner exactly once"
+        );
+        let (states, questions) = &calls[0];
+
+        let expected_states = vec![
+            serde_json::json!({"index": 0, "label": "alpha"}),
+            serde_json::json!({"index": 1, "label": "beta"}),
+            serde_json::json!({"index": 2, "label": "gamma"}),
+            serde_json::json!({"index": 3, "label": "delta"}),
+            serde_json::json!({"index": 4, "label": "epsilon"}),
+            serde_json::json!({"index": 5, "label": "zeta"}),
+            serde_json::json!({"index": 6, "label": "eta"}),
+            serde_json::json!({"index": 7, "label": "theta"}),
+        ];
+        assert_eq!(
+            states, &expected_states,
+            "states must keep their input order"
+        );
+
+        let expected_questions = vec![
+            DecisionQuestion::Bool {
+                name: "is_helpful".to_string(),
+                instructions: "Judge the state carefully.".to_string(),
+                true_criteria: "the state is helpful".to_string(),
+                false_criteria: "the state is not helpful".to_string(),
+            },
+            DecisionQuestion::Choice {
+                name: "next_step".to_string(),
+                instructions: "Pick the next step.".to_string(),
+                choices: vec![
+                    ("first".to_string(), "do the first thing".to_string()),
+                    ("second".to_string(), "do the second thing".to_string()),
+                ],
+            },
+            DecisionQuestion::Score {
+                name: "quality".to_string(),
+                instructions: "Rate the quality.".to_string(),
+                criteria: vec![
+                    "poor".to_string(),
+                    "fair".to_string(),
+                    "excellent".to_string(),
+                ],
+            },
+        ];
+        assert_eq!(
+            questions, &expected_questions,
+            "questions must be typed and keep JavaScript key order"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Core entry-point behavior: every successful entry is self-describing and
+    /// carries the runner's exact bool, choice and score answer values under the
+    /// question ids.
+    #[test]
+    fn when_decide_returns_given_runner_answers_then_each_entry_carries_exact_typed_answer_values()
+    {
+        let dir = scratch_dir("decide-answer-conversion");
+        let engine = QuickJsEngine::new();
+        let response = decision_response(vec![
+            ("is_helpful", DecisionAnswer::Bool { probability: 0.875 }),
+            (
+                "next_step",
+                DecisionAnswer::Choice {
+                    choice: "second".to_string(),
+                    confidence: 0.75,
+                    probabilities: BTreeMap::from([
+                        ("first".to_string(), 0.125),
+                        ("second".to_string(), 0.875),
+                    ]),
+                },
+            ),
+            (
+                "quality",
+                DecisionAnswer::Score {
+                    score: 7.5,
+                    confidence: 0.625,
+                },
+            ),
+        ]);
+        let fake = Arc::new(FakeRunner::new(vec![Ok(response); 8]));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let code = format!("return tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});");
+        let output = engine
+            .run(&code, &caps)
+            .expect("a successful batch must return its result array");
+        let parsed: JsonValue = serde_json::from_str(&output)
+            .unwrap_or_else(|error| panic!("the result must be JSON, got {output}: {error}"));
+
+        let expected_entry = serde_json::json!({
+            "ok": true,
+            "answers": {
+                "is_helpful": {"type": "bool", "probability": 0.875},
+                "next_step": {
+                    "type": "choice",
+                    "choice": "second",
+                    "confidence": 0.75,
+                    "probabilities": {"first": 0.125, "second": 0.875}
+                },
+                "quality": {"type": "score", "score": 7.5, "confidence": 0.625}
+            }
+        });
+        let expected = JsonValue::Array(vec![expected_entry; 8]);
+        assert_eq!(
+            parsed, expected,
+            "each entry must carry ok:true and the exact typed answers"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: a mixed runner result keeps index alignment, with each
+    /// Ok entry in the success shape and each Err entry carrying the runner's
+    /// exact error text unchanged.
+    #[test]
+    fn when_decide_returns_given_mixed_results_then_entries_are_index_aligned_with_ok_and_error_shapes()
+     {
+        let dir = scratch_dir("decide-mixed-results");
+        let engine = QuickJsEngine::new();
+        let results = (0..8)
+            .map(|index| match index {
+                1 => Err("runner error: item 1 failed".to_string()),
+                4 => Err("runner error: item 4 failed".to_string()),
+                _ => Ok(decision_response(vec![(
+                    "is_helpful",
+                    DecisionAnswer::Bool { probability: 0.5 },
+                )])),
+            })
+            .collect();
+        let fake = Arc::new(FakeRunner::new(results));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let code = format!("return tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});");
+        let output = engine
+            .run(&code, &caps)
+            .expect("a mixed batch must still return a full result array");
+        let parsed: JsonValue = serde_json::from_str(&output)
+            .unwrap_or_else(|error| panic!("the result must be JSON, got {output}: {error}"));
+        let entries = parsed
+            .as_array()
+            .unwrap_or_else(|| panic!("the result must be an array, got {output}"));
+        assert_eq!(entries.len(), 8, "the result must stay the input length");
+
+        let success = serde_json::json!({
+            "ok": true,
+            "answers": {"is_helpful": {"type": "bool", "probability": 0.5}}
+        });
+        for index in [0usize, 2, 3, 5, 6, 7] {
+            assert_eq!(entries[index], success, "index {index} must be a success");
+        }
+        assert_eq!(
+            entries[1],
+            serde_json::json!({"ok": false, "error": "runner error: item 1 failed"}),
+            "index 1 must carry the runner's exact error"
+        );
+        assert_eq!(
+            entries[4],
+            serde_json::json!({"ok": false, "error": "runner error: item 4 failed"}),
+            "index 4 must carry the runner's exact error"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: a short runner result fills the missing tail with
+    /// per-item failures at exactly the input length, and a long result is
+    /// truncated to the input length.
+    #[test]
+    fn when_decide_returns_given_runner_result_count_mismatch_then_missing_indices_fail_and_extra_results_are_ignored()
+     {
+        let dir = scratch_dir("decide-result-count-mismatch");
+        let engine = QuickJsEngine::new();
+        let code = format!("return tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});");
+        let success = serde_json::json!({
+            "ok": true,
+            "answers": {"is_helpful": {"type": "bool", "probability": 0.5}}
+        });
+
+        let short = (0..5)
+            .map(|_| {
+                Ok(decision_response(vec![(
+                    "is_helpful",
+                    DecisionAnswer::Bool { probability: 0.5 },
+                )]))
+            })
+            .collect();
+        let short_caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(Arc::new(FakeRunner::new(short)))));
+        let output = engine
+            .run(&code, &short_caps)
+            .expect("a short runner result must not panic");
+        let parsed: JsonValue = serde_json::from_str(&output)
+            .unwrap_or_else(|error| panic!("the result must be JSON, got {output}: {error}"));
+        let entries = parsed
+            .as_array()
+            .unwrap_or_else(|| panic!("the result must be an array, got {output}"));
+        assert_eq!(
+            entries.len(),
+            8,
+            "a short result must not shorten the array"
+        );
+        for (index, entry) in entries.iter().take(5).enumerate() {
+            assert_eq!(entry, &success, "index {index} must be a success");
+        }
+        for (index, message) in [
+            (
+                5usize,
+                "tools.decide: decision runner returned no result for state at index 5",
+            ),
+            (
+                6,
+                "tools.decide: decision runner returned no result for state at index 6",
+            ),
+            (
+                7,
+                "tools.decide: decision runner returned no result for state at index 7",
+            ),
+        ] {
+            assert_eq!(
+                entries[index],
+                serde_json::json!({"ok": false, "error": message}),
+                "index {index} must be a locally generated failure"
+            );
+        }
+
+        let long = (0..10)
+            .map(|index| {
+                Ok(decision_response(vec![(
+                    "is_helpful",
+                    DecisionAnswer::Bool {
+                        probability: f64::from(index) + 1.5,
+                    },
+                )]))
+            })
+            .collect();
+        let long_caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(Arc::new(FakeRunner::new(long)))));
+        let output = engine
+            .run(&code, &long_caps)
+            .expect("an extra-long runner result must not panic");
+        let parsed: JsonValue = serde_json::from_str(&output)
+            .unwrap_or_else(|error| panic!("the result must be JSON, got {output}: {error}"));
+        let expected: Vec<JsonValue> = (0..8)
+            .map(|index| {
+                serde_json::json!({
+                    "ok": true,
+                    "answers": {
+                        "is_helpful": {
+                            "type": "bool",
+                            "probability": f64::from(index) + 1.5
+                        }
+                    }
+                })
+            })
+            .collect();
+        assert_eq!(
+            parsed,
+            JsonValue::Array(expected),
+            "results beyond the input length must be ignored"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Core entry-point behavior: every existing constructor keeps exactly the
+    /// tool keys it exposed before decision support existed, with no `decide`
+    /// key anywhere.
+    #[test]
+    fn when_tool_keys_enumerated_given_existing_constructors_then_no_decide_key_and_phase_arrays_unchanged()
+     {
+        let dir = scratch_dir("existing-constructor-keys");
+        let engine = QuickJsEngine::new();
+        let read_only_keys = r#"["diff","grep","list","read"]"#;
+        let code_keys = r#"["diff","grep","list","read","replace","write"]"#;
+
+        let phases = [
+            (Phase::Plan, read_only_keys),
+            (Phase::Spec, read_only_keys),
+            (Phase::Tickets, read_only_keys),
+            (Phase::Triage, read_only_keys),
+            (Phase::Code, code_keys),
+            (Phase::Review, read_only_keys),
+            (Phase::Summary, read_only_keys),
+            (Phase::Diagnose, read_only_keys),
+        ];
+        for (phase, expected) in phases {
+            let caps = Capabilities::for_phase(phase).with_root(&dir);
+            let keys = engine
+                .run("return Object.keys(tools).sort();", &caps)
+                .expect("keys query should succeed");
+            assert_eq!(keys, expected, "phase {phase:?}");
+            assert!(!keys.contains("decide"), "phase {phase:?} exposed decide");
+        }
+
+        let read_only_keys_seen = engine
+            .run(
+                "return Object.keys(tools).sort();",
+                &Capabilities::read_only(&dir),
+            )
+            .expect("keys query should succeed");
+        assert_eq!(read_only_keys_seen, read_only_keys);
+        assert!(!read_only_keys_seen.contains("decide"));
+
+        let read_write_keys_seen = engine
+            .run(
+                "return Object.keys(tools).sort();",
+                &Capabilities::read_write(&dir),
+            )
+            .expect("keys query should succeed");
+        assert_eq!(read_write_keys_seen, code_keys);
+        assert!(!read_write_keys_seen.contains("decide"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Unauthorized/forbidden boundary: without a decision handle the binding
+    /// does not exist at all, so the call fails as an ordinary non-function
+    /// call and the runner behind the seam is never reached.
+    #[test]
+    fn when_decide_called_given_no_handle_present_then_not_a_function_and_zero_runner_calls() {
+        let dir = scratch_dir("decide-absent");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+
+        let shapes = [
+            Capabilities::read_only(&dir),
+            Capabilities::read_write(&dir),
+            Capabilities::for_phase(Phase::Code).with_root(&dir),
+            Capabilities::for_phase(Phase::Diagnose).with_root(&dir),
+        ];
+        for caps in shapes {
+            let error = engine
+                .run(
+                    r#"return tools.decide([{"index": 0}], [{"name": "is_helpful"}]);"#,
+                    &caps,
+                )
+                .expect_err("decide must not be a function without a handle");
+            assert!(
+                error.contains("not a function"),
+                "unexpected error shape: {error}"
+            );
+            assert!(
+                fake.calls().is_empty(),
+                "the runner must not be called without a handle"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Core entry-point behavior: a decision handle makes `decide` visible
+    /// next to the phase's existing bindings, and clearing the handle removes
+    /// the key again without disturbing the rest.
+    #[test]
+    fn when_decide_visibility_checked_given_handle_set_then_decide_present_and_clearing_it_removes_the_key()
+     {
+        let dir = scratch_dir("decide-visibility");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let handle = DecisionHandle::new(fake);
+
+        let read_only_caps =
+            Capabilities::read_only(&dir).with_decision_handle(Some(handle.clone()));
+        let with_decide = engine
+            .run("return Object.keys(tools).sort();", &read_only_caps)
+            .expect("keys query should succeed");
+        assert_eq!(with_decide, r#"["decide","diff","grep","list","read"]"#);
+
+        let cleared = read_only_caps.clone().with_decision_handle(None);
+        assert_eq!(
+            cleared.decision_handle, None,
+            "clearing the handle must leave no handle behind"
+        );
+        let without_decide = engine
+            .run("return Object.keys(tools).sort();", &cleared)
+            .expect("keys query should succeed");
+        assert_eq!(without_decide, r#"["diff","grep","list","read"]"#);
+
+        let code_caps = Capabilities::for_phase(Phase::Code)
+            .with_root(&dir)
+            .with_decision_handle(Some(handle));
+        let code_keys = engine
+            .run("return Object.keys(tools).sort();", &code_caps)
+            .expect("keys query should succeed");
+        assert_eq!(
+            code_keys,
+            r#"["decide","diff","grep","list","read","replace","write"]"#
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Contract and invariant check: re-rooting and artifact scoping leave the
+    /// handle attached, and capability equality follows the runner identity the
+    /// handle wraps.
+    #[test]
+    fn when_capabilities_rerooted_given_handle_present_then_decide_preserved_and_equality_follows_runner_identity()
+     {
+        let root = scratch_dir("decide-reroot");
+        let re_rooted = root.join("re-rooted");
+        let engine = QuickJsEngine::new();
+        let runner: Arc<dyn DecisionRunner> = Arc::new(FakeRunner::new(Vec::new()));
+        let same_runner_handle = DecisionHandle::new(Arc::clone(&runner));
+        let different_runner_handle = DecisionHandle::new(Arc::new(FakeRunner::new(Vec::new())));
+
+        let base =
+            Capabilities::read_only(&root).with_decision_handle(Some(same_runner_handle.clone()));
+
+        let rerooted = base.clone().with_root(&re_rooted);
+        let rerooted_keys = engine
+            .run("return Object.keys(tools).sort();", &rerooted)
+            .expect("keys query should succeed after re-rooting");
+        assert_eq!(rerooted_keys, r#"["decide","diff","grep","list","read"]"#);
+
+        let artifact_scoped = rerooted.clone().with_artifact_access(true);
+        let artifact_keys = engine
+            .run("return Object.keys(tools).sort();", &artifact_scoped)
+            .expect("keys query should succeed with artifact access");
+        assert_eq!(artifact_keys, r#"["decide","diff","grep","list","read"]"#);
+
+        assert_eq!(
+            artifact_scoped,
+            Capabilities::read_only(&re_rooted)
+                .with_artifact_access(true)
+                .with_decision_handle(Some(same_runner_handle.clone())),
+            "capabilities built with the same runner must compare equal"
+        );
+        assert_ne!(
+            artifact_scoped,
+            Capabilities::read_only(&re_rooted)
+                .with_artifact_access(true)
+                .with_decision_handle(Some(different_runner_handle)),
+            "capabilities built with different runners must compare unequal"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: batch cardinality is confined to the decisions
+    /// module's inclusive 8..=64 bound, and every rejected batch makes zero
+    /// runner calls.
+    #[test]
+    fn when_decide_called_given_batch_below_minimum_or_above_maximum_then_throws_and_makes_no_decision_call()
+     {
+        let dir = scratch_dir("decide-batch-bounds");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+        const QUESTIONS: &str = r#"{"is_helpful":{"type":"bool","instructions":"Judge the state.","true_criteria":"helpful","false_criteria":"not helpful"}}"#;
+
+        for (count, fragment) in [
+            (0usize, "at least 8"),
+            (7, "at least 8"),
+            (65, "at most 64"),
+        ] {
+            let code = format!(
+                "const states = Array.from({{ length: {count} }}, (_, i) => ({{ index: i }}));\nreturn tools.decide(states, {QUESTIONS});"
+            );
+            let error = engine
+                .run(&code, &caps)
+                .expect_err("a batch outside 8..=64 must be rejected");
+            assert!(error.contains("tools.decide:"), "count {count}: {error}");
+            assert!(error.contains(fragment), "count {count}: {error}");
+            assert!(
+                error.contains(&format!("(got {count})")),
+                "count {count}: {error}"
+            );
+            assert!(
+                fake.calls().is_empty(),
+                "count {count} reached the decision runner"
+            );
+        }
+
+        for count in [8usize, 64] {
+            let code = format!(
+                "const states = Array.from({{ length: {count} }}, (_, i) => ({{ index: i }}));\ntools.decide(states, {QUESTIONS});\nreturn states.length;"
+            );
+            let output = engine
+                .run(&code, &caps)
+                .expect("a batch inside 8..=64 must be accepted");
+            assert_eq!(output, count.to_string(), "accepted batch of {count}");
+        }
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "each accepted batch makes exactly one call");
+        assert_eq!(calls[0].0.len(), 8);
+        assert_eq!(calls[0].0[0], serde_json::json!({ "index": 0 }));
+        assert_eq!(calls[0].0[7], serde_json::json!({ "index": 7 }));
+        assert_eq!(calls[1].0.len(), 64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: the per-item size bound is inclusive at exactly 32 KiB
+    /// of serialized UTF-8 and rejects a single byte more before any runner
+    /// call.
+    #[test]
+    fn when_decide_called_given_state_item_at_size_boundary_then_exact_limit_passes_and_one_byte_over_fails_without_decision_call()
+     {
+        let dir = scratch_dir("decide-size-boundary");
+        let engine = QuickJsEngine::new();
+        // JSON.stringify adds the ten bytes of '{"pad":"' and '"}' around the
+        // padding, so these padding lengths serialize to 32768 and 32769.
+        let at_limit_padding = 32_758usize;
+        let over_limit_padding = 32_759usize;
+        const QUESTIONS: &str = r#"{"is_helpful":{"type":"bool","instructions":"Judge the state.","true_criteria":"helpful","false_criteria":"not helpful"}}"#;
+
+        let accepted = Arc::new(FakeRunner::new(Vec::new()));
+        let accepted_caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(accepted.clone())));
+        let code = format!(
+            "const pad = \"x\".repeat({at_limit_padding});\nconst states = Array.from({{ length: 8 }}, () => ({{ pad }}));\ntools.decide(states, {QUESTIONS});\nreturn \"accepted\";"
+        );
+        let output = engine
+            .run(&code, &accepted_caps)
+            .expect("an item at exactly the size limit must be accepted");
+        assert_eq!(output, "accepted");
+        let calls = accepted.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0.len(), 8);
+        assert_eq!(
+            serde_json::to_string(&calls[0].0[0])
+                .expect("a parsed state serializes")
+                .len(),
+            32_768
+        );
+
+        let rejected = Arc::new(FakeRunner::new(Vec::new()));
+        let rejected_caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(rejected.clone())));
+        let code = format!(
+            "const pad = \"x\".repeat({over_limit_padding});\nconst states = Array.from({{ length: 8 }}, () => ({{ pad }}));\nreturn tools.decide(states, {QUESTIONS});"
+        );
+        let error = engine
+            .run(&code, &rejected_caps)
+            .expect_err("an item one byte over the size limit must be rejected");
+        assert!(
+            error.contains("state at index 0 is 32769 bytes serialized"),
+            "{error}"
+        );
+        assert!(error.contains("32768-byte per-state limit"), "{error}");
+        assert!(
+            rejected.calls().is_empty(),
+            "the oversized batch reached the decision runner"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: every state item that is not a JSON-serializable
+    /// object kind is rejected at the binder, before any runner call.
+    #[test]
+    fn when_decide_called_given_non_object_state_item_then_throws_validation_error_and_makes_no_decision_call()
+     {
+        let dir = scratch_dir("decide-non-object-states");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+        const QUESTIONS: &str = r#"{"is_helpful":{"type":"bool","instructions":"Judge the state.","true_criteria":"helpful","false_criteria":"not helpful"}}"#;
+
+        let items = [
+            ("null", "null"),
+            ("array", "[1, 2, 3]"),
+            ("number", "42"),
+            ("string", "\"state\""),
+            ("boolean", "true"),
+            ("undefined", "undefined"),
+            ("function", "(function () {})"),
+            ("bigint", "10n"),
+            (
+                "self reference",
+                "(() => { const cyclic = {}; cyclic.self = cyclic; return cyclic; })()",
+            ),
+        ];
+        for (label, expression) in items {
+            let code = format!(
+                "const bad = {expression};\nconst states = [bad];\nfor (let i = 0; i < 7; i += 1) {{ states.push({{ index: i }}); }}\nreturn tools.decide(states, {QUESTIONS});"
+            );
+            let error = engine
+                .run(&code, &caps)
+                .expect_err("a non-object state must be rejected");
+            assert!(
+                error.contains("state at index 0 must be a JSON-serializable object"),
+                "{label}: {error}"
+            );
+            assert!(
+                fake.calls().is_empty(),
+                "the {label} state reached the decision runner"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: the questions argument must be a non-empty object and
+    /// every definition must name a known kind and carry its required fields,
+    /// all rejected before any runner call.
+    #[test]
+    fn when_decide_called_given_invalid_questions_argument_then_throws_and_makes_no_decision_call()
+    {
+        let dir = scratch_dir("decide-invalid-questions");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let shape = "tools.decide: questions must be a non-empty object mapping question ids to question definitions";
+        let definition = "tools.decide: question \"bad\" must have type \"bool\", \"choice\", or \"score\" with its required fields";
+        let cases = [
+            ("null questions", "null", shape),
+            ("array questions", "[]", shape),
+            ("empty questions", "{}", shape),
+            ("primitive questions", "42", shape),
+            (
+                "unknown type",
+                r#"{"bad":{"type":"unknown","instructions":"x"}}"#,
+                definition,
+            ),
+            (
+                "bool without instructions",
+                r#"{"bad":{"type":"bool","true_criteria":"y","false_criteria":"n"}}"#,
+                definition,
+            ),
+            (
+                "bool missing true criteria",
+                r#"{"bad":{"type":"bool","instructions":"x","false_criteria":"n"}}"#,
+                definition,
+            ),
+            (
+                "bool mistyped false criteria",
+                r#"{"bad":{"type":"bool","instructions":"x","true_criteria":"y","false_criteria":3}}"#,
+                definition,
+            ),
+            (
+                "bool empty true criteria",
+                r#"{"bad":{"type":"bool","instructions":"x","true_criteria":"","false_criteria":"n"}}"#,
+                definition,
+            ),
+            (
+                "choice missing choices",
+                r#"{"bad":{"type":"choice","instructions":"x"}}"#,
+                definition,
+            ),
+            (
+                "choice mistyped choices",
+                r#"{"bad":{"type":"choice","instructions":"x","choices":[]}}"#,
+                definition,
+            ),
+            (
+                "choice empty choices",
+                r#"{"bad":{"type":"choice","instructions":"x","choices":{}}}"#,
+                definition,
+            ),
+            (
+                "choice non-string description",
+                r#"{"bad":{"type":"choice","instructions":"x","choices":{"yes":1}}}"#,
+                definition,
+            ),
+            (
+                "choice empty description",
+                r#"{"bad":{"type":"choice","instructions":"x","choices":{"yes":""}}}"#,
+                definition,
+            ),
+            (
+                "score missing criteria",
+                r#"{"bad":{"type":"score","instructions":"x"}}"#,
+                definition,
+            ),
+            (
+                "score mistyped criteria",
+                r#"{"bad":{"type":"score","instructions":"x","criteria":"high"}}"#,
+                definition,
+            ),
+            (
+                "score empty criteria",
+                r#"{"bad":{"type":"score","instructions":"x","criteria":[]}}"#,
+                definition,
+            ),
+            (
+                "score non-string criterion",
+                r#"{"bad":{"type":"score","instructions":"x","criteria":["low",2]}}"#,
+                definition,
+            ),
+            (
+                "score empty criterion",
+                r#"{"bad":{"type":"score","instructions":"x","criteria":[""]}}"#,
+                definition,
+            ),
+        ];
+        for (label, questions, expected) in cases {
+            let code = format!(
+                "const states = Array.from({{ length: 8 }}, (_, i) => ({{ index: i }}));\nreturn tools.decide(states, {questions});"
+            );
+            let error = engine
+                .run(&code, &caps)
+                .expect_err("invalid questions must be rejected");
+            assert!(error.contains(expected), "{label}: {error}");
+            assert!(
+                fake.calls().is_empty(),
+                "the {label} case reached the decision runner"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: the per-run call budget is four, counted from the
+    /// first invocation, rejects the fifth before parsing, and resets on the
+    /// next run.
+    #[test]
+    fn when_decide_called_given_fifth_call_in_one_run_then_throws_limit_error_and_records_exactly_four_calls()
+     {
+        let dir = scratch_dir("decide-call-limit");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+        const QUESTIONS: &str = r#"{"is_helpful":{"type":"bool","instructions":"Judge the state.","true_criteria":"helpful","false_criteria":"not helpful"}}"#;
+        let setup = "const states = Array.from({ length: 8 }, (_, i) => ({ index: i }));\n";
+
+        let code = format!(
+            "{setup}for (let i = 0; i < 4; i += 1) {{ tools.decide(states, {QUESTIONS}); }}\ntry {{ tools.decide(states, {QUESTIONS}); return \"the fifth call was accepted\"; }} catch (error) {{ return String(error); }}"
+        );
+        let output = engine
+            .run(&code, &caps)
+            .expect("the first four calls in one run must succeed");
+        assert!(
+            output.contains("at most 4 decide calls are allowed in a single script run"),
+            "{output}"
+        );
+        assert_eq!(
+            fake.calls().len(),
+            4,
+            "the rejected fifth call must not reach the runner"
+        );
+
+        let code = format!(
+            "{setup}for (let i = 0; i < 4; i += 1) {{ tools.decide(states, {QUESTIONS}); }}\nreturn \"four calls\";"
+        );
+        let output = engine
+            .run(&code, &caps)
+            .expect("the next run must start with a fresh counter");
+        assert_eq!(output, "four calls");
+        assert_eq!(fake.calls().len(), 8);
+
+        let code = format!(
+            "{setup}for (let i = 0; i < 5; i += 1) {{ tools.decide(states, {QUESTIONS}); }}\nreturn \"five calls\";"
+        );
+        let error = engine
+            .run(&code, &caps)
+            .expect_err("the fifth call of a later run must be rejected");
+        assert!(error.contains("at most 4 decide calls"), "{error}");
+        assert_eq!(fake.calls().len(), 12);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Core entry-point behavior: the decision runner's host time is charged
+    /// back to the run, so a runner that sleeps longer than the engine's
+    /// deadline still returns its structured answers.
+    #[test]
+    fn when_decide_call_sleeps_beyond_deadline_given_handle_present_then_structured_answers_return_instead_of_deadline_error()
+     {
+        let dir = scratch_dir("decide-host-io-offset");
+        let engine = QuickJsEngine::new().with_deadline(Duration::from_millis(100));
+        let response = decision_response(vec![(
+            "is_helpful",
+            DecisionAnswer::Bool { probability: 0.5 },
+        )]);
+        let fake = Arc::new(FakeRunner::sleeping(
+            vec![Ok(response); 8],
+            Duration::from_millis(300),
+        ));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        // A short JavaScript burst after the decision stays well inside the
+        // base deadline, so only the runner's host time can push the run past
+        // the wall clock.
+        let code = format!(
+            "const answers = tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});\n\
+             const until = Date.now() + 50;\n\
+             while (Date.now() < until) {{}}\n\
+             return answers;"
+        );
+        let output = engine
+            .run(&code, &caps)
+            .expect("a decision runner slower than the deadline must still return its answers");
+
+        let parsed: JsonValue = serde_json::from_str(&output)
+            .unwrap_or_else(|error| panic!("the result must be JSON, got {output}: {error}"));
+        let expected_entry = serde_json::json!({
+            "ok": true,
+            "answers": {"is_helpful": {"type": "bool", "probability": 0.5}}
+        });
+        assert_eq!(
+            parsed,
+            JsonValue::Array(vec![expected_entry; 8]),
+            "the sleeping runner's answers must come back in the structured shape"
+        );
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "the batch must reach the runner exactly once"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a handle alone must not loosen the wall-clock deadline; a
+    /// pure JavaScript loop that never asks for a decision is still interrupted
+    /// at the configured deadline.
+    #[test]
+    fn when_pure_javascript_loop_given_handle_present_then_wall_clock_deadline_error_still_occurs()
+    {
+        let dir = scratch_dir("decide-host-io-pure-loop");
+        let engine = QuickJsEngine::new().with_deadline(Duration::from_millis(100));
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let started = Instant::now();
+        let error = engine
+            .run("while (true) {}", &caps)
+            .expect_err("a pure loop must still be interrupted at the deadline");
+        let elapsed = started.elapsed();
+
+        assert!(
+            error.contains("script exceeded the 100ms wall-clock deadline"),
+            "the existing deadline error must be preserved: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the loop must be interrupted at the configured deadline, not the default one: {elapsed:?}"
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "a pure loop must not reach the decision runner"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Contract and invariant check: the host-I/O offset belongs to one run,
+    /// so a decide call in one run never extends the next run's deadline.
+    #[test]
+    fn when_script_run_followed_by_another_run_given_prior_decide_call_then_host_offset_does_not_leak_between_runs()
+     {
+        let dir = scratch_dir("decide-host-io-no-leak");
+        let engine = QuickJsEngine::new().with_deadline(Duration::from_millis(100));
+        let response = decision_response(vec![(
+            "is_helpful",
+            DecisionAnswer::Bool { probability: 0.5 },
+        )]);
+        let fake = Arc::new(FakeRunner::sleeping(
+            vec![Ok(response); 8],
+            Duration::from_millis(500),
+        ));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let code = format!("return tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});");
+        engine
+            .run(&code, &caps)
+            .expect("the run that made a sleeping decide call must complete");
+
+        let started = Instant::now();
+        let error = engine
+            .run("while (true) {}", &caps)
+            .expect_err("the next run must keep the original deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            error.contains("script exceeded the 100ms wall-clock deadline"),
+            "the prior run's host time must not extend this run: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "a leaked 500ms offset would postpone this run's 100ms deadline: {elapsed:?}"
+        );
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "the pure loop must not call the decision runner"
         );
 
         let _ = fs::remove_dir_all(&dir);
