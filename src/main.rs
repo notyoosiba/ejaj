@@ -489,10 +489,12 @@ fn resolve_entered_diagnose_target(
     }
 }
 
-/// Render the offline diagnostic digest, or leave with the one pinned
-/// diagnostic naming the target path that could not be rendered.
-fn render_diagnose_digest(target: &DiagnoseTarget) -> String {
-    match ejaj::metrics::render_diagnostic_digest(target) {
+/// Render the diagnostic digest the startup kickoff embeds, enriching it with
+/// semantic corpus triage when the resolved classifier can pay off, or leave
+/// with the one pinned diagnostic naming the target path that could not be
+/// rendered.
+fn render_diagnose_digest(target: &DiagnoseTarget, config: &Config) -> String {
+    match ejaj::metrics::render_enriched_diagnostic_digest(target, config) {
         Ok(digest) => digest,
         Err(error) => {
             let _ = status::shared().stderr_log(&format!(
@@ -596,7 +598,7 @@ fn run_diagnose(path: Option<PathBuf>) {
     let mut session = open_diagnose_session(&config, &root, &scope);
 
     let target = resolve_entered_diagnose_target(path.as_deref(), absolute.as_deref());
-    let digest = render_diagnose_digest(&target);
+    let digest = render_diagnose_digest(&target, &config);
     let label = target.path().display().to_string();
     run_first_diagnose_turn(&mut session, &label, &digest);
 
@@ -671,6 +673,7 @@ fn start_interactive() {
 mod tests {
     use super::*;
     use ejaj::loops::FailureKind;
+    use std::fs;
     use std::io;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
@@ -1083,5 +1086,100 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// A fresh scratch directory for one main-startup test, unique to the
+    /// process and case.
+    fn main_test_scratch_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the test clock runs after the epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ejaj-main-test-{}-{nanos}-{label}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("the scratch directory should be creatable");
+        dir
+    }
+
+    /// Write `count` direct child session directories, each holding one
+    /// analyzed complete run with a schema-version-2 metrics document.
+    fn write_complete_corpus_sessions(corpus: &Path, count: usize) {
+        for index in 1..=count {
+            let dir = corpus.join(format!("session-{index:02}"));
+            fs::create_dir_all(&dir).expect("the session directory should be creatable");
+            let metrics = ejaj::metrics::RunMetrics {
+                schema_version: ejaj::metrics::METRICS_SCHEMA_VERSION,
+                mode: "implement".to_string(),
+                terminal_outcome: ejaj::metrics::TerminalOutcome::Complete,
+                elapsed_ms: 1_500,
+                ..Default::default()
+            };
+            fs::write(
+                dir.join("metrics.json"),
+                serde_json::to_vec_pretty(&metrics).expect("the run metrics should serialize"),
+            )
+            .expect("the run metrics should persist");
+        }
+    }
+
+    /// Core entry-point behavior: with a configured classifier and a corpus of
+    /// at least eight sessions, the startup routing renders the enriched digest
+    /// and the first-turn kickoff carries its semantic sections.
+    #[test]
+    fn when_diagnose_startup_given_configured_classifier_and_large_corpus_then_kickoff_digest_carries_semantic_sections()
+     {
+        struct DecisionTransport;
+
+        impl ejaj::api::Transport for DecisionTransport {
+            fn send(
+                &self,
+                _outgoing: &ejaj::api::Outgoing,
+            ) -> Result<ejaj::api::RawResponse, ejaj::api::CallError> {
+                Ok(ejaj::api::RawResponse {
+                    status: 200,
+                    body: concat!(
+                        r#"{"answers":["#,
+                        r#"{"name":"silent_defect","type":"predicate","probability":0.10},"#,
+                        r#"{"name":"failure_locus","type":"choice","choice":"plan_scope","confidence":1.0,"probabilities":{}},"#,
+                        r#"{"name":"diagnostic_value","type":"score","score":4.0,"confidence":1.0}"#,
+                        r#"],"usage":{"input_tokens":10}}"#,
+                    )
+                    .to_string(),
+                })
+            }
+        }
+
+        let root = main_test_scratch_dir("diagnose-enriched-kickoff");
+        let corpus = root.join("corpus");
+        write_complete_corpus_sessions(&corpus, 8);
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+        let config = Config::new("http://mid.test/v1/chat/completions", "mid-model", None)
+            .with_jeff("http://jeff.test/v1/decisions", "jeff-model", None)
+            .with_transport(std::sync::Arc::new(DecisionTransport));
+
+        let digest = render_diagnose_digest(&target, &config);
+        let kickoff = ejaj::prompts::diagnostic_kickoff("corpus", &digest);
+
+        assert!(
+            kickoff.contains("## Semantic Corpus Triage"),
+            "the startup kickoff carries the semantic triage section: {kickoff}"
+        );
+        assert!(
+            kickoff.contains("- Classified sessions: 8"),
+            "the startup kickoff classifies the whole corpus: {kickoff}"
+        );
+        assert!(
+            kickoff.contains("## Flagged False-Green Sessions"),
+            "the startup kickoff carries the false-green section: {kickoff}"
+        );
+        assert!(
+            kickoff.contains("## Semantic Exemplars"),
+            "the startup kickoff carries the exemplar section: {kickoff}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
