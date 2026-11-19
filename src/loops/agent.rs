@@ -1340,7 +1340,7 @@ fn premature_turn_continuation_instruction(phase: Phase) -> &'static str {
             unreachable!("the summary phase has no control-tool continuation prompt")
         }
         Phase::Diagnose => {
-            unreachable!("the diagnose phase has no control-tool continuation prompt")
+            "The assistant reply above ended with status commentary alone. Do not reply with status commentary alone: call `execute_script` if further read-only inspection is needed, or provide the complete Markdown answer now."
         }
     }
 }
@@ -12951,6 +12951,46 @@ mod tests {
         );
         assert!(matches!(exhausted_stop, Stop::TurnEnd));
         assert_eq!(exhausted_script.requests(), 3);
+    }
+
+    /// Regression: in Giga and Hybrid modes `Phase::Diagnose` runs on the
+    /// Responses provider, where an explicit `"phase": "commentary"` output
+    /// item must nudge continuation instead of panicking, while an ordinary
+    /// post-tool Markdown diagnosis still ends the turn immediately.
+    #[test]
+    fn when_running_diagnose_phase_given_explicit_commentary_or_final_answer_then_recovers_commentary_and_stops_on_answer()
+     {
+        let script = Script::new(vec![
+            responses_commentary("Inspecting the corpus records."),
+            responses_call(
+                "call-diag",
+                "execute_script",
+                serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                None,
+            ),
+            responses_text("# Diagnosis\n\nCorpus is healthy."),
+        ]);
+        let config = hybrid_config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("diagnose")];
+        let stop = run_agent_loop(&mut messages, &config, Phase::Diagnose, Source::None);
+        assert!(matches!(stop, Stop::TurnEnd));
+        assert_eq!(script.requests(), 3);
+
+        let exhausted = Script::new(vec![
+            responses_commentary("Commentary 1."),
+            responses_commentary("Commentary 2."),
+            responses_commentary("Commentary 3."),
+        ]);
+        let exhausted_config = hybrid_config(exhausted.clone());
+        let mut exhausted_messages = vec![Message::system("sys"), Message::user("diagnose")];
+        let exhausted_stop = run_agent_loop(
+            &mut exhausted_messages,
+            &exhausted_config,
+            Phase::Diagnose,
+            Source::None,
+        );
+        assert!(matches!(exhausted_stop, Stop::TurnEnd));
+        assert_eq!(exhausted.requests(), 3);
     }
 
     // -----------------------------------------------------------------------

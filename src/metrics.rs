@@ -7630,9 +7630,7 @@ mod tests {
             .expect("one corrupt session never aborts the enriched digest");
 
         let requests = transport.requests();
-        let expected: Vec<String> = (1..=8)
-            .map(|index| format!("session-{index:02}"))
-            .collect();
+        let expected: Vec<String> = (1..=8).map(|index| format!("session-{index:02}")).collect();
         assert_eq!(
             sorted_recorded_state_names(&requests),
             expected,
@@ -8083,17 +8081,19 @@ mod tests {
     fn scripted_classifier(answers: &[(&str, ScriptedClassification)]) -> ScriptedAnswerSet {
         let converted: Vec<(&str, ScriptedAnswer)> = answers
             .iter()
-            .map(|(name, (silent_defect, failure_locus, diagnostic_value, input_tokens))| {
-                (
-                    *name,
-                    ScriptedAnswer {
-                        silent_defect: *silent_defect,
-                        failure_locus,
-                        diagnostic_value: *diagnostic_value,
-                        input_tokens: *input_tokens,
-                    },
-                )
-            })
+            .map(
+                |(name, (silent_defect, failure_locus, diagnostic_value, input_tokens))| {
+                    (
+                        *name,
+                        ScriptedAnswer {
+                            silent_defect: *silent_defect,
+                            failure_locus,
+                            diagnostic_value: *diagnostic_value,
+                            input_tokens: *input_tokens,
+                        },
+                    )
+                },
+            )
             .collect();
         ScriptedAnswerSet {
             transport: scripted_answers_transport(&converted),
@@ -8192,11 +8192,12 @@ mod tests {
     /// A transport double at the external HTTP boundary: it serves one
     /// decisions response per compact state from a scripted per-session answer,
     /// so the real batch runner and decoder run end-to-end without a network.
+    type ClassifierResponder =
+        dyn Fn(&str) -> Result<crate::api::RawResponse, crate::api::CallError> + Send + Sync;
+
     struct ScriptedClassifierTransport {
         requests: std::sync::Mutex<Vec<RecordedClassifierRequest>>,
-        answer: Box<
-            dyn Fn(&str) -> Result<crate::api::RawResponse, crate::api::CallError> + Send + Sync,
-        >,
+        answer: Box<ClassifierResponder>,
     }
 
     impl ScriptedClassifierTransport {
@@ -8219,8 +8220,8 @@ mod tests {
                 .get("input")
                 .and_then(serde_json::Value::as_str)
                 .expect("a decisions request carries its encoded state");
-            let state: serde_json::Value = serde_json::from_str(encoded)
-                .expect("a decisions request carries a JSON state");
+            let state: serde_json::Value =
+                serde_json::from_str(encoded).expect("a decisions request carries a JSON state");
             let questions = outgoing
                 .body
                 .get("questions")
@@ -8407,14 +8408,78 @@ mod tests {
             ],
         );
         let transport = scripted_answers_transport(&[
-            ("session-01", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 3.0, input_tokens: 100 }),
-            ("session-02", ScriptedAnswer { silent_defect: 0.20, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 200 }),
-            ("session-03", ScriptedAnswer { silent_defect: 0.30, failure_locus: "plan_scope", diagnostic_value: 5.0, input_tokens: 300 }),
-            ("session-04", ScriptedAnswer { silent_defect: 0.40, failure_locus: "plan_scope", diagnostic_value: 2.0, input_tokens: 400 }),
-            ("session-05", ScriptedAnswer { silent_defect: 0.50, failure_locus: "ticket_slicing", diagnostic_value: 4.0, input_tokens: 500 }),
-            ("session-06", ScriptedAnswer { silent_defect: 0.60, failure_locus: "code_gate", diagnostic_value: 4.5, input_tokens: 600 }),
-            ("session-07", ScriptedAnswer { silent_defect: 0.10, failure_locus: "context_compaction", diagnostic_value: 1.5, input_tokens: 700 }),
-            ("session-08", ScriptedAnswer { silent_defect: 0.20, failure_locus: "provider_tool", diagnostic_value: 2.5, input_tokens: 800 }),
+            (
+                "session-01",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 3.0,
+                    input_tokens: 100,
+                },
+            ),
+            (
+                "session-02",
+                ScriptedAnswer {
+                    silent_defect: 0.20,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 200,
+                },
+            ),
+            (
+                "session-03",
+                ScriptedAnswer {
+                    silent_defect: 0.30,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 5.0,
+                    input_tokens: 300,
+                },
+            ),
+            (
+                "session-04",
+                ScriptedAnswer {
+                    silent_defect: 0.40,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 2.0,
+                    input_tokens: 400,
+                },
+            ),
+            (
+                "session-05",
+                ScriptedAnswer {
+                    silent_defect: 0.50,
+                    failure_locus: "ticket_slicing",
+                    diagnostic_value: 4.0,
+                    input_tokens: 500,
+                },
+            ),
+            (
+                "session-06",
+                ScriptedAnswer {
+                    silent_defect: 0.60,
+                    failure_locus: "code_gate",
+                    diagnostic_value: 4.5,
+                    input_tokens: 600,
+                },
+            ),
+            (
+                "session-07",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "context_compaction",
+                    diagnostic_value: 1.5,
+                    input_tokens: 700,
+                },
+            ),
+            (
+                "session-08",
+                ScriptedAnswer {
+                    silent_defect: 0.20,
+                    failure_locus: "provider_tool",
+                    diagnostic_value: 2.5,
+                    input_tokens: 800,
+                },
+            ),
         ]);
         let config = scripted_jeff_config(Arc::clone(&transport));
         let target = DiagnoseTarget::Corpus(corpus.clone());
@@ -8495,14 +8560,78 @@ mod tests {
             ],
         );
         let answers = [
-            ("session-01", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 10_000 }),
-            ("session-02", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 20_000 }),
-            ("session-03", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 30_000 }),
-            ("session-04", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 63_456 }),
-            ("session-05", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 0 }),
-            ("session-06", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 0 }),
-            ("session-07", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 0 }),
-            ("session-08", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 0 }),
+            (
+                "session-01",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10_000,
+                },
+            ),
+            (
+                "session-02",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 20_000,
+                },
+            ),
+            (
+                "session-03",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 30_000,
+                },
+            ),
+            (
+                "session-04",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 63_456,
+                },
+            ),
+            (
+                "session-05",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 0,
+                },
+            ),
+            (
+                "session-06",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 0,
+                },
+            ),
+            (
+                "session-07",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 0,
+                },
+            ),
+            (
+                "session-08",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 0,
+                },
+            ),
         ];
         let target = DiagnoseTarget::Corpus(corpus.clone());
 
@@ -8584,14 +8713,78 @@ mod tests {
             ],
         );
         let transport = scripted_answers_transport(&[
-            ("session-01", ScriptedAnswer { silent_defect: 0.70, failure_locus: "plan_scope", diagnostic_value: 3.0, input_tokens: 10 }),
-            ("session-02", ScriptedAnswer { silent_defect: 0.69, failure_locus: "plan_scope", diagnostic_value: 2.0, input_tokens: 10 }),
-            ("session-03", ScriptedAnswer { silent_defect: 0.95, failure_locus: "code_gate", diagnostic_value: 5.0, input_tokens: 10 }),
-            ("session-04", ScriptedAnswer { silent_defect: 0.95, failure_locus: "provider_tool", diagnostic_value: 4.0, input_tokens: 10 }),
-            ("session-05", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 10 }),
-            ("session-06", ScriptedAnswer { silent_defect: 0.95, failure_locus: "provider_tool", diagnostic_value: 4.0, input_tokens: 10 }),
-            ("session-07", ScriptedAnswer { silent_defect: 0.30, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 10 }),
-            ("session-08", ScriptedAnswer { silent_defect: 0.40, failure_locus: "healthy", diagnostic_value: 1.0, input_tokens: 10 }),
+            (
+                "session-01",
+                ScriptedAnswer {
+                    silent_defect: 0.70,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 3.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-02",
+                ScriptedAnswer {
+                    silent_defect: 0.69,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 2.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-03",
+                ScriptedAnswer {
+                    silent_defect: 0.95,
+                    failure_locus: "code_gate",
+                    diagnostic_value: 5.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-04",
+                ScriptedAnswer {
+                    silent_defect: 0.95,
+                    failure_locus: "provider_tool",
+                    diagnostic_value: 4.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-05",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-06",
+                ScriptedAnswer {
+                    silent_defect: 0.95,
+                    failure_locus: "provider_tool",
+                    diagnostic_value: 4.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-07",
+                ScriptedAnswer {
+                    silent_defect: 0.30,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-08",
+                ScriptedAnswer {
+                    silent_defect: 0.40,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                },
+            ),
         ]);
         let config = scripted_jeff_config(Arc::clone(&transport));
         let digest =
@@ -8650,14 +8843,78 @@ mod tests {
             ],
         );
         let transport = scripted_answers_transport(&[
-            ("session-01", ScriptedAnswer { silent_defect: 0.71, failure_locus: "plan_scope", diagnostic_value: 1.0, input_tokens: 10 }),
-            ("session-02", ScriptedAnswer { silent_defect: 0.10, failure_locus: "code_gate", diagnostic_value: 4.0, input_tokens: 10 }),
-            ("session-03", ScriptedAnswer { silent_defect: 0.10, failure_locus: "plan_scope", diagnostic_value: 2.0, input_tokens: 10 }),
-            ("session-04", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 5.0, input_tokens: 10 }),
-            ("session-05", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 4.9, input_tokens: 10 }),
-            ("session-06", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 4.8, input_tokens: 10 }),
-            ("session-07", ScriptedAnswer { silent_defect: 0.10, failure_locus: "plan_scope", diagnostic_value: 4.0, input_tokens: 10 }),
-            ("session-08", ScriptedAnswer { silent_defect: 0.10, failure_locus: "healthy", diagnostic_value: 5.0, input_tokens: 10 }),
+            (
+                "session-01",
+                ScriptedAnswer {
+                    silent_defect: 0.71,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-02",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "code_gate",
+                    diagnostic_value: 4.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-03",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 2.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-04",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 5.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-05",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 4.9,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-06",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 4.8,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-07",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 4.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-08",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 5.0,
+                    input_tokens: 10,
+                },
+            ),
         ]);
         let config = scripted_jeff_config(Arc::clone(&transport));
         let digest =
@@ -9586,7 +9843,9 @@ mod tests {
         write_complete_sessions(&corpus, 2);
         let target = DiagnoseTarget::Corpus(corpus.clone());
         let config = scripted_classifier_config(
-            scripted_responder(|_| panic!("a corpus below the batch floor must never reach the classifier")),
+            scripted_responder(|_| {
+                panic!("a corpus below the batch floor must never reach the classifier")
+            }),
             None,
         );
 
@@ -9624,6 +9883,52 @@ mod tests {
             1,
             "the unchanged digest still ends with exactly one trailing newline: {digest}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn when_corpus_report_rendered_given_every_summary_rejection_category_then_counts_each_wire_label()
+     {
+        let root = scratch_dir("summary-rejection-labels");
+        let corpus = root.join("corpus");
+        let mut metrics = base_session("mid", TerminalOutcome::Complete, 900);
+        metrics.summary = Some(SummaryMetrics {
+            outcome: SummaryOutcome::Accepted,
+            candidates_generated: 10,
+            accepted: true,
+            rejected_candidates: vec![
+                SummaryRejectionCategory::Empty,
+                SummaryRejectionCategory::MarkdownFence,
+                SummaryRejectionCategory::GeneratedTicketId,
+                SummaryRejectionCategory::RefsFooter,
+                SummaryRejectionCategory::EmptyBody,
+                SummaryRejectionCategory::InvalidFooter,
+                SummaryRejectionCategory::MissingBlankLine,
+                SummaryRejectionCategory::LineOverLimit,
+                SummaryRejectionCategory::InvalidHeaderOrPreamble,
+            ],
+            elapsed_ms: 50,
+        });
+        write_session_metrics(&corpus, "session-01", &metrics);
+
+        let report = render_corpus_report(&corpus).expect("the corpus report renders");
+        for label in [
+            "empty",
+            "markdown_fence",
+            "generated_ticket_id",
+            "refs_footer",
+            "empty_body",
+            "invalid_footer",
+            "missing_blank_line",
+            "line_over_limit",
+            "invalid_header_or_preamble",
+        ] {
+            assert!(
+                has_line(&report, &format!("| {label} | 1 |")),
+                "expected summary rejection row for {label}: {report}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

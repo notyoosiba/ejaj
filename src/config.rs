@@ -557,40 +557,52 @@ impl Config {
     /// a mode's phase routing, but a request it serves would still be sent
     /// unauthenticated to a remote endpoint.
     pub fn validate(&self) {
-        if self.smoll.is_none() {
-            fatal(
-                "The summary phase needs the smoll provider: set LLM_SMOLL_MODEL and \
-                 LLM_SMOLL_API_KEY for the Anthropic Messages endpoint.",
-            );
-        }
-
-        match self.mode {
-            llm::Mode::Mid => self.validate_role(&self.mid, "mid"),
-            llm::Mode::Giga => self.validate_role(&self.giga_settings(), "giga"),
-            llm::Mode::Hybrid => {
-                self.validate_role(&self.mid, "mid");
-                self.validate_role(&self.giga_settings(), "giga");
-            }
-        }
-
-        if let Some(jeff) = self.jeff.as_ref() {
-            self.validate_role(jeff, "jeff");
+        if let Some(message) = self.validation_error() {
+            let _ = status::shared().stderr_log(&message);
+            std::process::exit(1);
         }
     }
 
+    /// Return the fatal startup validation message, if any: missing Smoll
+    /// coordinates first, then any active mode role or configured Jeff role
+    /// pointing at a remote `https://` endpoint without a key or explicit
+    /// keyless override.
+    fn validation_error(&self) -> Option<String> {
+        if self.smoll.is_none() {
+            return Some(
+                "[ERROR] The summary phase needs the smoll provider: set LLM_SMOLL_MODEL and \
+                 LLM_SMOLL_API_KEY for the Anthropic Messages endpoint."
+                    .to_string(),
+            );
+        }
+
+        let mode_error = match self.mode {
+            llm::Mode::Mid => Self::role_key_error(&self.mid, "mid"),
+            llm::Mode::Giga => Self::role_key_error(&self.giga_settings(), "giga"),
+            llm::Mode::Hybrid => Self::role_key_error(&self.mid, "mid")
+                .or_else(|| Self::role_key_error(&self.giga_settings(), "giga")),
+        };
+        if mode_error.is_some() {
+            return mode_error;
+        }
+
+        self.jeff
+            .as_ref()
+            .and_then(|jeff| Self::role_key_error(jeff, "jeff"))
+    }
+
     /// The fatal-key check for one provider block: when the endpoint is remote
-    /// and no key is configured, print exactly one message -- the role and the
-    /// endpoint on the first line, the role's own variables on the second --
-    /// and exit.
-    fn validate_role(&self, settings: &llm::factory::ProviderSettings, role: &str) {
+    /// and no key is configured, return the role-specific missing-key message.
+    fn role_key_error(settings: &llm::factory::ProviderSettings, role: &str) -> Option<String> {
         let is_https = settings
             .url
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("https://");
         if is_https && settings.api_key.is_none() && !settings.auth_disabled {
-            let _ = status::shared().stderr_log(&missing_key_message(&settings.url, role));
-            std::process::exit(1);
+            Some(missing_key_message(&settings.url, role))
+        } else {
+            None
         }
     }
 }
@@ -3143,6 +3155,55 @@ mod tests {
             inputs,
             vec!["{\"ticket\":7}".to_string(), "{\"ticket\":8}".to_string()],
             "every state is sent exactly once"
+        );
+    }
+
+    #[test]
+    fn when_validating_startup_settings_given_keyed_keyless_or_incomplete_endpoints_then_accepts_or_names_missing_variable()
+     {
+        let valid_mid = mid_config();
+        valid_mid.validate();
+        assert_eq!(valid_mid.validation_error(), None);
+
+        let valid_giga = giga_config().with_mode(Mode::Giga);
+        valid_giga.validate();
+        assert_eq!(valid_giga.validation_error(), None);
+
+        let valid_hybrid = giga_config().with_mode(Mode::Hybrid).with_jeff(
+            JEFF_URL,
+            JEFF_MODEL,
+            Some("jeff-key".to_string()),
+        );
+        valid_hybrid.validate();
+        assert_eq!(valid_hybrid.validation_error(), None);
+
+        let missing_smoll = Config::new(MID_URL, MID_MODEL, Some("mid-key".to_string()));
+        assert!(missing_smoll.validation_error().is_some_and(
+            |msg| msg.contains("LLM_SMOLL_MODEL") && msg.contains("LLM_SMOLL_API_KEY")
+        ));
+
+        let missing_mid_key = Config::new("https://mid.test/v1/chat/completions", MID_MODEL, None)
+            .with_smoll(SMOLL_URL, SMOLL_MODEL, "smoll-key");
+        assert!(
+            missing_mid_key
+                .validation_error()
+                .is_some_and(|msg| msg.contains("LLM_MID_API_KEY"))
+        );
+
+        let missing_giga_key = mid_config()
+            .with_giga(GIGA_URL, GIGA_MODEL, None)
+            .with_mode(Mode::Hybrid);
+        assert!(
+            missing_giga_key
+                .validation_error()
+                .is_some_and(|msg| msg.contains("LLM_GIGA_API_KEY"))
+        );
+
+        let missing_jeff_key = mid_config().with_jeff(JEFF_URL, JEFF_MODEL, None);
+        assert!(
+            missing_jeff_key
+                .validation_error()
+                .is_some_and(|msg| msg.contains("LLM_JEFF_API_KEY"))
         );
     }
 }
