@@ -46,7 +46,7 @@ const ACCOUNT_EXHAUSTION_MARKERS: [&str; 13] = [
 
 /// Whether a 429 or embedded 2xx message reports a permanently exhausted
 /// account or billing state, which no retry can fix.
-fn is_permanent_quota_error(message: &str) -> bool {
+pub(crate) fn is_permanent_quota_error(message: &str) -> bool {
     let lowered = message.to_lowercase();
     // The per-minute token limit is a throttle, not an empty account, and it
     // contains the permanent `quota_exceeded` substring, so it is checked first.
@@ -56,6 +56,25 @@ fn is_permanent_quota_error(message: &str) -> bool {
     ACCOUNT_EXHAUSTION_MARKERS
         .iter()
         .any(|marker| lowered.contains(marker))
+}
+
+/// Whether the failure is one no further attempt can fix, which is what lets
+/// the agent loop stop a turn and report it instead of waiting out the retry
+/// budget. A rejected credential or permission (401, 403) stays rejected, and
+/// so does any API error whose message reports an exhausted account or billing
+/// state; the per-minute token limit excepted, since that is only a throttle.
+/// A transport failure and an undecodable body carry no such verdict.
+// The agent loop is the only caller and lands in a later ticket, so the
+// decision is exercised by this module's tests until that wiring exists.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn is_permanent_failure(error: &CallError) -> bool {
+    match error {
+        CallError::Api {
+            status: 401 | 403, ..
+        } => true,
+        CallError::Api { message, .. } => is_permanent_quota_error(message),
+        CallError::Transport(_) | CallError::Malformed(_) => false,
+    }
 }
 
 /// The longest wait a rate-limit hint may ask for.
@@ -135,18 +154,32 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << shift).min(MAX_BACKOFF_SECS))
 }
 
+/// The API statuses that report a transient failure: the endpoint timed out
+/// (408, and the 499 an edge answers with when the upstream never replied), was
+/// overloaded or misbehaved at the edge (500, 502, 503, 504, and Cloudflare's
+/// 520-524 range), or is throttling (429, handled separately because it may
+/// carry a wait hint), plus Anthropic's 529 overload signal.
+fn is_transient_api_status(status: i32) -> bool {
+    matches!(
+        status,
+        408 | 499 | 500 | 502 | 503 | 504 | 520 | 521 | 522 | 523 | 524 | 529
+    )
+}
+
 /// Whether the failure from attempt number `attempt` (1-based: the first attempt
 /// is 1) is worth another try, and how long to wait first. `None` means the
 /// failure is final -- either it is permanent or the attempts are used up.
 ///
 /// A transport error is transient by nature. An API error is transient when the
-/// endpoint timed out, is overloaded, or is rate limiting: 408, 429, 500, 502,
-/// 503, 504, Anthropic's 529, and the 2xx range (an embedded error inside an
-/// otherwise successful body). Every other status is the request's own fault,
-/// so it is not retried. A rate limit or embedded error whose message reports an
-/// exhausted account -- a missing quota, an inactive billing account, a spent
-/// package -- is permanent instead, unless the message names the per-minute
-/// token limit, which is only a throttle. A 429 message may also name its wait;
+/// endpoint timed out, is overloaded, or is rate limiting: 408, the 499 an edge
+/// reports for an unanswered upstream, 429, 500, 502, 503, 504, Cloudflare's
+/// 520-524 range, Anthropic's 529, and the 2xx range (an embedded error inside
+/// an otherwise successful body). Every other status is the request's own
+/// fault, so it is not retried. A rate limit or embedded error whose message
+/// reports an exhausted account -- a missing quota, an inactive billing
+/// account, a spent package -- is permanent instead, unless the message names
+/// the per-minute token limit, which is only a throttle. A 429 message may also
+/// name its wait;
 /// the first positive hint in the message is capped at thirty seconds and is
 /// never shorter than the base backoff.
 /// A malformed body is normally a contract bug, but the one diagnostic that
@@ -176,10 +209,7 @@ pub fn should_retry(error: &CallError, attempt: u32) -> Option<Duration> {
                 None => base,
             })
         }
-        CallError::Api {
-            status: 408 | 500 | 502 | 503 | 504 | 529,
-            ..
-        } => Some(backoff(attempt)),
+        CallError::Api { status, .. } if is_transient_api_status(*status) => Some(backoff(attempt)),
         CallError::Malformed(detail)
             if detail.starts_with("the response carried no usable content") =>
         {
@@ -216,7 +246,17 @@ mod tests {
     }
 
     /// Every API status the policy treats as transient.
-    const RETRYABLE_API_STATUSES: [i32; 9] = [200, 299, 408, 429, 500, 502, 503, 504, 529];
+    const RETRYABLE_API_STATUSES: [i32; 15] = [
+        200, 299, 408, 429, 499, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529,
+    ];
+
+    /// The proxy-timeout statuses: the 499 an edge reports when the upstream
+    /// never answered, and Cloudflare's 520-524 range.
+    const PROXY_TIMEOUT_API_STATUSES: [i32; 6] = [499, 520, 521, 522, 523, 524];
+
+    /// The timeout and overload statuses that were transient before the proxy
+    /// timeouts joined the allowlist.
+    const PREEXISTING_TRANSIENT_API_STATUSES: [i32; 6] = [408, 500, 502, 503, 504, 529];
 
     /// The exact diagnostic prefix an unusable-content response carries.
     const NO_USABLE_CONTENT: &str = "the response carried no usable content";
@@ -245,18 +285,61 @@ mod tests {
         }
     }
 
-    /// Edge-case table: the allowlist is exact. A request the provider
-    /// understood and refused, a non-2xx informational or redirect status, and
-    /// status zero are never retried, and the inclusive 2xx ends 200 and 299
-    /// are the only successful-status codes that qualify.
+    /// Core entry-point behavior: a proxy timeout answered as 499 or as one of
+    /// Cloudflare's 520-524 range is transient, so each one waits one second
+    /// before the second attempt, two seconds before the third, and gives up on
+    /// the third and final attempt, exactly like the timeout and overload
+    /// statuses that were already transient.
     #[test]
-    fn when_retrying_given_api_status_boundaries_then_matches_exact_allowlist() {
-        for status in [400, 401, 403, 404, 422, 199, 300, 0] {
-            assert!(
-                should_retry(&api(status), 1).is_none(),
-                "status {status} must not be retried"
+    fn when_retrying_given_proxy_timeout_statuses_then_returns_exact_delays() {
+        for status in PROXY_TIMEOUT_API_STATUSES
+            .into_iter()
+            .chain(PREEXISTING_TRANSIENT_API_STATUSES)
+        {
+            assert_eq!(
+                should_retry(&api(status), 1),
+                Some(Duration::from_secs(1)),
+                "status {status} must wait one second"
+            );
+            assert_eq!(
+                should_retry(&api(status), 2),
+                Some(Duration::from_secs(2)),
+                "status {status} must wait two seconds"
+            );
+            assert_eq!(
+                should_retry(&api(status), 3),
+                None,
+                "status {status} must not get a fourth attempt"
             );
         }
+    }
+
+    /// Edge-case table: the allowlist is exact. A request the provider
+    /// understood and refused, the 404 just below the new 499 timeout, the 525
+    /// handshake failure just above the new 524 range, a non-2xx informational
+    /// or redirect status, and status zero are never retried, at any attempt.
+    #[test]
+    fn when_retrying_given_non_retryable_status_boundaries_then_returns_none() {
+        for status in [400, 401, 403, 404, 422, 525, 199, 300, 0] {
+            for attempt in 1..=MAX_ATTEMPTS {
+                assert_eq!(
+                    should_retry(&api(status), attempt),
+                    None,
+                    "status {status} must not be retried on attempt {attempt}"
+                );
+            }
+        }
+
+        assert_eq!(
+            should_retry(&api(499), 1),
+            Some(Duration::from_secs(1)),
+            "the 499 timeout is retryable while its 400 neighbour is not"
+        );
+        assert_eq!(
+            should_retry(&api(524), 1),
+            Some(Duration::from_secs(1)),
+            "the 524 proxy timeout is retryable while its 525 neighbour is not"
+        );
     }
 
     /// Edge-case table: only the exact unusable-content diagnostic prefix is
@@ -896,5 +979,120 @@ mod tests {
         assert_eq!(should_retry(&api(299), 2), Some(Duration::from_secs(2)));
         assert_eq!(should_retry(&api(300), 1), None);
         assert_eq!(should_retry(&api(299), MAX_ATTEMPTS), None);
+    }
+
+    /// Contract and invariant: the permanent-failure decision the agent loop
+    /// consumes is true only for an API error that reports an authentication or
+    /// authorization rejection (401, 403) or carries an account-exhaustion
+    /// marker, and false for the per-minute token limit, every other status, a
+    /// transport failure and a malformed body.
+    #[test]
+    fn when_checking_failure_permanence_given_api_error_variants_then_matches_auth_and_quota_rules()
+    {
+        for status in [401, 403] {
+            assert!(
+                is_permanent_failure(&api(status)),
+                "status {status} must be a permanent failure"
+            );
+            assert!(
+                is_permanent_failure(&api_message(status, TOKEN_QUOTA_MARKER)),
+                "an auth rejection stays permanent whatever the message says"
+            );
+        }
+
+        for (status, message) in [
+            (400, "insufficient_quota"),
+            (429, "insufficient_quota"),
+            (200, "insufficient_quota"),
+            (500, "credit balance is too low"),
+        ] {
+            assert!(
+                is_permanent_failure(&api_message(status, message)),
+                "status {status} with message {message:?} must be a permanent failure"
+            );
+        }
+
+        for (status, message) in [
+            (400, "bad request"),
+            (404, "not found"),
+            (429, "rate limited"),
+            (500, "overloaded"),
+            (429, TOKEN_QUOTA_MARKER),
+            (200, TOKEN_QUOTA_MARKER),
+            (400, "TOKEN_QUOTA_EXCEEDED"),
+        ] {
+            assert!(
+                !is_permanent_failure(&api_message(status, message)),
+                "status {status} with message {message:?} must not be a permanent failure"
+            );
+        }
+
+        assert!(
+            !is_permanent_failure(&CallError::Transport("insufficient_quota".to_string())),
+            "a transport failure is never permanent"
+        );
+        assert!(
+            !is_permanent_failure(&malformed("insufficient_quota")),
+            "a malformed body is never permanent"
+        );
+        assert!(
+            !is_permanent_failure(&malformed(NO_USABLE_CONTENT)),
+            "an unusable-content body is never permanent"
+        );
+    }
+
+    /// Regression: the special cases that existed before the proxy-timeout
+    /// statuses joined the allowlist keep behaving exactly as before. A
+    /// transport failure and the unusable-content malformed body still wait one
+    /// second then two seconds, a rate limit still honors its capped hint, and
+    /// an exhausted account on a 429 or an embedded 2xx error is still final
+    /// while the per-minute token limit stays retryable.
+    #[test]
+    fn when_retrying_given_preexisting_special_cases_then_behaves_as_before() {
+        let transport = CallError::Transport("connection reset".to_string());
+        assert_eq!(should_retry(&transport, 1), Some(Duration::from_secs(1)));
+        assert_eq!(should_retry(&transport, 2), Some(Duration::from_secs(2)));
+        assert_eq!(should_retry(&transport, 3), None);
+
+        let unusable = malformed(NO_USABLE_CONTENT);
+        assert_eq!(should_retry(&unusable, 1), Some(Duration::from_secs(1)));
+        assert_eq!(should_retry(&unusable, 2), Some(Duration::from_secs(2)));
+        assert_eq!(should_retry(&unusable, 3), None);
+
+        assert_eq!(
+            should_retry(&api_message(429, "retry-after: 20"), 1),
+            Some(Duration::from_secs(20)),
+            "a rate-limit hint is still honored"
+        );
+        assert_eq!(
+            should_retry(&api_message(429, "retry-after: 999"), 1),
+            Some(Duration::from_secs(30)),
+            "a rate-limit hint is still capped at thirty seconds"
+        );
+        assert_eq!(
+            should_retry(&api_message(429, "no hint here"), 2),
+            Some(Duration::from_secs(2)),
+            "a hintless rate limit still uses the base wait"
+        );
+        assert_eq!(
+            should_retry(&api_message(429, "insufficient_quota"), 1),
+            None,
+            "an exhausted account on a 429 is still final"
+        );
+        assert_eq!(
+            should_retry(&api_message(200, "insufficient_quota"), 1),
+            None,
+            "an exhausted account in an embedded 2xx error is still final"
+        );
+        assert_eq!(
+            should_retry(&api_message(200, "overloaded"), 1),
+            Some(Duration::from_secs(1)),
+            "an embedded 2xx error without an exhaustion marker is still retried"
+        );
+        assert_eq!(
+            should_retry(&api_message(429, "token_quota_exceeded"), 2),
+            Some(Duration::from_secs(2)),
+            "the per-minute token limit is still retried"
+        );
     }
 }

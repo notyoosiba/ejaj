@@ -45,6 +45,8 @@ pub struct Attempt {
     pub tool_activity: Option<String>,
     /// The invocation's accumulated telemetry.
     pub telemetry: LoopTelemetry,
+    /// Whether the stop was a failure no further attempt can fix.
+    pub permanent_failure: bool,
 }
 
 impl Attempt {
@@ -55,6 +57,7 @@ impl Attempt {
             narration: None,
             tool_activity: None,
             telemetry: LoopTelemetry::default(),
+            permanent_failure: false,
         }
     }
 }
@@ -178,6 +181,7 @@ impl Session {
             narration: run.narration,
             tool_activity: run.tool_activity,
             telemetry: run.telemetry,
+            permanent_failure: run.permanent_failure,
         }
     }
 }
@@ -306,6 +310,29 @@ mod tests {
         assert!(
             !first.contains("tools.decide"),
             "the disabled first message carries no decision guidance"
+        );
+    }
+
+    /// Contract: an outcome-only attempt is never marked permanent, whether it
+    /// is built directly or converted from the outcome.
+    #[test]
+    fn when_constructing_code_attempt_given_outcome_then_defaults_to_non_permanent() {
+        let from_new = Attempt::new(Outcome::Failed(FailureKind::Api));
+        assert!(
+            !from_new.permanent_failure,
+            "Attempt::new defaults to a non-permanent failure"
+        );
+
+        let from_conversion = Attempt::from(Outcome::Complete);
+        assert!(
+            !from_conversion.permanent_failure,
+            "From<Outcome> defaults to a non-permanent attempt"
+        );
+
+        let into_attempt: Attempt = Outcome::TurnEnd.into();
+        assert!(
+            !into_attempt.permanent_failure,
+            "Into<Attempt> defaults to a non-permanent attempt"
         );
     }
 }

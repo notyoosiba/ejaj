@@ -301,6 +301,8 @@ struct TrajectorySnapshot<'a> {
     attempt: Option<u32>,
     steps_taken: usize,
     exit_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_detail: Option<&'a str>,
     messages: &'a [Message],
     telemetry: &'a LoopTelemetry,
 }
@@ -488,7 +490,7 @@ fn run_agent_loop_in(
     let mut ignored_narration = None;
     let mut telemetry = LoopTelemetry::default();
     let clock = crate::timing::MonotonicClock::new();
-    run_agent_loop_capturing(
+    let (stop, _failure) = run_agent_loop_capturing(
         messages,
         config,
         phase,
@@ -498,7 +500,8 @@ fn run_agent_loop_in(
         &mut ignored_narration,
         &mut telemetry,
         &clock,
-    )
+    );
+    stop
 }
 
 /// One finished agent loop plus the last assistant narration it printed.
@@ -515,6 +518,11 @@ pub(crate) struct AgentAttempt {
     pub tool_activity: Option<String>,
     /// The invocation's accumulated telemetry.
     pub telemetry: LoopTelemetry,
+    /// The failure text the trajectory records, when the stop was a failure.
+    pub failure_detail: Option<String>,
+    /// Whether the retry policy judged the failure one no further attempt can
+    /// fix.
+    pub permanent_failure: bool,
 }
 
 /// Run one loop and keep the last assistant narration it saw.
@@ -552,7 +560,7 @@ pub(crate) fn run_agent_loop_attempt_in(
     let mut narration = None;
     let mut telemetry = LoopTelemetry::default();
     let clock = crate::timing::MonotonicClock::new();
-    let stop = run_agent_loop_capturing(
+    let (stop, failure) = run_agent_loop_capturing(
         messages,
         config,
         phase,
@@ -569,6 +577,8 @@ pub(crate) fn run_agent_loop_attempt_in(
         narration,
         tool_activity,
         telemetry,
+        failure_detail: failure.detail,
+        permanent_failure: failure.permanent,
     }
 }
 
@@ -1042,9 +1052,9 @@ fn run_agent_loop_capturing(
     last_narration: &mut Option<String>,
     telemetry: &mut LoopTelemetry,
     clock: &dyn Clock,
-) -> Stop {
+) -> (Stop, LoopFailure) {
     let started = clock.now();
-    let (stop, steps_taken) = run_agent_loop_inner(
+    let (stop, steps_taken, failure) = run_agent_loop_inner(
         messages,
         config,
         phase,
@@ -1061,13 +1071,14 @@ fn run_agent_loop_capturing(
         phase,
         steps_taken,
         &stop,
+        failure.detail.as_deref(),
         messages,
         telemetry,
     ) {
         let _ =
             status::shared().stderr_log(&format!("[WARN] could not persist trajectory: {error}"));
     }
-    stop
+    (stop, failure)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1080,7 +1091,7 @@ fn run_agent_loop_inner(
     mut contributions: Option<&mut crate::timing::QueueContributions>,
     last_narration: &mut Option<String>,
     telemetry: &mut LoopTelemetry,
-) -> (Stop, usize) {
+) -> (Stop, usize, LoopFailure) {
     // Drawn before every blocking operation below and erased before every
     // write; Drop covers the error returns and the final break. The size shown
     // comes from the request about to be sent.
@@ -1120,7 +1131,10 @@ fn run_agent_loop_inner(
         let mut prepared =
             match prepare_for_send(messages, config, phase, provider.as_ref(), telemetry) {
                 Ok(prepared) => prepared,
-                Err(detail) => return (context_guard_stop(&detail), step_idx),
+                Err(detail) => {
+                    let (stop, failure) = context_guard_stop(&detail);
+                    return (stop, step_idx, failure);
+                }
             };
         // The role, model, input rate and canonical phase label named on every
         // report and status line for this turn. Config resolves all of them
@@ -1181,15 +1195,25 @@ fn run_agent_loop_inner(
                         ) {
                             Ok(assistant) => assistant,
                             Err(retry_error) => {
-                                return (report_call_error(&mut status, retry_error), step);
+                                let (stop, failure) = report_call_error(&mut status, retry_error);
+                                return (stop, step, failure);
                             }
                         }
                     }
-                    Ok(None) => return (report_call_error(&mut status, error), step),
-                    Err(detail) => return (context_guard_stop(&detail), step),
+                    Ok(None) => {
+                        let (stop, failure) = report_call_error(&mut status, error);
+                        return (stop, step, failure);
+                    }
+                    Err(detail) => {
+                        let (stop, failure) = context_guard_stop(&detail);
+                        return (stop, step, failure);
+                    }
                 }
             }
-            Err(error) => return (report_call_error(&mut status, error), step),
+            Err(error) => {
+                let (stop, failure) = report_call_error(&mut status, error);
+                return (stop, step, failure);
+            }
         };
 
         // Whether this reply is the model speaking to the user or, in the
@@ -1246,7 +1270,11 @@ fn run_agent_loop_inner(
             telemetry.repeated_tool_aborts = telemetry.repeated_tool_aborts.saturating_add(1);
             telemetry.repeated_turn_aborted = true;
             let _ = status::shared().stderr_log(REPEATED_TOOL_CALL_ABORT_WARNING);
-            return (Stop::Failed(FailureKind::StepLimit), step);
+            return (
+                Stop::Failed(FailureKind::StepLimit),
+                step,
+                LoopFailure::none(),
+            );
         }
         messages.push(assistant);
         // Where that message landed. Its tool results are appended after it, so
@@ -1264,7 +1292,7 @@ fn run_agent_loop_inner(
                 &mut consecutive_continuations,
                 telemetry,
             ) {
-                return (stop, step);
+                return (stop, step, LoopFailure::none());
             }
             continue;
         }
@@ -1295,7 +1323,7 @@ fn run_agent_loop_inner(
             annotate_last_tool_result(messages, assistant_index, &tool_turn_signature(&tool_calls));
         }
         if let CallOutcome::Stop(stop) = outcome {
-            return (stop, step);
+            return (stop, step, LoopFailure::none());
         }
 
         if waiting {
@@ -1305,13 +1333,17 @@ fn run_agent_loop_inner(
             telemetry.plan_turns_suspended_for_user_answers = telemetry
                 .plan_turns_suspended_for_user_answers
                 .saturating_add(1);
-            return (Stop::TurnEnd, step);
+            return (Stop::TurnEnd, step, LoopFailure::none());
         }
         ran_tool_in_invocation = true;
     }
 
     let _ = status::shared().stderr_log("[WARN] step limit reached; the task may be incomplete");
-    (Stop::Failed(FailureKind::StepLimit), MAX_STEPS)
+    (
+        Stop::Failed(FailureKind::StepLimit),
+        MAX_STEPS,
+        LoopFailure::none(),
+    )
 }
 
 /// The phase-appropriate continuation prompt appended when a control-tool phase
@@ -1461,6 +1493,7 @@ fn save_trajectory(
     phase: Phase,
     steps_taken: usize,
     stop: &Stop,
+    failure_detail: Option<&str>,
     messages: &[Message],
     telemetry: &LoopTelemetry,
 ) -> Result<(), String> {
@@ -1491,6 +1524,7 @@ fn save_trajectory(
         attempt: invocation.attempt,
         steps_taken,
         exit_status: stop.exit_status_label(),
+        failure_detail,
         messages,
         telemetry,
     };
@@ -1524,25 +1558,68 @@ fn save_trajectory(
     Err("could not create a unique trajectory file after 10000 attempts".to_string())
 }
 
+/// The failure text and permanence verdict one stopped pass carries.
+///
+/// `detail` is the same text the stderr diagnostic names after its [ERROR]
+/// marker, so the saved trajectory cannot drift from what the user saw.
+/// `permanent` mirrors the retry policy's verdict, letting the queue tell a
+/// failure another attempt may fix from one it cannot.
+struct LoopFailure {
+    detail: Option<String>,
+    permanent: bool,
+}
+
+impl LoopFailure {
+    /// A stop that is not a failure: no detail to save and nothing permanent.
+    fn none() -> LoopFailure {
+        LoopFailure {
+            detail: None,
+            permanent: false,
+        }
+    }
+}
+
 /// Erase the status line, print the failure exactly as it was before the
 /// provider seam landed, and name the label the caller will summarise with.
 /// Both the send failure and the decode failure go through here, so every
 /// `CallError` maps to one stderr diagnostic -- routed through the coordinator
 /// as a log, on the stream it always used -- and one [`FailureKind`].
-fn report_call_error(status: &mut status::Status, error: CallError) -> Stop {
+///
+/// The returned detail is the diagnostic text after its [ERROR] marker, and
+/// the permanence verdict is the retry policy's answer for the original error.
+fn report_call_error(status: &mut status::Status, error: CallError) -> (Stop, LoopFailure) {
     status.clear();
+    let permanent = crate::retry::is_permanent_failure(&error);
     match error {
         CallError::Transport(message) => {
             let _ = status::shared().stderr_log(&format!("[ERROR] {}", message));
-            Stop::Failed(FailureKind::Transport)
+            (
+                Stop::Failed(FailureKind::Transport),
+                LoopFailure {
+                    detail: Some(message),
+                    permanent,
+                },
+            )
         }
         CallError::Api { status, message } => {
             let _ = status::shared().stderr_log(&format!("[ERROR] {} {}", status, message));
-            Stop::Failed(FailureKind::Api)
+            (
+                Stop::Failed(FailureKind::Api),
+                LoopFailure {
+                    detail: Some(format!("{} {}", status, message)),
+                    permanent,
+                },
+            )
         }
         CallError::Malformed(detail) => {
             let _ = status::shared().stderr_log(&format!("[ERROR] Malformed response: {}", detail));
-            Stop::Failed(FailureKind::Malformed)
+            (
+                Stop::Failed(FailureKind::Malformed),
+                LoopFailure {
+                    detail: Some(format!("Malformed response: {}", detail)),
+                    permanent,
+                },
+            )
         }
     }
 }
@@ -2776,12 +2853,18 @@ fn replacement_history(
 }
 
 /// Report a context-guard stop on the shared error stream and hand back the
-/// stop the caller returns.
-fn context_guard_stop(detail: &str) -> Stop {
+/// stop the caller returns with the guard's own detail to save.
+fn context_guard_stop(detail: &str) -> (Stop, LoopFailure) {
     let _ = status::shared().stderr_log(&format!(
         "[ERROR] the context guard stopped the pass: {detail}"
     ));
-    Stop::Failed(FailureKind::ContextGuard)
+    (
+        Stop::Failed(FailureKind::ContextGuard),
+        LoopFailure {
+            detail: Some(detail.to_string()),
+            permanent: false,
+        },
+    )
 }
 
 /// The encoded size of one outgoing body, the measure the context guard uses.
@@ -11205,6 +11288,377 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A fresh temp root and its .ejaj session directory for one test that
+    /// observes a saved trajectory through the public loop seam.
+    fn trajectory_session(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "ejaj-failure-detail-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let session_dir = root.join(".ejaj").join(label);
+        (root, session_dir)
+    }
+
+    /// The one trajectory this session saved, decoded as JSON exactly as a
+    /// later consumer would read it.
+    fn saved_trajectory(session_dir: &Path, file_name: &str) -> serde_json::Value {
+        let path = session_dir.join(TRAJECTORY_DIRECTORY).join(file_name);
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+        serde_json::from_slice(&bytes).expect("the saved trajectory is valid JSON")
+    }
+
+    /// Core entry-point behavior: a provider-call failure saves the exact
+    /// diagnostic text after its [ERROR] marker, and a rejected credential
+    /// marks the attempt permanent.
+    #[test]
+    fn when_running_loop_given_api_failure_then_saves_failure_detail_in_trajectory() {
+        let (root, session_dir) = trajectory_session("api-failure");
+        let script = Script::with_errors(vec![CallError::Api {
+            status: 401,
+            message: "unauthorized".to_string(),
+        }]);
+        let settings = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &settings,
+            Phase::Code,
+            Source::None,
+            InvocationContext::new(&root, &session_dir),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::Failed(FailureKind::Api)));
+        assert_eq!(attempt.failure_detail.as_deref(), Some("401 unauthorized"));
+        assert!(
+            attempt.permanent_failure,
+            "a 401 rejection cannot be fixed by another attempt"
+        );
+
+        let trajectory = saved_trajectory(&session_dir, "code.traj.json");
+        assert_eq!(trajectory["failure_detail"], "401 unauthorized");
+        assert_eq!(trajectory["phase"], "code");
+        assert_eq!(trajectory["exit_status"], "API error");
+        assert!(trajectory["messages"].is_array());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: a transport failure saves the provider's raw message,
+    /// a malformed response saves its prefixed detail form, and neither is a
+    /// permanent failure.
+    #[test]
+    fn when_running_loop_given_transport_and_malformed_failures_then_saves_each_detail_form() {
+        let cases = vec![
+            (
+                "transport",
+                Script::with_errors(vec![
+                    CallError::Transport("connection reset".to_string()),
+                    CallError::Transport("connection reset".to_string()),
+                    CallError::Transport("connection reset".to_string()),
+                ]),
+                FailureKind::Transport,
+                "transport error",
+                "connection reset",
+            ),
+            (
+                "malformed",
+                Script::with_errors(vec![CallError::Malformed("invalid JSON".to_string())]),
+                FailureKind::Malformed,
+                "malformed response",
+                "Malformed response: invalid JSON",
+            ),
+        ];
+
+        for (label, script, kind, exit_status, expected_detail) in cases {
+            let (root, session_dir) = trajectory_session(label);
+            let settings = config(script.clone());
+            let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
+
+            let attempt = run_agent_loop_attempt_in(
+                &mut messages,
+                &settings,
+                Phase::Code,
+                Source::None,
+                InvocationContext::new(&root, &session_dir),
+                None,
+            );
+
+            assert!(
+                matches!(attempt.stop, Stop::Failed(actual) if actual == kind),
+                "{label}: the stop keeps its failure kind"
+            );
+            assert_eq!(
+                attempt.failure_detail.as_deref(),
+                Some(expected_detail),
+                "{label}: the attempt carries the saved detail"
+            );
+            assert!(
+                !attempt.permanent_failure,
+                "{label}: neither failure is permanent"
+            );
+
+            let trajectory = saved_trajectory(&session_dir, "code.traj.json");
+            assert_eq!(
+                trajectory["failure_detail"], expected_detail,
+                "{label}: the trajectory saves the exact detail"
+            );
+            assert_eq!(trajectory["exit_status"], exit_status);
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Core entry-point behavior: a context-guard stop saves the guard's own
+    /// detail without the stderr diagnostic's context-guard prefix, and the
+    /// stop is not permanent.
+    #[test]
+    fn when_running_loop_given_guard_stopped_pass_then_saves_guard_detail_without_prefix() {
+        let (root, session_dir) = trajectory_session("context-guard");
+        let script = Script::new(Vec::new());
+        let settings = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
+        messages.push(call_group(&["call-dup", "call-dup"]));
+        messages.push(Message::tool("call-dup", "first result"));
+        messages.push(Message::tool("call-dup", "second result"));
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &settings,
+            Phase::Code,
+            Source::None,
+            InvocationContext::new(&root, &session_dir),
+            None,
+        );
+
+        assert!(matches!(
+            attempt.stop,
+            Stop::Failed(FailureKind::ContextGuard)
+        ));
+        assert_eq!(
+            attempt.failure_detail.as_deref(),
+            Some("the transcript carries a duplicate tool call id: call-dup")
+        );
+        assert!(
+            !attempt.permanent_failure,
+            "a refused transcript is not a permanent provider failure"
+        );
+
+        let trajectory = saved_trajectory(&session_dir, "code.traj.json");
+        assert_eq!(
+            trajectory["failure_detail"],
+            "the transcript carries a duplicate tool call id: call-dup"
+        );
+        assert_eq!(trajectory["exit_status"], "context guard reached");
+        assert_eq!(
+            script.requests(),
+            0,
+            "the guard stops before any request is sent"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: a completed pass, an ordinary turn end and a step-limit
+    /// stop all lack the failure_detail key entirely -- never a null -- while
+    /// every pre-existing trajectory field keeps its value.
+    #[test]
+    fn when_running_loop_given_complete_turn_end_or_step_limit_then_omits_failure_detail_key() {
+        let mut step_bodies = Vec::new();
+        for turn in 0..MAX_STEPS {
+            step_bodies.push(reply_numbered(
+                turn * 10,
+                Some("working"),
+                &[("execute_script", format!(r#"{{"code":"return {turn};"}}"#))],
+            ));
+        }
+        let cases = vec![
+            (
+                "complete",
+                vec![reply(None, &[("task_complete", "{}".to_string())])],
+                "complete",
+                1usize,
+            ),
+            (
+                "turn-end",
+                vec![reply(Some("done"), &[])],
+                "turn_end",
+                1usize,
+            ),
+            ("step-limit", step_bodies, "step limit reached", MAX_STEPS),
+        ];
+
+        for (label, bodies, expected_exit, expected_steps) in cases {
+            let (root, session_dir) = trajectory_session(label);
+            let script = Script::new(bodies);
+            let settings = config(script.clone());
+            let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
+
+            let attempt = run_agent_loop_attempt_in(
+                &mut messages,
+                &settings,
+                Phase::Code,
+                Source::None,
+                InvocationContext::new(&root, &session_dir),
+                None,
+            );
+
+            assert!(
+                attempt.failure_detail.is_none(),
+                "{label}: a non-failure stop carries no detail"
+            );
+            assert!(
+                !attempt.permanent_failure,
+                "{label}: a non-failure stop is never permanent"
+            );
+
+            let trajectory = saved_trajectory(&session_dir, "code.traj.json");
+            assert!(
+                trajectory.get("failure_detail").is_none(),
+                "{label}: the key is absent, not null: {trajectory}"
+            );
+            assert_ne!(
+                trajectory.get("failure_detail"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(trajectory["phase"], "code");
+            assert_eq!(trajectory["role"], "mid");
+            assert_eq!(trajectory["model"], "test-model");
+            assert_eq!(trajectory["steps_taken"], expected_steps);
+            assert_eq!(trajectory["exit_status"], expected_exit);
+            assert!(trajectory["messages"].is_array());
+            assert!(trajectory["telemetry"].is_object());
+            assert!(trajectory.get("ticket_id").is_none());
+            assert!(trajectory.get("attempt").is_none());
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Contract and invariant table: only a rejected credential or an
+    /// exhausted account is permanent; every transient, transport, malformed,
+    /// step-limit, guard and ordinary stop stays non-permanent.
+    #[test]
+    fn when_running_loop_given_api_failure_variants_then_marks_attempt_permanent() {
+        let api = |status: i32, message: &str| CallError::Api {
+            status,
+            message: message.to_string(),
+        };
+        let transport = |message: &str| CallError::Transport(message.to_string());
+        let ordinary = || vec![Message::system("sys"), Message::user("work the ticket")];
+
+        let mut step_bodies = Vec::new();
+        for turn in 0..MAX_STEPS {
+            step_bodies.push(reply_numbered(
+                turn * 10,
+                Some("working"),
+                &[("execute_script", format!(r#"{{"code":"return {turn};"}}"#))],
+            ));
+        }
+        let mut guard_messages = ordinary();
+        guard_messages.push(call_group(&["call-dup", "call-dup"]));
+        guard_messages.push(Message::tool("call-dup", "first result"));
+        guard_messages.push(Message::tool("call-dup", "second result"));
+
+        let cases: Vec<(&str, Arc<Script>, Vec<Message>, bool)> = vec![
+            (
+                "401 unauthorized",
+                Script::with_errors(vec![api(401, "unauthorized")]),
+                ordinary(),
+                true,
+            ),
+            (
+                "403 forbidden",
+                Script::with_errors(vec![api(403, "forbidden")]),
+                ordinary(),
+                true,
+            ),
+            (
+                "insufficient quota",
+                Script::with_errors(vec![api(429, "insufficient_quota")]),
+                ordinary(),
+                true,
+            ),
+            (
+                "per-minute token quota",
+                Script::with_errors(vec![
+                    api(429, "token_quota_exceeded"),
+                    api(429, "token_quota_exceeded"),
+                    api(429, "token_quota_exceeded"),
+                ]),
+                ordinary(),
+                false,
+            ),
+            (
+                "transient budget exhausted",
+                Script::with_errors(vec![
+                    api(503, "overloaded"),
+                    api(503, "overloaded"),
+                    api(503, "overloaded"),
+                ]),
+                ordinary(),
+                false,
+            ),
+            (
+                "transport budget exhausted",
+                Script::with_errors(vec![
+                    transport("connection reset"),
+                    transport("connection reset"),
+                    transport("connection reset"),
+                ]),
+                ordinary(),
+                false,
+            ),
+            (
+                "malformed response",
+                Script::with_errors(vec![CallError::Malformed("invalid JSON".to_string())]),
+                ordinary(),
+                false,
+            ),
+            ("step limit", Script::new(step_bodies), ordinary(), false),
+            (
+                "context guard",
+                Script::new(Vec::new()),
+                guard_messages,
+                false,
+            ),
+            (
+                "complete",
+                Script::new(vec![reply(None, &[("task_complete", "{}".to_string())])]),
+                ordinary(),
+                false,
+            ),
+            (
+                "turn end",
+                Script::new(vec![reply(Some("done"), &[])]),
+                ordinary(),
+                false,
+            ),
+        ];
+
+        for (label, script, mut messages, expected) in cases {
+            let settings = config(script.clone());
+            let attempt = run_agent_loop_attempt_in(
+                &mut messages,
+                &settings,
+                Phase::Code,
+                Source::None,
+                InvocationContext::default(),
+                None,
+            );
+            assert_eq!(
+                attempt.permanent_failure, expected,
+                "{label}: permanent_failure must be {expected}"
+            );
+        }
+    }
+
     /// One assistant tool call for the activity-trail tests.
     fn activity_call(id: &str, name: &str, arguments: &str) -> ToolCall {
         ToolCall {
@@ -12775,7 +13229,7 @@ mod tests {
             let mut narration = None;
             let mut telemetry = LoopTelemetry::default();
             let clock = FixedClock::new(times);
-            let stop = run_agent_loop_capturing(
+            let (stop, _failure) = run_agent_loop_capturing(
                 &mut messages,
                 &config,
                 Phase::Code,
