@@ -551,8 +551,13 @@ fn install_tools<'js>(
         "diff",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'_>| -> rquickjs::Result<String> {
-                host_diff(&diff_root).map_err(|e| Exception::throw_message(&ctx, &e))
+            move |ctx: Ctx<'_>, path: Opt<Option<String>>| -> rquickjs::Result<String> {
+                let path = path.0.flatten();
+                match path {
+                    None => host_diff(&diff_root),
+                    Some(path) => host_diff_scoped(&diff_root, Some(&path)),
+                }
+                .map_err(|e| Exception::throw_message(&ctx, &e))
             },
         )?,
     )?;
@@ -1703,8 +1708,18 @@ const WHOLE_TREE_PATHSPEC: &str = ".";
 /// command runs with `GIT_OPTIONAL_LOCKS=0`, so even the index is left exactly
 /// as it was -- and nothing is staged, stashed or written.
 pub fn host_diff(root: &Path) -> Result<String, String> {
-    let mut text = tracked_diff(root)?;
-    for path in untracked_paths(root)? {
+    host_diff_scoped(root, None)
+}
+
+/// `tools.diff(path?)`: the change set of one file or directory prefix when a
+/// path is given, and the whole repository change set when it is not.
+pub fn host_diff_scoped(root: &Path, path: Option<&str>) -> Result<String, String> {
+    let pathspec = match path {
+        Some(raw_path) => Some(validate_scoped_diff_path(root, raw_path)?),
+        None => None,
+    };
+    let mut text = tracked_diff(root, pathspec.as_deref())?;
+    for path in untracked_paths(root, pathspec.as_deref())? {
         if is_run_artifact(&path) {
             continue;
         }
@@ -1713,10 +1728,44 @@ pub fn host_diff(root: &Path) -> Result<String, String> {
     Ok(text)
 }
 
+/// Repository-root directories a scoped diff may never name: the version
+/// control store, the build output, and the run artifacts. Only an exact first
+/// component is forbidden, so ordinary siblings that merely share a name
+/// prefix still scope normally.
+const FORBIDDEN_DIFF_ROOTS: [&str; 3] = [".git", "target", RUN_ARTIFACT_DIR];
+
+/// Validate a `tools.diff(path)` argument through `resolve_confined_path` and
+/// return it as a normalized repository-relative pathspec: `./` components are
+/// dropped and the components are joined with `/`.
+///
+/// A path whose first normalized component is a forbidden root directory is
+/// rejected here, before any git subprocess runs, and the diff prefix names the
+/// rejected path. Artifact access never widens this: `tools.diff` always
+/// excludes the run artifacts.
+fn validate_scoped_diff_path(root: &Path, raw_path: &str) -> Result<String, String> {
+    resolve_confined_path(root, raw_path).map_err(|e| format!("tools.diff: {e}"))?;
+
+    let normalized: Vec<String> = Path::new(raw_path)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if let Some(first) = normalized.first()
+        && FORBIDDEN_DIFF_ROOTS.contains(&first.as_str())
+    {
+        return Err(format!(
+            "tools.diff: path `{raw_path}` is inside the forbidden `{first}` directory"
+        ));
+    }
+    Ok(normalized.join("/"))
+}
+
 /// Every tracked change -- staged and unstaged -- as one unified diff against
 /// `HEAD`. A repository with no commit yet has no `HEAD` to compare with, so
 /// the staged and the unstaged halves are asked for separately instead.
-fn tracked_diff(root: &Path) -> Result<String, String> {
+fn tracked_diff(root: &Path, pathspec: Option<&str>) -> Result<String, String> {
     let has_head = git_read(root)
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .output()
@@ -1725,48 +1774,37 @@ fn tracked_diff(root: &Path) -> Result<String, String> {
         .success();
 
     if has_head {
-        return git_stdout(
-            root,
-            &[
-                "diff",
-                "HEAD",
-                "--no-color",
-                "--no-ext-diff",
-                "--",
-                RUN_ARTIFACT_PATHSPEC,
-            ],
-        );
+        return git_stdout(root, &diff_args(&["diff", "HEAD"], pathspec));
     }
 
-    let mut text = git_stdout(
-        root,
-        &[
-            "diff",
-            "--cached",
-            "--no-color",
-            "--no-ext-diff",
-            "--",
-            RUN_ARTIFACT_PATHSPEC,
-        ],
-    )?;
-    text.push_str(&git_stdout(
-        root,
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--",
-            RUN_ARTIFACT_PATHSPEC,
-        ],
-    )?);
+    let mut text = git_stdout(root, &diff_args(&["diff", "--cached"], pathspec))?;
+    text.push_str(&git_stdout(root, &diff_args(&["diff"], pathspec))?);
     Ok(text)
+}
+
+/// One `git diff` argument list: the command prefix, the caller's optional
+/// pathspec, and the run-artifact exclusion that always applies.
+fn diff_args<'a>(prefix: &[&'a str], pathspec: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(prefix.len() + 5);
+    args.extend_from_slice(prefix);
+    args.extend_from_slice(&["--no-color", "--no-ext-diff", "--"]);
+    if let Some(pathspec) = pathspec {
+        args.push(pathspec);
+    }
+    args.push(RUN_ARTIFACT_PATHSPEC);
+    args
 }
 
 /// Every untracked file that is not ignored, as `git ls-files --others
 /// --exclude-standard` reports it. The list is read NUL-separated so a path
 /// with a space or a non-ASCII character survives verbatim.
-fn untracked_paths(root: &Path) -> Result<Vec<String>, String> {
-    let stdout = git_stdout(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+fn untracked_paths(root: &Path, pathspec: Option<&str>) -> Result<Vec<String>, String> {
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+    if let Some(pathspec) = pathspec {
+        args.push("--");
+        args.push(pathspec);
+    }
+    let stdout = git_stdout(root, &args)?;
     Ok(stdout
         .split('\0')
         .filter(|path| !path.is_empty())
@@ -2042,6 +2080,552 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// A single-file ask returns the staged and the unstaged half of that file
+    /// only -- and, when the file is untracked, its new-file rendering -- with
+    /// no other path's name or hunk alongside it.
+    #[test]
+    fn when_diff_given_single_file_path_then_returns_only_that_files_changes() {
+        let dir = scratch_dir("diff-scoped-file");
+        init_git_repo(&dir);
+        fs::write(dir.join("alpha.txt"), "alpha\n").unwrap();
+        fs::write(dir.join("beta.txt"), "beta\n").unwrap();
+        fs::write(dir.join("other.txt"), "other\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        // A staged and then a further unstaged change to one file.
+        fs::write(dir.join("alpha.txt"), "alpha\nstaged line\n").unwrap();
+        run_git(&dir, &["add", "alpha.txt"]);
+        fs::write(dir.join("alpha.txt"), "alpha\nstaged line\nunstaged line\n").unwrap();
+        // A staged change to another tracked file.
+        fs::write(dir.join("beta.txt"), "beta\nbeta staged\n").unwrap();
+        run_git(&dir, &["add", "beta.txt"]);
+        // A change to a third tracked file.
+        fs::write(dir.join("other.txt"), "other\nother changed\n").unwrap();
+        // An untracked file.
+        fs::write(dir.join("fresh.txt"), "fresh content\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let alpha = engine
+            .run("return tools.diff('alpha.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(alpha.contains("alpha.txt"), "{alpha}");
+        assert!(alpha.contains("+staged line"), "{alpha}");
+        assert!(alpha.contains("+unstaged line"), "{alpha}");
+        assert!(!alpha.contains("beta.txt"), "{alpha}");
+        assert!(!alpha.contains("other.txt"), "{alpha}");
+        assert!(!alpha.contains("fresh.txt"), "{alpha}");
+
+        let beta = engine
+            .run("return tools.diff(\"beta.txt\");", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(beta.contains("+beta staged"), "{beta}");
+        assert!(!beta.contains("alpha.txt"), "{beta}");
+
+        let fresh = engine
+            .run("return tools.diff('fresh.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(
+            fresh.contains("new file mode") || fresh.contains("--- /dev/null"),
+            "{fresh}"
+        );
+        assert!(fresh.contains("+++ b/fresh.txt"), "{fresh}");
+        assert!(fresh.contains("+fresh content"), "{fresh}");
+        assert!(!fresh.contains("alpha.txt"), "{fresh}");
+        assert!(!fresh.contains("beta.txt"), "{fresh}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The zero-argument form and an explicitly undefined argument are the same
+    /// call: both stay byte-identical to the unscoped host function.
+    #[test]
+    fn when_diff_given_no_or_undefined_argument_then_matches_unscoped_output() {
+        let dir = scratch_dir("diff-unscoped-regression");
+        init_git_repo(&dir);
+        fs::write(dir.join("tracked.txt"), "before\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(dir.join("tracked.txt"), "before\nafter\n").unwrap();
+        fs::write(dir.join("untracked.txt"), "new content\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+        let no_argument = engine
+            .run("return tools.diff();", &caps)
+            .expect("tools.diff should succeed");
+        let undefined_argument = engine
+            .run("return tools.diff(undefined);", &caps)
+            .expect("tools.diff should succeed");
+        let unscoped = host_diff(&dir).expect("host_diff should succeed");
+
+        assert_eq!(no_argument, undefined_argument);
+        assert_eq!(no_argument, unscoped);
+        assert!(no_argument.contains("+after"), "{no_argument}");
+        assert!(no_argument.contains("+new content"), "{no_argument}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A directory prefix scopes the change set to everything under it, a
+    /// `./`-prefixed file path names just that file, and a clean or
+    /// non-matching path yields an empty change set rather than an error.
+    #[test]
+    fn when_diff_given_directory_or_dot_slash_prefix_then_returns_only_scoped_changes() {
+        let dir = scratch_dir("diff-scoped-prefix");
+        init_git_repo(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("src/a.txt"), "a\n").unwrap();
+        fs::write(dir.join("src/b.txt"), "b\n").unwrap();
+        fs::write(dir.join("docs/c.txt"), "c\n").unwrap();
+        fs::write(dir.join("clean.txt"), "clean\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(dir.join("src/a.txt"), "a\na changed\n").unwrap();
+        fs::write(dir.join("src/b.txt"), "b\nb changed\n").unwrap();
+        fs::write(dir.join("docs/c.txt"), "c\nc changed\n").unwrap();
+        fs::write(dir.join("src/untracked.txt"), "src untracked\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let by_directory = engine
+            .run("return tools.diff('src');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(by_directory.contains("src/a.txt"), "{by_directory}");
+        assert!(by_directory.contains("+a changed"), "{by_directory}");
+        assert!(by_directory.contains("src/b.txt"), "{by_directory}");
+        assert!(by_directory.contains("+b changed"), "{by_directory}");
+        assert!(by_directory.contains("src/untracked.txt"), "{by_directory}");
+        assert!(by_directory.contains("+src untracked"), "{by_directory}");
+        assert!(!by_directory.contains("docs/c.txt"), "{by_directory}");
+        assert!(!by_directory.contains("clean.txt"), "{by_directory}");
+
+        let by_dot_slash_file = engine
+            .run("return tools.diff('./src/a.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(
+            by_dot_slash_file.contains("src/a.txt"),
+            "{by_dot_slash_file}"
+        );
+        assert!(
+            by_dot_slash_file.contains("+a changed"),
+            "{by_dot_slash_file}"
+        );
+        assert!(
+            !by_dot_slash_file.contains("src/b.txt"),
+            "{by_dot_slash_file}"
+        );
+        assert!(
+            !by_dot_slash_file.contains("docs/c.txt"),
+            "{by_dot_slash_file}"
+        );
+
+        let clean = engine
+            .run("return tools.diff('clean.txt');", &caps)
+            .expect("a clean path is not an error");
+        assert_eq!(clean, "");
+
+        let non_matching = engine
+            .run("return tools.diff('does-not-exist.txt');", &caps)
+            .expect("a non-matching path is not an error");
+        assert_eq!(non_matching, "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Scoped reads are stable and read-only: repeating one returns the same
+    /// bytes and leaves the working tree, the index and the status untouched.
+    #[test]
+    fn when_diff_given_repeated_scoped_calls_then_returns_identical_output_and_leaves_repository_untouched()
+     {
+        let dir = scratch_dir("diff-scoped-read-only");
+        init_git_repo(&dir);
+        fs::write(dir.join("changed.txt"), "before\n").unwrap();
+        fs::write(dir.join("staged.txt"), "before\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(dir.join("changed.txt"), "before\nafter\n").unwrap();
+        fs::write(dir.join("staged.txt"), "staged change\n").unwrap();
+        run_git(&dir, &["add", "staged.txt"]);
+
+        let before_state = repo_state(&dir);
+        let before_index = fs::read(dir.join(".git/index")).unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+        let first = engine
+            .run("return tools.diff('changed.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        let second = engine
+            .run("return tools.diff('changed.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+
+        assert_eq!(first, second);
+        assert!(first.contains("+after"), "{first}");
+        assert!(!first.contains("staged.txt"), "{first}");
+        assert_eq!(
+            repo_state(&dir),
+            before_state,
+            "the scoped diff modified the repository status"
+        );
+        assert_eq!(
+            fs::read(dir.join(".git/index")).unwrap(),
+            before_index,
+            "the scoped diff rewrote the index"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("changed.txt")).unwrap(),
+            "before\nafter\n",
+            "the scoped diff rewrote a working-tree file"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Before the first commit there is no `HEAD`: the staged half, the
+    /// unstaged half and the untracked rendering are each carried for a scoped
+    /// path, and the unscoped form carries the same content.
+    #[test]
+    fn when_diff_given_no_commit_yet_then_scoped_covers_staged_unstaged_and_untracked() {
+        let dir = scratch_dir("diff-scoped-no-head");
+        init_git_repo(&dir);
+        fs::write(dir.join("staged.txt"), "staged content\n").unwrap();
+        run_git(&dir, &["add", "staged.txt"]);
+        fs::write(dir.join("both.txt"), "base\n").unwrap();
+        run_git(&dir, &["add", "both.txt"]);
+        fs::write(dir.join("both.txt"), "base\nunstaged line\n").unwrap();
+        fs::write(dir.join("untracked.txt"), "untracked content\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let staged = engine
+            .run("return tools.diff('staged.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(staged.contains("staged.txt"), "{staged}");
+        assert!(staged.contains("+staged content"), "{staged}");
+        assert!(!staged.contains("untracked.txt"), "{staged}");
+
+        let both = engine
+            .run("return tools.diff('both.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(both.contains("+base"), "{both}");
+        assert!(both.contains("+unstaged line"), "{both}");
+        assert!(!both.contains("staged.txt"), "{both}");
+        assert!(!both.contains("untracked.txt"), "{both}");
+
+        let untracked = engine
+            .run("return tools.diff('untracked.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(untracked.contains("+++ b/untracked.txt"), "{untracked}");
+        assert!(untracked.contains("+untracked content"), "{untracked}");
+        assert!(!untracked.contains("staged.txt"), "{untracked}");
+
+        let all = engine
+            .run("return tools.diff();", &caps)
+            .expect("tools.diff should succeed");
+        assert!(all.contains("+staged content"), "{all}");
+        assert!(all.contains("+base"), "{all}");
+        assert!(all.contains("+unstaged line"), "{all}");
+        assert!(all.contains("+untracked content"), "{all}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A scoped call outside a repository fails with the standard script-error
+    /// wrapper, a `tools.diff:` prefix and the failed git operation named --
+    /// never a panic and never an empty change set.
+    #[test]
+    fn when_diff_given_outside_repository_then_scoped_reports_useful_error() {
+        let dir = scratch_dir("diff-scoped-no-repo");
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let error = engine
+            .run("return tools.diff('any.txt');", &caps)
+            .expect_err("scoped tools.diff must fail outside a git repository");
+        assert!(
+            error.starts_with("[ERROR: execute_script failed]"),
+            "unexpected error shape: {error}"
+        );
+        assert!(error.contains("tools.diff:"), "{error}");
+        assert!(error.contains("git diff"), "{error}");
+        assert!(!error.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Assert a rejected `tools.diff(path)` call carries the standard
+    /// script-error wrapper, a body that begins with the diff prefix, each
+    /// expected fragment, and never any rendered diff text.
+    fn assert_diff_rejected(error: &str, expected_fragments: &[&str]) {
+        let body = error
+            .strip_prefix("[ERROR: execute_script failed]\n")
+            .unwrap_or_else(|| panic!("unexpected error wrapper: {error}"));
+        // The QuickJS exception renders as `Error: <message>`; the tool
+        // message itself must begin with the diff prefix.
+        let body = body.strip_prefix("Error: ").unwrap_or(body);
+        assert!(
+            body.starts_with("tools.diff:"),
+            "the rejection must begin with the diff prefix: {error}"
+        );
+        for fragment in expected_fragments {
+            assert!(
+                body.contains(fragment),
+                "the rejection must name `{fragment}`: {error}"
+            );
+        }
+        assert!(
+            !error.contains("diff --git") && !error.contains("@@"),
+            "a rejected call returned diff text: {error}"
+        );
+    }
+
+    /// Edge-case table: an empty, whitespace-only, absolute, parent-traversing
+    /// or symlink-escaping path is rejected by the diff prefix naming the
+    /// rejected path, and no diff text is returned.
+    #[test]
+    fn when_diff_given_invalid_scoped_path_then_rejects_with_diff_prefixed_error() {
+        let dir = scratch_dir("diff-invalid-path");
+        init_git_repo(&dir);
+        fs::write(dir.join("tracked.txt"), "before\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        fs::write(dir.join("tracked.txt"), "before\nafter\n").unwrap();
+
+        let outside = scratch_dir("diff-invalid-path-outside");
+        fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("escape_link")).unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let mut cases: Vec<(&str, Vec<&str>)> = vec![
+            ("", vec!["path must not be empty"]),
+            ("   ", vec!["path must not be empty"]),
+            (
+                "/etc/hosts",
+                vec!["/etc/hosts", "relative to the project root"],
+            ),
+            (
+                "../secret.txt",
+                vec![
+                    "../secret.txt",
+                    "..",
+                    "not allowed outside the project root",
+                ],
+            ),
+            (
+                "nested/../../secret.txt",
+                vec!["nested/../../secret.txt", ".."],
+            ),
+        ];
+        #[cfg(unix)]
+        cases.push((
+            "escape_link",
+            vec!["escape_link", "escapes the project root"],
+        ));
+
+        for (bad_path, fragments) in cases {
+            let code = format!("return tools.diff({bad_path:?});");
+            let error = match engine.run(&code, &caps) {
+                Err(error) => error,
+                Ok(text) => panic!("tools.diff({bad_path:?}) must be rejected, got: {text}"),
+            };
+            assert_diff_rejected(&error, &fragments);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// Edge-case table: a path whose first component, after discarding `./`
+    /// components, is the version-control directory, the build-output
+    /// directory or the run-artifact directory is rejected with the same
+    /// diff-prefixed error shape.
+    #[test]
+    fn when_diff_given_forbidden_first_component_then_rejects_with_diff_prefixed_error() {
+        let dir = scratch_dir("diff-forbidden-component");
+        init_git_repo(&dir);
+        fs::write(dir.join("tracked.txt"), "before\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run")).unwrap();
+        fs::write(dir.join(".ejaj/run/report.md"), "run artifact\n").unwrap();
+        run_git(&dir, &["add", "tracked.txt"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        fs::write(dir.join("tracked.txt"), "before\nafter\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        for bad_path in [".git", "target", ".ejaj", "./target"] {
+            let code = format!("return tools.diff({bad_path:?});");
+            let error = match engine.run(&code, &caps) {
+                Err(error) => error,
+                Ok(text) => panic!("tools.diff({bad_path:?}) must be rejected, got: {text}"),
+            };
+            assert_diff_rejected(&error, &[bad_path]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Unauthorized/forbidden boundary: a run-artifact path is rejected even
+    /// when the calling capabilities carry artifact access.
+    #[test]
+    fn when_diff_given_artifact_access_then_still_rejects_run_artifact_path() {
+        let dir = scratch_dir("diff-forbidden-artifact-access");
+        init_git_repo(&dir);
+        fs::write(dir.join("tracked.txt"), "before\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run")).unwrap();
+        fs::write(dir.join(".ejaj/run/report.md"), "run artifact\n").unwrap();
+        run_git(&dir, &["add", "tracked.txt"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        fs::write(dir.join("tracked.txt"), "before\nafter\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        for bad_path in [".ejaj", ".ejaj/run/report.md", "./.ejaj/run/report.md"] {
+            let code = format!("return tools.diff({bad_path:?});");
+            let error = match engine.run(&code, &caps) {
+                Err(error) => error,
+                Ok(text) => panic!("tools.diff({bad_path:?}) must be rejected, got: {text}"),
+            };
+            assert_diff_rejected(&error, &[bad_path, "forbidden"]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Minimum valid boundary: a sibling file whose name only shares a prefix
+    /// with a forbidden directory is not rejected and scopes normally.
+    #[test]
+    fn when_diff_given_name_prefix_sibling_then_allows_valid_path() {
+        let dir = scratch_dir("diff-name-prefix-sibling");
+        init_git_repo(&dir);
+        fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(dir.join("target-notes.txt"), "notes\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(dir.join(".gitignore"), "ignored.txt\nother-ignored.txt\n").unwrap();
+        fs::write(dir.join("target-notes.txt"), "notes\nmore notes\n").unwrap();
+        fs::write(dir.join(".ejaj-notes.md"), "artifact-adjacent note\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let gitignore = engine
+            .run("return tools.diff('.gitignore');", &caps)
+            .expect("a sibling of the version-control directory must scope");
+        assert!(gitignore.contains(".gitignore"), "{gitignore}");
+        assert!(gitignore.contains("+other-ignored.txt"), "{gitignore}");
+        assert!(!gitignore.contains("target-notes.txt"), "{gitignore}");
+        assert!(!gitignore.contains(".ejaj-notes.md"), "{gitignore}");
+
+        let target_sibling = engine
+            .run("return tools.diff('target-notes.txt');", &caps)
+            .expect("a sibling of the build-output directory must scope");
+        assert!(
+            target_sibling.contains("target-notes.txt"),
+            "{target_sibling}"
+        );
+        assert!(target_sibling.contains("+more notes"), "{target_sibling}");
+        assert!(!target_sibling.contains(".gitignore"), "{target_sibling}");
+
+        let artifact_sibling = engine
+            .run("return tools.diff('.ejaj-notes.md');", &caps)
+            .expect("a sibling of the run-artifact directory must scope");
+        assert!(
+            artifact_sibling.contains("+++ b/.ejaj-notes.md"),
+            "{artifact_sibling}"
+        );
+        assert!(
+            artifact_sibling.contains("+artifact-adjacent note"),
+            "{artifact_sibling}"
+        );
+        assert!(
+            !artifact_sibling.contains("target-notes.txt"),
+            "{artifact_sibling}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Contract invariant: run-artifact changes never appear in either the
+    /// scoped or the unscoped change set, whether or not artifact access is
+    /// granted, while an ordinary tracked change still does.
+    #[test]
+    fn when_diff_given_run_artifact_changes_then_excludes_them_from_scoped_and_unscoped_output() {
+        let dir = scratch_dir("diff-run-artifact-exclusion");
+        init_git_repo(&dir);
+        fs::write(dir.join("kept.txt"), "before\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run")).unwrap();
+        fs::write(
+            dir.join(".ejaj/run/tracked.md"),
+            "tracked artifact before\n",
+        )
+        .unwrap();
+        run_git(&dir, &["add", "kept.txt"]);
+        run_git(&dir, &["add", "-f", ".ejaj/run/tracked.md"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(dir.join("kept.txt"), "before\nkept change\n").unwrap();
+        fs::write(dir.join(".ejaj/run/tracked.md"), "tracked artifact after\n").unwrap();
+        fs::write(dir.join(".ejaj/run/untracked.md"), "untracked artifact\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/session/tools-output")).unwrap();
+        fs::write(
+            dir.join(".ejaj/session/tools-output/step-1-call-1.log"),
+            "spill artifact\n",
+        )
+        .unwrap();
+
+        let engine = QuickJsEngine::new();
+        for artifact_access in [false, true] {
+            let caps = Capabilities::read_only(&dir).with_artifact_access(artifact_access);
+            let unscoped = engine
+                .run("return tools.diff();", &caps)
+                .expect("unscoped tools.diff should succeed");
+            let scoped = engine
+                .run("return tools.diff('kept.txt');", &caps)
+                .expect("scoped tools.diff should succeed");
+
+            for (label, text) in [("unscoped", unscoped.as_str()), ("scoped", scoped.as_str())] {
+                assert!(
+                    text.contains("+kept change"),
+                    "the ordinary change is missing from the {label} diff: {text}"
+                );
+                assert!(
+                    !text.contains(".ejaj"),
+                    "a run artifact reached the {label} diff: {text}"
+                );
+                assert!(
+                    !text.contains("tracked artifact after"),
+                    "a tracked run artifact reached the {label} diff: {text}"
+                );
+                assert!(
+                    !text.contains("untracked artifact"),
+                    "an untracked run artifact reached the {label} diff: {text}"
+                );
+                assert!(
+                    !text.contains("spill artifact"),
+                    "a spilled run artifact reached the {label} diff: {text}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn defined_return_value_is_json_stringified() {
         let dir = scratch_dir("return-json");

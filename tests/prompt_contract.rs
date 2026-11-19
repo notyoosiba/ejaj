@@ -7,8 +7,8 @@
 //! testing policy, and the existing templates with known literal text.
 
 use ejaj::prompts::{
-    PLAN_SYSTEM_PROMPT, SPEC_KICKOFF_PROMPT, SPEC_SYSTEM_PROMPT, TICKETS_SYSTEM_PROMPT,
-    TRIAGE_SYSTEM_PROMPT,
+    DIAGNOSE_SYSTEM_PROMPT, PLAN_SYSTEM_PROMPT, SPEC_KICKOFF_PROMPT, SPEC_SYSTEM_PROMPT,
+    SUMMARY_SYSTEM_PROMPT, TICKETS_SYSTEM_PROMPT, TRIAGE_SYSTEM_PROMPT,
 };
 
 /// The opening sentence every existing plan-prompt consumer already relies on.
@@ -240,6 +240,61 @@ fn when_inspecting_given_incomplete_run_then_plan_prompt_documents_working_tree_
         "PLAN_SYSTEM_PROMPT must keep its opening marker while documenting the working-tree diff"
     );
     assert_template_headings_in_order();
+}
+
+/// The dirty-tree reconnaissance bullet the plan prompt must append to its
+/// findings-facts inspection list after the unresolved-fact bullet.
+const PLAN_DIRTY_TREE_RECONNAISSANCE_BULLET: &str = "- When uncommitted changes are present, also check the working-tree diff and the scoped diff of each affected path with tools.diff(path?) before proposing a design.";
+
+/// The plan prompt's findings-facts bullet list exactly as pinned: the four
+/// pre-existing inspection entries, the unscoped working-tree diff bullet, the
+/// one-script preference, the read-only, root-confinement and unresolved-fact
+/// bullets, and the appended dirty-tree reconnaissance bullet that closes the
+/// list immediately before the downstream-retry section.
+const PINNED_PLAN_FINDINGS_FACTS_BULLETS: &str = "\
+- To list or find files, use: `tools.list(glob?)`
+- To search file contents, use: `tools.grep(pattern, glob?)`
+- To read files or 1-based inclusive line slices, use: `tools.read(path, startLine?, endLine?)`
+- To inspect uncommitted working-tree changes left by an incomplete in-process run, use: `tools.diff()`
+- Prefer one script that gathers the facts you need over many separate calls. Return a value or log with `console.log`.
+- Read-only inspection only: never create, overwrite or delete a file. Every change belongs to the code agent, which starts once the spec agent has turned your plan into a technical specification.
+- Never inspect outside the project root, and never inspect `target/` or `.git/`.
+- If a fact cannot be resolved from the repository, ask the user directly.
+- When uncommitted changes are present, also check the working-tree diff and the scoped diff of each affected path with tools.diff(path?) before proposing a design.
+
+Downstream retry recovery.";
+
+/// Core entry-point behavior: when the working tree has uncommitted changes,
+/// the plan prompt requires checking the working-tree diff and the scoped diff
+/// of each affected path before the agent proposes a design.
+#[test]
+fn when_plan_prompt_given_dirty_tree_then_requires_scoped_diff_of_affected_paths() {
+    assert_plan_prompt_contains(&[PLAN_DIRTY_TREE_RECONNAISSANCE_BULLET, "tools.diff(path?)"]);
+    assert!(
+        PLAN_SYSTEM_PROMPT.contains(
+            "- If a fact cannot be resolved from the repository, ask the user directly.\n- When uncommitted changes are present, also check the working-tree diff and the scoped diff of each affected path with tools.diff(path?) before proposing a design."
+        ),
+        "the dirty-tree reconnaissance bullet must be appended directly after the unresolved-fact bullet"
+    );
+}
+
+/// Contract and invariant check: appending the dirty-tree reconnaissance
+/// bullet leaves every previously pinned findings-facts bullet byte-identical,
+/// including the unscoped working-tree diff bullet and its adjacency to the
+/// one-script preference.
+#[test]
+fn when_plan_prompt_given_existing_inspection_list_then_preserves_pinned_bullets_and_adjacency() {
+    assert!(
+        PLAN_SYSTEM_PROMPT.contains(PINNED_PLAN_FINDINGS_FACTS_BULLETS),
+        "PLAN_SYSTEM_PROMPT must preserve the pinned findings-facts bullet list byte for byte, including the appended dirty-tree reconnaissance bullet"
+    );
+    assert!(
+        PLAN_SYSTEM_PROMPT.contains(
+            "- To inspect uncommitted working-tree changes left by an incomplete in-process run, use: `tools.diff()`\n- Prefer one script that gathers the facts you need over many separate calls."
+        ),
+        "the unscoped working-tree diff bullet must stay immediately before the one-script preference"
+    );
+    assert_plan_prompt_contains(&[PLAN_DIFF_INSPECTION_BULLET]);
 }
 
 /// The plan-prompt section that recovers from an in-memory downstream retry.
@@ -489,6 +544,72 @@ fn assert_spec_template_headings_in_order() {
         );
         previous_end = position + heading.len();
     }
+}
+
+/// The dirty-tree reconnaissance sentence the specification prompt must append
+/// at the end of workflow step 1, after its existing final sentence and before
+/// step 2.
+const SPEC_DIRTY_TREE_RECONNAISSANCE_SENTENCE: &str = "When uncommitted changes are present, also check the working-tree diff and the scoped diff of each affected path with tools.diff(path?) during this reconnaissance.";
+
+/// Workflow step 1's pre-existing reconnaissance text exactly as pinned, up to
+/// the appended dirty-tree sentence.
+const SPEC_PINNED_WORKFLOW_STEP_ONE_PREFIX: &str = "\
+1. **Inspect the codebase (read-only) with `execute_script`:** match existing module boundaries,
+   types, schemas and test harnesses before deciding anything. The confirmed Plan and the live codebase are the only sources of task scope: take each requirement from the confirmed Plan and each current module boundary, type and test harness from the live code, and let the code answer every question about how the repository behaves today. Never import requirements, test names, design choices or verification commands from `.plan/` or `.plans/` task, proposal or tracker documents: those documents are not specification sources, and a requirement the confirmed Plan did not state stays out of the specification. Read a task or tracker file only when the confirmed Plan explicitly directs modifying that exact path; then read only that path, to match that file's current structure (its existing table row, checklist line or heading), and copy nothing else from it. Read `AGENTS.md` and `README.md` when present
+   and follow the relevant repository links they contain before deciding the design. Use `tools.list(glob?)`,
+   `tools.grep(pattern, glob?)` and `tools.read(path, startLine?, endLine?)` (1-based inclusive line
+   numbers). Prefer one script that gathers multiple facts over many separate tool calls.
+   Never write, build, test, prompt the user, or pause for an intermediate confirmation.";
+
+/// Core entry-point behavior: during reconnaissance, when the working tree has
+/// uncommitted changes, the specification prompt requires checking the
+/// working-tree diff and the scoped diff of each affected path.
+#[test]
+fn when_spec_prompt_given_dirty_tree_then_requires_scoped_diff_during_reconnaissance() {
+    assert_spec_prompt_contains(&[SPEC_DIRTY_TREE_RECONNAISSANCE_SENTENCE, "tools.diff(path?)"]);
+    assert!(
+        SPEC_SYSTEM_PROMPT.contains(
+            "Never write, build, test, prompt the user, or pause for an intermediate confirmation. When uncommitted changes are present, also check the working-tree diff and the scoped diff of each affected path with tools.diff(path?) during this reconnaissance.\n2. **Choose deep modules and the testing seams by policy:**"
+        ),
+        "the dirty-tree reconnaissance sentence must close workflow step 1 directly after its existing final sentence and before step 2"
+    );
+}
+
+/// Contract and invariant check: appending the dirty-tree reconnaissance
+/// sentence leaves workflow step 1's pre-existing text byte-identical up to the
+/// insertion point and the following workflow steps intact.
+#[test]
+fn when_spec_prompt_given_existing_workflow_then_preserves_pinned_text() {
+    assert!(
+        SPEC_SYSTEM_PROMPT.contains(SPEC_PINNED_WORKFLOW_STEP_ONE_PREFIX),
+        "SPEC_SYSTEM_PROMPT must preserve workflow step 1's pre-existing text byte for byte up to the insertion point"
+    );
+    assert!(
+        SPEC_SYSTEM_PROMPT.contains(
+            "\n2. **Choose deep modules and the testing seams by policy:** prefer deep modules with small public interfaces over shallow wrappers, avoid shallow pass-through wrappers, and\n"
+        ),
+        "workflow step 2 must stay byte-identical immediately after the appended reconnaissance sentence"
+    );
+    assert_spec_prompt_contains(&[
+        "3. **Define exact contracts and write implementation-ready stories and criteria:**",
+        "4. **Hand over:** call `finish_spec` with the complete specification as a markdown document.",
+    ]);
+    let step_one = SPEC_SYSTEM_PROMPT
+        .find("1. **Inspect the codebase (read-only)")
+        .expect("SPEC_SYSTEM_PROMPT must keep workflow step 1");
+    let step_two = SPEC_SYSTEM_PROMPT
+        .find("2. **Choose deep modules and the testing seams by policy:**")
+        .expect("SPEC_SYSTEM_PROMPT must keep workflow step 2");
+    let step_three = SPEC_SYSTEM_PROMPT
+        .find("3. **Define exact contracts and write implementation-ready stories and criteria:**")
+        .expect("SPEC_SYSTEM_PROMPT must keep workflow step 3");
+    let step_four = SPEC_SYSTEM_PROMPT
+        .find("4. **Hand over:** call `finish_spec`")
+        .expect("SPEC_SYSTEM_PROMPT must keep workflow step 4");
+    assert!(
+        step_one < step_two && step_two < step_three && step_three < step_four,
+        "the appended sentence must not reorder the existing workflow steps"
+    );
 }
 
 /// Core entry-point behavior: a specification starts from repository guidance
@@ -1171,4 +1292,38 @@ fn when_preserving_triage_guidance_given_ancestor_evidence_then_keeps_dependenci
         1,
         "Step 2 must keep the shared-story narrowing wording `{narrowing}` exactly once"
     );
+}
+
+/// Regression: prompts this change does not direct -- diagnose, summary,
+/// triage, and tickets -- gain no working-tree or scoped-diff mention and stay
+/// non-empty.
+#[test]
+fn when_other_prompts_given_change_then_keep_no_new_diff_mention() {
+    for (name, prompt) in [
+        ("DIAGNOSE_SYSTEM_PROMPT", DIAGNOSE_SYSTEM_PROMPT),
+        ("SUMMARY_SYSTEM_PROMPT", SUMMARY_SYSTEM_PROMPT),
+        ("TRIAGE_SYSTEM_PROMPT", TRIAGE_SYSTEM_PROMPT),
+        ("TICKETS_SYSTEM_PROMPT", TICKETS_SYSTEM_PROMPT),
+    ] {
+        assert!(
+            !prompt.is_empty(),
+            "{name} must stay a non-empty exported prompt"
+        );
+        assert!(
+            !prompt.contains("tools.diff(path?)"),
+            "{name} must gain no scoped-diff binding mention"
+        );
+        assert!(
+            !prompt.contains("scoped diff"),
+            "{name} must gain no scoped-diff instruction"
+        );
+        assert!(
+            !prompt.contains(SPEC_DIRTY_TREE_RECONNAISSANCE_SENTENCE),
+            "{name} must not receive the appended specification reconnaissance sentence"
+        );
+        assert!(
+            !prompt.contains(PLAN_DIRTY_TREE_RECONNAISSANCE_BULLET),
+            "{name} must not receive the appended plan reconnaissance bullet"
+        );
+    }
 }

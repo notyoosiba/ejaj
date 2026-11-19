@@ -137,8 +137,8 @@ declare namespace tools {
     glob?: string,
   ): { path: string; line: number; text: string }[];
 
-  /** Return the repository-root unified diff (staged, unstaged, and non-ignored untracked files, excluding .ejaj/). */
-  function diff(): string;
+  /** Return the repository-root unified diff (staged, unstaged, and non-ignored untracked files, excluding .ejaj/), or only the supplied path's changes when a path is given. */
+  function diff(path?: string): string;
 }
 ```
 
@@ -245,7 +245,12 @@ replaces the focused Red/Green checks and the final `verification_gate`.\n\
 `.plan/*.md` tracker edits last, immediately before running the verification gate. If the gate \
 fails, revert those tracker edits first, preserve the production and test changes, and then \
 proceed with fixes or another gate run; make tracker edits for the later attempt only after those \
-changes are complete and immediately before that gate.\n\n";
+changes are complete and immediately before that gate.\n\n\
+11. Prefer a targeted replacement over a whole-file rewrite for localized edits to existing \
+files. When obsolete tests are removed or an existing test file is rewritten wholesale, inspect \
+the scoped diff of that file with tools.diff(path?) before the verification gate and confirm every \
+deleted test definition belongs to behaviour the ticket intentionally removes or replaces, never \
+to collateral loss from line-range or pattern splicing.\n\n";
 
 /// Build the user kickoff message for `ticket`. Rendered queue tickets (which
 /// begin with YAML front matter `---\n`) include [`CODE_TDD_DISCIPLINE`] unless
@@ -289,10 +294,133 @@ mod tests {
             .0
     }
 
+    /// The TypeScript binding block on its own, so binding declarations are
+    /// asserted without matching identifiers named elsewhere in the prose.
+    fn typescript_block() -> &'static str {
+        CODE_SYSTEM_PROMPT
+            .split_once("```typescript\n")
+            .expect("the TypeScript binding block must exist")
+            .1
+            .split_once("\n```\n")
+            .expect("the TypeScript binding block must be closed")
+            .0
+    }
+
+    /// Core entry-point behavior: the binding documentation teaches the
+    /// optional path parameter and its path-scoped behavior without the reader
+    /// consulting the implementation.
+    #[test]
+    fn when_code_prompt_given_binding_block_then_documents_optional_path_parameter() {
+        let block = typescript_block();
+        assert!(
+            block.contains(
+                "/** Return the repository-root unified diff (staged, unstaged, and non-ignored untracked files, excluding .ejaj/), or only the supplied path's changes when a path is given. */"
+            ),
+            "the diff doc comment must document the path-scoped behavior: {block:?}"
+        );
+        assert!(
+            block.contains("function diff(path?: string): string;"),
+            "the binding must declare the optional path parameter: {block:?}"
+        );
+        assert!(
+            !block.contains("function diff(): string;"),
+            "the binding must not keep the unscoped declaration: {block:?}"
+        );
+    }
+
+    /// Core entry-point behavior: the code TDD discipline requires a targeted
+    /// replacement, a scoped diff of the rewritten test file before the gate,
+    /// and a per-deleted-test confirmation of intentional removal.
+    #[test]
+    fn when_code_prompt_given_tdd_discipline_then_requires_scoped_diff_audit_for_deleted_tests() {
+        assert!(
+            CODE_TDD_DISCIPLINE.ends_with(TDD_RULE_ELEVEN_LITERAL),
+            "rule 11 must be the discipline's appended final rule: {:?}",
+            CODE_TDD_DISCIPLINE.lines().last()
+        );
+        for needle in [
+            "Prefer a targeted replacement over a whole-file rewrite for localized edits to existing files.",
+            "When obsolete tests are removed or an existing test file is rewritten wholesale, inspect the scoped diff of that file with tools.diff(path?) before the verification gate",
+            "confirm every deleted test definition belongs to behaviour the ticket intentionally removes or replaces",
+            "never to collateral loss from line-range or pattern splicing",
+        ] {
+            assert!(
+                CODE_TDD_DISCIPLINE.contains(needle),
+                "rule 11 must state \u{60}{needle}\u{60}"
+            );
+        }
+        assert_eq!(
+            CODE_TDD_DISCIPLINE.matches("\n11. ").count(),
+            1,
+            "exactly one rule 11 must be appended"
+        );
+        assert!(
+            !CODE_TDD_DISCIPLINE.contains("\n12. "),
+            "rule 11 must remain the last numbered rule"
+        );
+    }
+
+    /// Contract and invariant check: the narrative opening and rules 1 through
+    /// 10 stay byte-identical and unrenumbered, including the narrative that
+    /// names the unscoped call.
+    #[test]
+    fn when_code_prompt_given_existing_rules_then_preserves_preceding_rules_byte_identical() {
+        assert_eq!(
+            CODE_TDD_DISCIPLINE,
+            format!("{TDD_RULES_ONE_TO_TEN_LITERAL}{TDD_RULE_ELEVEN_LITERAL}"),
+            "appending rule 11 must leave the narrative and rules 1-10 byte-identical"
+        );
+        for needle in [
+            "Follow a strict Red-First TDD loop for this ticket:\n1. Work in one focused vertical slice",
+            "\n9. After implementing the production code, run the ticket's \u{60}verification_gate\u{60} with \u{60}bash\u{60}",
+            "\n10. Complete all source and test changes before tracker edits.",
+        ] {
+            assert!(
+                TDD_RULES_ONE_TO_TEN_LITERAL.contains(needle),
+                "the pinned snapshot must carry \u{60}{needle}\u{60}"
+            );
+        }
+        let unscoped_rule_five = "5. To read, diff, or edit files, ALWAYS use \u{60}tools.read()\u{60}, \u{60}tools.diff()\u{60}, \u{60}tools.write()\u{60}, or \u{60}tools.replace()\u{60} in \u{60}execute_script\u{60}. Prefer \u{60}tools.diff()\u{60} over \u{60}git diff\u{60} or \u{60}git status\u{60} in \u{60}bash\u{60} when inspecting your changes. Do not use \u{60}cat\u{60}, \u{60}sed\u{60}, \u{60}awk\u{60}, or shell heredocs in \u{60}bash\u{60} to read or write files.";
+        assert!(
+            CODE_SYSTEM_PROMPT.contains(unscoped_rule_five),
+            "the narrative unscoped-call rule must stay byte-identical"
+        );
+        assert_eq!(
+            CODE_SYSTEM_PROMPT.matches(unscoped_rule_five).count(),
+            1,
+            "the narrative unscoped-call rule must stay unrewritten and unnumbered"
+        );
+    }
+
     /// Literal opening of the Red-First discipline. Deliberately independent of
     /// the production constant so a kickoff assertion cannot pass by
     /// recomputing the implementation's own formula.
     const DISCIPLINE_LITERAL_PREFIX: &str = "Follow a strict Red-First TDD loop for this ticket:\n";
+
+    /// Independent literal snapshot of the discipline as it stood before rule 11
+    /// was appended: the narrative opening and rules 1 through 10 byte for byte.
+    const TDD_RULES_ONE_TO_TEN_LITERAL: &str = concat!(
+        "Follow a strict Red-First TDD loop for this ticket:\n",
+        "1. Work in one focused vertical slice at a time at the module's public seam rather than writing every test before implementation: for each slice, author the relevant outside-in expectation from `## Test Expectations` using exact `when_<action>_given_<context>_then_<outcome>` test titles (never put internal function or class names in test titles) and exercise behavior through the public seam rather than requiring tests of internal helpers. Batch the initial reconnaissance into 1–2 `execute_script` calls before the first slice. When several `## Test Expectations` entries exercise the same public seam and test harness, batch those test functions and their shared fixture and helper updates into one slice edit rather than a separate edit-and-compile cycle per test function; keep test functions that use unrelated seams in separate slices, and never write every test before implementing the first slice.\n",
+        "2. Keep internal helpers private: do not widen `pub` visibility on internal helpers solely for tests. When behavior is consolidated behind a deeper seam, replace tests coupled to the removed internal behavior with seam-level tests rather than retaining both sets.\n",
+        "3. Enforce strict edge-only mocking: use real internal collaborators and local persistence; never mock internal classes, services, or local persistence layers, never inspect private state or other implementation internals; restrict test doubles strictly to non-deterministic external boundaries, and observe behavior and state through the module's public interface.\n",
+        "4. Test assertions must use independent, known literal expected values, not expected values recomputed using the implementation under test.\n",
+        "5. Cover the ticket's applicable keeper categories (Core Entry-Point Behaviors, Edge-Case Tables across Empty/Zero/Nil, Minimum valid, Maximum limit, Malformed/Invalid, and Unauthorized/Forbidden boundaries, Contract & Invariant Checks, and Regression Tests).\n",
+        "6. While iterating on each slice, run a focused test target with `bash`; this focused run is supplemental to, and never a replacement for, the ticket-supplied `verification_gate`.\n",
+        "7. When new production behavior is missing, confirm the focused test fails naturally (Red), implement only the minimal production change, then rerun the focused test to confirm it passes (Green).\n",
+        "8. When a newly added regression or boundary test already passes against existing production behavior, that passing result is sufficient evidence to proceed with the production implementation: do not require or manufacture an artificial red failure, and never break, sabotage, stash, or back up production files to force one.\n",
+        "9. After implementing the production code, run the ticket's `verification_gate` with `bash` until it exits successfully. Once the production change and the new tests pass, also run the full relevant test target -- the complete test binary or suite such as `cargo test --test <binary>`, or the ticket's `verification_gate` when that gate is the full target suite -- before any tracker edits: a focused test selection alone does not satisfy that early full-target run, and this early run supplements rather than replaces the focused Red/Green checks and the final `verification_gate`.\n",
+        "10. Complete all source and test changes before tracker edits. Make any needed `TODO.md` and `.plan/*.md` tracker edits last, immediately before running the verification gate. If the gate fails, revert those tracker edits first, preserve the production and test changes, and then proceed with fixes or another gate run; make tracker edits for the later attempt only after those changes are complete and immediately before that gate.\n",
+        "\n",
+    );
+
+    /// Independent literal expectation for the appended test-deletion audit
+    /// rule, including its two terminating newlines.
+    const TDD_RULE_ELEVEN_LITERAL: &str = concat!(
+        "11. Prefer a targeted replacement over a whole-file rewrite for localized edits to existing files. When obsolete tests are removed or an existing test file is rewritten wholesale, inspect the scoped diff of that file with tools.diff(path?) before the verification gate and confirm every deleted test definition belongs to behaviour the ticket intentionally removes or replaces, never to collateral loss from line-range or pattern splicing.",
+        "\n",
+        "\n",
+    );
 
     /// Literal sentence that opens the shared kickoff prompt.
     const KICKOFF_PROMPT_LITERAL_PREFIX: &str =
@@ -417,7 +545,7 @@ mod tests {
     #[test]
     fn code_system_prompt_documents_diff_batching_and_verification_discipline() {
         for needle in [
-            "function diff(): string;",
+            "function diff(path?: string): string;",
             "tools.diff()",
             "Batch related reads, searches, and multi-file edits into a single `execute_script` call",
             "Apply a coherent set of edits across all affected files before running `cargo check`",
