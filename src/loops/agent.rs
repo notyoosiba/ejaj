@@ -1363,7 +1363,12 @@ fn is_premature_commentary_turn(
         && ran_tool_in_invocation
         && matches!(
             phase,
-            Phase::Plan | Phase::Spec | Phase::Tickets | Phase::Triage | Phase::Review
+            Phase::Plan
+                | Phase::Spec
+                | Phase::Tickets
+                | Phase::Triage
+                | Phase::Review
+                | Phase::Code
         )
 }
 
@@ -10173,7 +10178,7 @@ mod tests {
                 Some("three"),
                 &[("other_missing_tool", r#"{}"#.to_string())],
             ),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10196,7 +10201,7 @@ mod tests {
             reply_numbered(20, Some("three"), &[("no_such_tool", r#"{}"#.to_string())]),
             reply_numbered(30, Some("four"), &[("no_such_tool", r#"{}"#.to_string())]),
             reply_numbered(40, Some("five"), &[("no_such_tool", r#"{}"#.to_string())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10228,7 +10233,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("execute_script", first.clone())]),
             reply_numbered(10, Some("two"), &[("execute_script", second)]),
             reply_numbered(20, Some("three"), &[("execute_script", first)]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10254,7 +10259,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("execute_script", first.clone())]),
             reply_numbered(10, Some("two"), &[("execute_script", second.clone())]),
             reply_numbered(20, Some("three"), &[("execute_script", first)]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10275,7 +10280,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("execute_script", first.clone())]),
             reply_numbered(10, Some("two"), &[("execute_script", second)]),
             reply_numbered(20, Some("three"), &[("execute_script", first)]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10303,7 +10308,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[a.clone(), b.clone()]),
             reply_numbered(10, Some("two"), &[b.clone(), a.clone()]),
             reply_numbered(20, Some("three"), &[b.clone(), a.clone()]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10330,7 +10335,7 @@ mod tests {
             ),
             reply_numbered(10, Some("two"), &[("no_such_tool", same_arguments.clone())]),
             reply_numbered(20, Some("three"), &[("no_such_tool", same_arguments)]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10350,7 +10355,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[a.clone(), b.clone()]),
             reply_numbered(10, Some("two"), &[a.clone(), b.clone()]),
             reply_numbered(20, Some("three"), &[a.clone(), b.clone()]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10382,7 +10387,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("no_such_tool", r#"{"#.to_string())]),
             reply_numbered(10, Some("two"), &[("no_such_tool", r#"{"#.to_string())]),
             reply_numbered(20, Some("three"), &[("no_such_tool", r#"{"#.to_string())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10402,7 +10407,7 @@ mod tests {
             reply_numbered(10, Some("two"), &[("no_such_tool", r#"{ "#.to_string())]),
             reply_numbered(20, Some("three"), &[("no_such_tool", r#"{ "#.to_string())]),
             reply_numbered(30, Some("four"), &[("no_such_tool", r#"{ "#.to_string())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10428,7 +10433,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("no_such_tool", String::new())]),
             reply_numbered(10, Some("two"), &[("no_such_tool", String::new())]),
             reply_numbered(20, Some("three"), &[("no_such_tool", String::new())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10448,7 +10453,7 @@ mod tests {
             reply_numbered(10, Some("two"), &[("no_such_tool", " ".to_string())]),
             reply_numbered(20, Some("three"), &[("no_such_tool", " ".to_string())]),
             reply_numbered(30, Some("four"), &[("no_such_tool", " ".to_string())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10477,7 +10482,7 @@ mod tests {
                     serde_json::json!({ "code": "return 40 + 2;" }).to_string(),
                 )],
             ),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -10505,7 +10510,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("execute_script", arguments.clone())]),
             reply_numbered(10, Some("two"), &[("execute_script", arguments.clone())]),
             reply_numbered(20, Some("three"), &[("execute_script", arguments.clone())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -11383,6 +11388,7 @@ mod tests {
         let script = Script::new(vec![
             reply(None, &[("execute_script", arguments)]),
             reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = vec![Message::system("sys"), Message::user("work")];
@@ -11399,6 +11405,7 @@ mod tests {
         let script = Script::new(vec![
             reply(None, &[("execute_script", arguments)]),
             reply(Some("finished"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let session = crate::loops::code::Session::new(&settings, "scope");
@@ -12335,7 +12342,7 @@ mod tests {
                     ),
                 ],
             ),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
@@ -12413,7 +12420,7 @@ mod tests {
                     ("no_such_tool", "{}".to_string()),
                 ],
             ),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
@@ -12486,7 +12493,7 @@ mod tests {
                 ),
             ],
         ));
-        bodies.push(reply(Some("done"), &[]));
+        bodies.push(reply(None, &[]));
         let script = Script::new(bodies);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -12991,6 +12998,679 @@ mod tests {
         );
         assert!(matches!(exhausted_stop, Stop::TurnEnd));
         assert_eq!(exhausted.requests(), 3);
+    }
+
+    /// The Code continuation prompt, spelled out literally so the tests pin
+    /// the exact wording the model receives after post-tool status prose.
+    const CODE_CONTINUATION_PROMPT: &str = "The assistant reply above ended with status commentary without calling a tool. Do not reply with status commentary alone: continue working with `bash` or `execute_script`, or call `task_complete` once the verification gate exits 0.";
+
+    /// The chat-completions script for a Code pass that performs one real
+    /// `execute_script` dispatch, emits tool-free status prose, then finishes
+    /// with `task_complete` in the same transcript.
+    fn code_status_recovery_script(status: &str) -> Arc<Script> {
+        Script::new(vec![
+            reply(
+                None,
+                &[(
+                    "execute_script",
+                    serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                )],
+            ),
+            reply(Some(status), &[]),
+            reply(None, &[("task_complete", "{}".to_string())]),
+        ])
+    }
+
+    /// Every transcript position of a Code continuation prompt appended after
+    /// a post-tool status reply.
+    fn code_continuation_indices(messages: &[Message]) -> Vec<usize> {
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                message.role == Role::User
+                    && message.content.as_deref() == Some(CODE_CONTINUATION_PROMPT)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The transcript position of the one Code continuation prompt appended
+    /// after a post-tool status reply.
+    fn code_continuation_index(messages: &[Message]) -> usize {
+        let indices = code_continuation_indices(messages);
+        assert_eq!(
+            indices.len(),
+            1,
+            "exactly one Code continuation prompt is appended"
+        );
+        indices[0]
+    }
+
+    /// The transcript position of the assistant message carrying `task_complete`.
+    fn task_complete_index(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant
+                    && message.tool_calls.as_ref().is_some_and(|calls| {
+                        calls
+                            .iter()
+                            .any(|call| call.function.name == "task_complete")
+                    })
+            })
+            .expect("the completion call stays in the transcript")
+    }
+
+    /// Core entry-point behavior: after a real `execute_script` dispatch in
+    /// Code, ordinary non-commentary status prose is recovered in the same
+    /// transcript with the Code continuation prompt, and the following
+    /// `task_complete` resolves the pass.
+    #[test]
+    fn when_running_code_phase_given_post_tool_status_prose_then_continues_and_completes_in_same_transcript()
+     {
+        let status = "The verification gate is still running; I will read its output next.";
+        let script = code_status_recovery_script(status);
+        let config = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        assert_eq!(
+            script.requests(),
+            3,
+            "the recovered pass takes exactly three requests"
+        );
+
+        let status_index = messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant && message.content.as_deref() == Some(status)
+            })
+            .expect("the status reply stays in the transcript");
+        let continuation_index = code_continuation_index(&messages);
+        let completion_index = task_complete_index(&messages);
+        assert!(
+            status_index < continuation_index,
+            "the continuation prompt follows the status reply"
+        );
+        assert!(
+            continuation_index < completion_index,
+            "the completion follows the continuation prompt"
+        );
+
+        let script_result = messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("the execute_script result stays in the transcript");
+        assert_eq!(script_result.tool_call_id.as_deref(), Some("call-0"));
+        assert_eq!(script_result.content.as_deref(), Some("2"));
+    }
+
+    /// Minimum valid boundary: one post-tool status reply earns exactly one
+    /// continuation prompt -- not zero, and not a second one before the
+    /// completion.
+    #[test]
+    fn when_running_code_phase_given_single_post_tool_status_reply_then_appends_exactly_one_continuation_prompt()
+     {
+        let status = "Recon complete; the next step is the gate.";
+        let script = code_status_recovery_script(status);
+        let config = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        assert_eq!(script.requests(), 3);
+        let user_messages: Vec<&str> = messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .filter_map(|message| message.content.as_deref())
+            .collect();
+        assert_eq!(user_messages, vec!["do the work", CODE_CONTINUATION_PROMPT]);
+        assert_eq!(code_continuation_index(&messages), 5);
+    }
+
+    /// Contract: the same post-tool status prose driven through the code
+    /// session entry point resolves as `Complete` instead of `TurnEnd`, in
+    /// one transcript with no retry and no handover seed.
+    #[test]
+    fn when_running_ticket_given_post_tool_status_prose_then_resolves_as_complete() {
+        use crate::loops::code::{Outcome, Session};
+
+        let status = "Verification passed; I will finish the ticket next.";
+        let script = code_status_recovery_script(status);
+        let config = config(script.clone());
+        let session = Session::new(&config, "scope");
+
+        let outcome = session.run_ticket("do the work");
+
+        assert_eq!(outcome, Outcome::Complete);
+        assert_eq!(
+            script.requests(),
+            3,
+            "one transcript takes three requests: no retry"
+        );
+        let final_request = &script.sent()[2];
+        let user_messages: Vec<&str> = final_request["messages"]
+            .as_array()
+            .expect("the chat-completions request carries messages")
+            .iter()
+            .filter(|message| message["role"] == serde_json::json!("user"))
+            .filter_map(|message| message["content"].as_str())
+            .collect();
+        assert_eq!(
+            user_messages.len(),
+            2,
+            "the transcript holds the ticket kickoff and the one continuation: no handover"
+        );
+        assert_eq!(user_messages[1], CODE_CONTINUATION_PROMPT);
+    }
+
+    // -----------------------------------------------------------------------
+    // Post-tool status prose on the responses wire
+    //
+    // Code runs on the chat-completions wire in hybrid mode but on the
+    // responses wire in giga mode. The same caller intent -- an ordinary
+    // status reply after a real dispatch, and wire commentary even before one
+    // -- must recover in the same transcript on either wire, with the same
+    // Code continuation prompt.
+    // -----------------------------------------------------------------------
+
+    /// The scripted configuration that sends Code through the giga responses
+    /// wire: the hybrid blocks with the mode that routes every ordinary phase
+    /// to giga.
+    fn responses_wire_config(script: Arc<Script>) -> Config {
+        hybrid_config(script).with_mode(crate::llm::Mode::Giga)
+    }
+
+    /// The responses-wire script for a Code pass that performs one real
+    /// `execute_script` dispatch, emits tool-free status prose as an ordinary
+    /// (non-commentary) message, then finishes with `task_complete`.
+    fn responses_code_status_recovery_script(status: &str) -> Arc<Script> {
+        Script::new(vec![
+            responses_call(
+                "call-script-1",
+                "execute_script",
+                serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                None,
+            ),
+            responses_text(status),
+            responses_call("call-complete", "task_complete", "{}".to_string(), None),
+        ])
+    }
+
+    /// Core entry-point behavior: after a real `execute_script` dispatch in
+    /// Code on the responses wire, ordinary status prose with no commentary
+    /// phase metadata is recovered in the same transcript with the Code
+    /// continuation prompt, and the following `task_complete` resolves the
+    /// pass.
+    #[test]
+    fn when_running_code_phase_given_post_tool_status_prose_on_responses_wire_then_continues_and_completes()
+     {
+        let status = "The verification gate is still running; I will read its output next.";
+        let script = responses_code_status_recovery_script(status);
+        let config = responses_wire_config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        assert_eq!(
+            script.requests(),
+            3,
+            "the recovered pass takes exactly three requests"
+        );
+        assert_eq!(
+            script.urls(),
+            vec![
+                "http://script.test/v1/responses".to_string(),
+                "http://script.test/v1/responses".to_string(),
+                "http://script.test/v1/responses".to_string(),
+            ],
+            "every request of the pass speaks the responses wire"
+        );
+
+        let status_index = messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant
+                    && message.content.as_deref() == Some(status)
+                    && !message.commentary
+            })
+            .expect("the ordinary status reply stays in the transcript");
+        let continuation_index = code_continuation_index(&messages);
+        let completion_index = task_complete_index(&messages);
+        assert!(
+            status_index < continuation_index,
+            "the continuation prompt follows the status reply"
+        );
+        assert!(
+            continuation_index < completion_index,
+            "the completion follows the continuation prompt"
+        );
+
+        let script_result = messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("the execute_script result stays in the transcript");
+        assert_eq!(script_result.tool_call_id.as_deref(), Some("call-script-1"));
+        assert_eq!(script_result.content.as_deref(), Some("2"));
+    }
+
+    /// Minimum valid boundary and wire-commentary regression: an explicit
+    /// commentary reply on the responses wire earns one Code continuation
+    /// prompt even before any tool call in the invocation.
+    #[test]
+    fn when_running_code_phase_given_wire_commentary_before_any_tool_call_then_still_recovers() {
+        let script = Script::new(vec![
+            responses_commentary("Reviewing the failing gate output."),
+            responses_call("call-complete", "task_complete", "{}".to_string(), None),
+        ]);
+        let config = responses_wire_config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        assert_eq!(
+            script.requests(),
+            2,
+            "the commentary earns exactly one continuation"
+        );
+        assert_eq!(
+            code_continuation_index(&messages),
+            3,
+            "the prompt follows the commentary reply"
+        );
+
+        let sent = script.sent();
+        let second_input = sent[1]["input"]
+            .as_array()
+            .expect("responses request carries input array");
+        let last_item = second_input.last().expect("continuation prompt is last");
+        assert_eq!(last_item["role"], serde_json::json!("user"));
+        assert_eq!(
+            last_item["content"],
+            serde_json::json!(CODE_CONTINUATION_PROMPT)
+        );
+    }
+
+    /// Contract: on the responses wire the completion request is offered the
+    /// Code continuation prompt as its last input item, right after the tool
+    /// result of the dispatch that preceded the status prose.
+    #[test]
+    fn when_running_code_phase_given_responses_status_prose_then_last_input_before_completion_is_continuation_prompt()
+     {
+        let status = "Recon complete; running the verification gate next.";
+        let script = responses_code_status_recovery_script(status);
+        let config = responses_wire_config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        let sent = script.sent();
+        assert_eq!(sent.len(), 3, "one request per turn of the transcript");
+        let third_input = sent[2]["input"]
+            .as_array()
+            .expect("responses request carries input array");
+        let last_item = third_input.last().expect("continuation prompt is last");
+        assert_eq!(last_item["role"], serde_json::json!("user"));
+        assert_eq!(
+            last_item["content"],
+            serde_json::json!(CODE_CONTINUATION_PROMPT)
+        );
+        assert!(
+            third_input.iter().any(|item| {
+                item["type"] == serde_json::json!("function_call_output")
+                    && item["call_id"] == serde_json::json!("call-script-1")
+            }),
+            "the completion request still carries the dispatch result: {third_input:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Bounded Code recovery and immediate ends
+    //
+    // Recovery in Code is deliberately finite: a status reply after real work
+    // earns a continuation, but only two in a row before the turn ends, and an
+    // intervening tool-call turn starts the streak over. Pre-work prose and an
+    // empty reply always end immediately, and Summary/Diagnose keep the
+    // endings they had before Code joined the recovery predicate.
+    // -----------------------------------------------------------------------
+
+    /// Upper boundary: after one real dispatch, three consecutive tool-free
+    /// status replies earn exactly two continuation prompts; the third status
+    /// reply ends the turn on the fourth request.
+    #[test]
+    fn when_running_code_phase_given_three_consecutive_status_replies_then_stops_after_two_continuations()
+     {
+        let statuses = [
+            "First status: the gate is still running.",
+            "Second status: I will read the gate output next.",
+            "Third status: still waiting on the gate.",
+        ];
+        let script = Script::new(vec![
+            reply(
+                None,
+                &[(
+                    "execute_script",
+                    serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                )],
+            ),
+            reply(Some(statuses[0]), &[]),
+            reply(Some(statuses[1]), &[]),
+            reply(Some(statuses[2]), &[]),
+        ]);
+        let config = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::TurnEnd));
+        assert_eq!(
+            script.requests(),
+            4,
+            "one dispatch plus three status replies take exactly four requests"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .filter_map(|message| message.content.as_deref())
+                .collect::<Vec<_>>(),
+            vec![
+                "do the work",
+                CODE_CONTINUATION_PROMPT,
+                CODE_CONTINUATION_PROMPT
+            ],
+            "only the first two status replies receive a continuation prompt"
+        );
+
+        let prompts = code_continuation_indices(&messages);
+        assert_eq!(prompts.len(), 2);
+        let status_indices: Vec<usize> = statuses
+            .iter()
+            .map(|status| {
+                messages
+                    .iter()
+                    .position(|message| {
+                        message.role == Role::Assistant
+                            && message.content.as_deref() == Some(*status)
+                    })
+                    .unwrap_or_else(|| panic!("status reply {status:?} stays in the transcript"))
+            })
+            .collect();
+        assert!(status_indices[0] < prompts[0]);
+        assert!(prompts[0] < status_indices[1]);
+        assert!(status_indices[1] < prompts[1]);
+        assert!(
+            prompts[1] < status_indices[2],
+            "the third status reply follows the second and final continuation prompt"
+        );
+    }
+
+    /// Upper boundary with reset: an intervening tool-call turn clears the
+    /// continuation streak, so the second status reply earns its own prompt and
+    /// the following `task_complete` resolves the pass in five requests.
+    #[test]
+    fn when_running_code_phase_given_tool_call_between_status_replies_then_resets_continuation_streak()
+     {
+        let first_status = "First status: initial recon is done.";
+        let second_status = "Second status: the next check is queued.";
+        let script = Script::new(vec![
+            reply_numbered(
+                0,
+                None,
+                &[(
+                    "execute_script",
+                    serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                )],
+            ),
+            reply(Some(first_status), &[]),
+            reply_numbered(
+                10,
+                None,
+                &[(
+                    "execute_script",
+                    serde_json::json!({ "code": "return 2 + 2;" }).to_string(),
+                )],
+            ),
+            reply(Some(second_status), &[]),
+            reply_numbered(20, None, &[("task_complete", "{}".to_string())]),
+        ]);
+        let config = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        assert_eq!(
+            script.requests(),
+            5,
+            "two dispatches, two status replies and one completion take five requests"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == Role::Tool)
+                .filter_map(|message| message.content.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["2", "4"],
+            "both dispatches deliver their literal results"
+        );
+
+        let prompts = code_continuation_indices(&messages);
+        assert_eq!(
+            prompts.len(),
+            2,
+            "the second status reply receives its own continuation after the tool-call reset"
+        );
+        let first_status_index = messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant && message.content.as_deref() == Some(first_status)
+            })
+            .expect("the first status reply stays in the transcript");
+        let second_dispatch_index = messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant
+                    && message
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| calls.iter().any(|call| call.id == "call-10"))
+            })
+            .expect("the second dispatch stays in the transcript");
+        let second_status_index = messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant && message.content.as_deref() == Some(second_status)
+            })
+            .expect("the second status reply stays in the transcript");
+        assert!(first_status_index < prompts[0]);
+        assert!(prompts[0] < second_dispatch_index);
+        assert!(second_dispatch_index < second_status_index);
+        assert!(
+            second_status_index < prompts[1],
+            "the second status reply earns a fresh continuation after the intervening dispatch"
+        );
+    }
+
+    /// Empty/zero and minimum-valid boundaries: a first-step ordinary reply
+    /// before any work, and an empty (absent or whitespace-only) reply after one
+    /// dispatch, all end immediately without appending a continuation prompt.
+    #[test]
+    fn when_running_code_phase_given_tool_free_reply_without_prior_work_or_with_empty_text_then_ends_immediately()
+     {
+        let cases: Vec<(&str, Vec<String>, usize)> = vec![
+            (
+                "first-step ordinary text before any tool call",
+                vec![reply(Some("No work is needed yet."), &[])],
+                1,
+            ),
+            (
+                "absent content after one dispatch",
+                vec![
+                    reply(
+                        None,
+                        &[(
+                            "execute_script",
+                            serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                        )],
+                    ),
+                    reply(None, &[]),
+                ],
+                2,
+            ),
+            (
+                "whitespace-only content after one dispatch",
+                vec![
+                    reply(
+                        None,
+                        &[(
+                            "execute_script",
+                            serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                        )],
+                    ),
+                    reply(Some("  \n\t "), &[]),
+                ],
+                2,
+            ),
+        ];
+
+        for (case, bodies, expected_requests) in cases {
+            let script = Script::new(bodies);
+            let config = config(script.clone());
+            let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+            let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+            assert!(matches!(stop, Stop::TurnEnd), "{case} must end the turn");
+            assert_eq!(
+                script.requests(),
+                expected_requests,
+                "{case} must take exactly {expected_requests} request(s)"
+            );
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message.role == Role::User)
+                    .filter_map(|message| message.content.as_deref())
+                    .collect::<Vec<_>>(),
+                vec!["do the work"],
+                "{case} must not append a continuation prompt"
+            );
+        }
+    }
+
+    /// Regression: Summary still returns the reply text as `Stop::Summary`,
+    /// and an ordinary post-tool Diagnose answer still ends as `Stop::TurnEnd`
+    /// without a continuation prompt.
+    #[test]
+    fn when_running_summary_or_diagnose_given_ordinary_text_then_keeps_existing_ending() {
+        const SUMMARY_TEXT: &str =
+            "feat(code): bound the recovery streak\n\nThe recovery is bounded.\n";
+        const DIAGNOSIS_TEXT: &str = "# Diagnosis\n\nCorpus is healthy.";
+
+        struct Case {
+            name: &'static str,
+            phase: Phase,
+            bodies: Vec<String>,
+            start: Vec<Message>,
+            expected_requests: usize,
+            expected_summary: Option<&'static str>,
+            first_user: &'static str,
+        }
+
+        let cases = vec![
+            Case {
+                name: "Summary ordinary text",
+                phase: Phase::Summary,
+                bodies: vec![native_text(SUMMARY_TEXT)],
+                start: summary_transcript(),
+                expected_requests: 1,
+                expected_summary: Some(SUMMARY_TEXT),
+                first_user: "summarise the run",
+            },
+            Case {
+                name: "Diagnose ordinary post-tool Markdown",
+                phase: Phase::Diagnose,
+                bodies: vec![
+                    responses_call(
+                        "call-diag",
+                        "execute_script",
+                        serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                        None,
+                    ),
+                    responses_text(DIAGNOSIS_TEXT),
+                ],
+                start: vec![Message::system("sys"), Message::user("diagnose")],
+                expected_requests: 2,
+                expected_summary: None,
+                first_user: "diagnose",
+            },
+        ];
+
+        for case in cases {
+            let script = Script::new(case.bodies);
+            let config = if case.phase == Phase::Summary {
+                config(script.clone())
+            } else {
+                hybrid_config(script.clone())
+            };
+            let mut messages = case.start;
+
+            let stop = run_agent_loop(&mut messages, &config, case.phase, Source::None);
+
+            match case.expected_summary {
+                Some(expected) => match stop {
+                    Stop::Summary(Some(text)) => assert_eq!(
+                        text, expected,
+                        "{} must return the ordinary reply text unchanged",
+                        case.name
+                    ),
+                    Stop::Summary(None) => {
+                        panic!("{} must carry the reply text", case.name)
+                    }
+                    _ => panic!("{} must still stop as Summary", case.name),
+                },
+                None => assert!(
+                    matches!(stop, Stop::TurnEnd),
+                    "{} must still end the turn",
+                    case.name
+                ),
+            }
+            assert_eq!(
+                script.requests(),
+                case.expected_requests,
+                "{} must take exactly {} request(s)",
+                case.name,
+                case.expected_requests
+            );
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message.role == Role::User)
+                    .filter_map(|message| message.content.as_deref())
+                    .collect::<Vec<_>>(),
+                vec![case.first_user],
+                "{} must not append a continuation prompt",
+                case.name
+            );
+            if case.expected_summary.is_none() {
+                assert!(
+                    messages.iter().any(|message| {
+                        message.role == Role::Assistant
+                            && message.content.as_deref() == Some(DIAGNOSIS_TEXT)
+                    }),
+                    "{} must keep the ordinary diagnosis in the transcript",
+                    case.name
+                );
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

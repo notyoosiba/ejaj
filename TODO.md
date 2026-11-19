@@ -25,7 +25,7 @@
 | `T47` | `[x]` | `T46` | [Proposal 34C: Synchronous batch `tools.decide` and guardrails in `execute_script`](./.plans/PROPOSAL-34C-script-decide-tool.md) |
 | `T48` | `[x]` | `T47` | [Proposal 34D: Agent-loop `DecisionHandle` dispatch and dynamic `jeff` guidance](./.plans/PROPOSAL-34D-agent-loop-jeff-wiring.md) |
 | `T49` | `[x]` | `T48` | [Proposal 34E: Optional `Jeff` semantic corpus pre-triage in `ejaj --diagnose`](./.plans/PROPOSAL-34E-jeff-corpus-triage-digest.md) |
-| `T50` | `[ ]` | `T49` | [Proposal 35: `Phase::Code` premature commentary turn recovery](./.plans/PROPOSAL-35-code-phase-premature-commentary-recovery.md) |
+| `T50` | `[x]` | `T49` | [Proposal 35: `Phase::Code` premature commentary turn recovery](./.plans/PROPOSAL-35-code-phase-premature-commentary-recovery.md) |
 | `T51` | `[ ]` | `T50` | [Proposal 36: Mid-run API/transport failure recovery, proxy timeout retries & fallback gate](./.plans/PROPOSAL-36-mid-run-api-failure-retry-and-fallback-gate.md) |
 | `T52` | `[ ]` | `T51` | [Proposal 37: Path-scoped `tools.diff(path?)` and unintended test-deletion guardrails](./.plans/PROPOSAL-37-scoped-script-diff-and-test-deletion-guardrails.md) |
 | `T53` | `[ ]` | `T52` | [Proposal 38: Removed-surface consumer sweep and cross-test coupling audit](./.plans/PROPOSAL-38-removed-surface-consumer-sweep-and-cross-test-gates.md) |
