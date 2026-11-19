@@ -8,7 +8,7 @@
 
 use ejaj::prompts::{
     DIAGNOSE_SYSTEM_PROMPT, PLAN_SYSTEM_PROMPT, SPEC_KICKOFF_PROMPT, SPEC_SYSTEM_PROMPT,
-    SUMMARY_SYSTEM_PROMPT, TICKETS_SYSTEM_PROMPT, TRIAGE_SYSTEM_PROMPT,
+    SUMMARY_SYSTEM_PROMPT, TICKETS_SYSTEM_PROMPT, TRIAGE_KICKOFF_PROMPT, TRIAGE_SYSTEM_PROMPT,
 };
 
 /// The opening sentence every existing plan-prompt consumer already relies on.
@@ -1324,6 +1324,767 @@ fn when_other_prompts_given_change_then_keep_no_new_diff_mention() {
         assert!(
             !prompt.contains(PLAN_DIRTY_TREE_RECONNAISSANCE_BULLET),
             "{name} must not receive the appended plan reconnaissance bullet"
+        );
+    }
+}
+
+/// The removed-identifier sweep sentence the specification prompt must carry
+/// verbatim in workflow step 3, after the sentence forbidding a plain restatement
+/// of a plan decision and before workflow step 4.
+const SPEC_REMOVED_IDENTIFIER_SWEEP_SENTENCE: &str = "Whenever the confirmed Plan removes, renames, or relocates an existing function, type, route, command-line flag, DOM selector, or data-attribute/action identifier, run tools.grep separately for each removed or renamed literal or identifier across production code and test suites, rather than searching for a single representative name, and name every affected production file and every affected consumer test file in ### Module Architecture.";
+
+/// Workflow step 3 of the exported specification prompt, from its own lead-in
+/// sentence up to the start of workflow step 4.
+fn spec_workflow_step_three() -> &'static str {
+    let start = SPEC_SYSTEM_PROMPT
+        .find("3. **Define exact contracts and write implementation-ready stories and criteria:**")
+        .expect("SPEC_SYSTEM_PROMPT must keep workflow step 3");
+    let end = SPEC_SYSTEM_PROMPT
+        .find("4. **Hand over:**")
+        .expect("SPEC_SYSTEM_PROMPT must keep workflow step 4");
+    assert!(
+        start < end,
+        "workflow step 3 must stay before workflow step 4"
+    );
+    &SPEC_SYSTEM_PROMPT[start..end]
+}
+
+/// Core entry-point behavior: when the confirmed Plan removes an identifier, the
+/// exported specification prompt requires one search per removed or renamed
+/// literal and naming of every affected production and consumer test file.
+#[test]
+fn when_writing_specification_given_removed_identifier_then_prompt_requires_per_identifier_search_and_naming()
+ {
+    assert_eq!(
+        SPEC_SYSTEM_PROMPT
+            .matches(SPEC_REMOVED_IDENTIFIER_SWEEP_SENTENCE)
+            .count(),
+        1,
+        "SPEC_SYSTEM_PROMPT must contain the removed-identifier sweep sentence exactly once"
+    );
+    let step_three = spec_workflow_step_three();
+    assert!(
+        step_three.contains(SPEC_REMOVED_IDENTIFIER_SWEEP_SENTENCE),
+        "the removed-identifier sweep sentence must live inside workflow step 3"
+    );
+    assert!(
+        SPEC_SYSTEM_PROMPT.contains(&format!(
+            "implementation adds to it. {SPEC_REMOVED_IDENTIFIER_SWEEP_SENTENCE}\n4. **Hand over:**"
+        )),
+        "the sweep sentence must follow the no-restatement sentence and precede workflow step 4"
+    );
+    for needle in [
+        "run tools.grep separately for each removed or renamed literal or identifier",
+        "across production code and test suites",
+        "name every affected production file and every affected consumer test file in ### Module Architecture",
+    ] {
+        assert!(
+            step_three.contains(needle),
+            "workflow step 3 must contain `{needle}`"
+        );
+    }
+}
+
+/// Edge-case table over how many identifiers a confirmed Plan removes: a single
+/// literal, several literals, and none at all.
+const SPEC_REMOVED_IDENTIFIER_PLAN_CASES: &[(&str, &[&str])] = &[
+    ("one removed identifier", &["login_handler"]),
+    (
+        "several removed identifiers",
+        &[
+            "login_handler",
+            "SessionToken",
+            "\"/api/v1/sessions\" route",
+            "data-action=\"sign-out\"",
+        ],
+    ),
+    ("no removed identifier", &[]),
+];
+
+/// Edge-case table over several removed identifiers: a plan that removes or
+/// renames more than one literal must be told to search separately for each one
+/// instead of searching once for a representative name.
+#[test]
+fn when_writing_specification_given_several_removed_identifiers_then_prompt_requires_separate_search_for_each()
+ {
+    let step_three = spec_workflow_step_three();
+    let mut several_identifier_plans = 0usize;
+    for (plan, removed_identifiers) in SPEC_REMOVED_IDENTIFIER_PLAN_CASES {
+        if removed_identifiers.len() < 2 {
+            continue;
+        }
+        several_identifier_plans += 1;
+        assert!(
+            step_three.contains(
+                "run tools.grep separately for each removed or renamed literal or identifier"
+            ),
+            "a plan removing {count} identifiers ({plan}) must be told to search separately for each one",
+            count = removed_identifiers.len()
+        );
+        assert!(
+            step_three.contains("rather than searching for a single representative name"),
+            "a plan removing {count} identifiers ({plan}) must be told not to search for one representative name",
+            count = removed_identifiers.len()
+        );
+    }
+    assert_eq!(
+        several_identifier_plans, 1,
+        "the edge-case table must exercise a plan that removes several identifiers"
+    );
+}
+
+/// Empty/zero boundary: a plan that removes nothing owes no search beyond the
+/// existing reconnaissance, because the sweep stays conditional on the confirmed
+/// Plan removing, renaming, or relocating an identifier.
+#[test]
+fn when_writing_specification_given_no_removal_then_prompt_imposes_no_extra_search_beyond_reconnaissance()
+ {
+    let step_three = spec_workflow_step_three();
+    assert!(
+        SPEC_REMOVED_IDENTIFIER_SWEEP_SENTENCE.starts_with(
+            "Whenever the confirmed Plan removes, renames, or relocates an existing function"
+        ),
+        "the sweep must stay conditional on the confirmed Plan removing, renaming, or relocating an identifier"
+    );
+    let mut removal_free_plans = 0usize;
+    for (plan, removed_identifiers) in SPEC_REMOVED_IDENTIFIER_PLAN_CASES {
+        if !removed_identifiers.is_empty() {
+            continue;
+        }
+        removal_free_plans += 1;
+        let step_three_without_sweep =
+            step_three.replace(SPEC_REMOVED_IDENTIFIER_SWEEP_SENTENCE, "");
+        assert!(
+            !step_three_without_sweep.contains("tools.grep"),
+            "outside the conditional sweep, workflow step 3 must impose no search duty on a plan that removes nothing ({plan})"
+        );
+    }
+    assert_eq!(
+        removal_free_plans, 1,
+        "the edge-case table must exercise a plan that removes nothing"
+    );
+    assert_eq!(
+        step_three.matches("run tools.grep").count(),
+        1,
+        "the conditional removed-identifier sweep must stay workflow step 3's only search obligation"
+    );
+    assert!(
+        !SPEC_SYSTEM_PROMPT.is_empty() && !SPEC_KICKOFF_PROMPT.is_empty(),
+        "the exported specification prompts must stay non-empty"
+    );
+}
+
+/// Contract and invariant check: the template headings stay exactly once each in
+/// the required order, and no numeric-limit or authorization-boundary phrase
+/// reaches the specification prompt, which keeps the sweep sentence exactly once.
+#[test]
+fn when_writing_specification_given_existing_template_then_headings_and_forbidden_phrases_stay_unchanged()
+ {
+    assert_spec_template_headings_in_order();
+    let prompt = SPEC_SYSTEM_PROMPT.to_ascii_lowercase();
+    for forbidden in ["at most ", "no more than ", "maximum of ", "upper limit"] {
+        assert!(
+            !prompt.contains(forbidden),
+            "SPEC_SYSTEM_PROMPT must declare no numeric limit: `{forbidden}`"
+        );
+    }
+    for forbidden in [
+        "authorization header",
+        "access control",
+        "permission check",
+        "authenticate",
+    ] {
+        assert!(
+            !prompt.contains(forbidden),
+            "SPEC_SYSTEM_PROMPT must define no authorization boundary: `{forbidden}`"
+        );
+    }
+    assert_eq!(
+        SPEC_SYSTEM_PROMPT
+            .matches(SPEC_REMOVED_IDENTIFIER_SWEEP_SENTENCE)
+            .count(),
+        1,
+        "the appended sweep sentence must stay the prompt's only copy"
+    );
+}
+
+/// Contract and invariant check: workflow step 1 stays byte-identical to its
+/// pinned prefix, the dirty-tree sentence stays immediately before workflow step
+/// 2, and the steps keep the order 1, 2, 3, 4 with the sweep inside step 3.
+#[test]
+fn when_writing_specification_given_pinned_reconnaissance_step_then_step_order_and_prefix_stay_unchanged()
+ {
+    assert!(
+        SPEC_SYSTEM_PROMPT.contains(SPEC_PINNED_WORKFLOW_STEP_ONE_PREFIX),
+        "workflow step 1's pre-existing text must stay byte-identical up to the insertion point"
+    );
+    assert!(
+        SPEC_SYSTEM_PROMPT.contains(&format!(
+            "{SPEC_DIRTY_TREE_RECONNAISSANCE_SENTENCE}\n2. **Choose deep modules and the testing seams by policy:**"
+        )),
+        "the dirty-tree reconnaissance sentence must stay immediately before workflow step 2"
+    );
+    let step_one = SPEC_SYSTEM_PROMPT
+        .find(SPEC_PINNED_WORKFLOW_STEP_ONE_PREFIX)
+        .expect("workflow step 1 must keep its pinned prefix");
+    let dirty_tree = SPEC_SYSTEM_PROMPT
+        .find(SPEC_DIRTY_TREE_RECONNAISSANCE_SENTENCE)
+        .expect("workflow step 1 must keep the dirty-tree sentence");
+    let step_two = SPEC_SYSTEM_PROMPT
+        .find("2. **Choose deep modules and the testing seams by policy:**")
+        .expect("workflow step 2 must stay in place");
+    let step_three = SPEC_SYSTEM_PROMPT
+        .find("3. **Define exact contracts and write implementation-ready stories and criteria:**")
+        .expect("workflow step 3 must stay in place");
+    let sweep = SPEC_SYSTEM_PROMPT
+        .find(SPEC_REMOVED_IDENTIFIER_SWEEP_SENTENCE)
+        .expect("workflow step 3 must carry the sweep sentence");
+    let step_four = SPEC_SYSTEM_PROMPT
+        .find("4. **Hand over:**")
+        .expect("workflow step 4 must stay in place");
+    assert!(
+        step_one < dirty_tree
+            && dirty_tree < step_two
+            && step_two < step_three
+            && step_three < sweep
+            && sweep < step_four,
+        "the workflow must keep the order step 1, dirty-tree sentence, step 2, step 3, sweep, step 4"
+    );
+}
+
+/// Regression: the pre-existing specification prompt contracts -- opening and
+/// kickoff markers, workflow step text, handoff wording and the ordered template
+/// rules -- keep holding after the sweep sentence is appended.
+#[test]
+fn when_writing_specification_given_existing_prompt_contracts_then_all_pre_existing_tests_still_pass()
+ {
+    assert!(
+        SPEC_SYSTEM_PROMPT.starts_with(SPEC_OPENING_MARKER),
+        "SPEC_SYSTEM_PROMPT must keep its opening marker"
+    );
+    assert!(
+        SPEC_KICKOFF_PROMPT.starts_with(SPEC_KICKOFF_MARKER),
+        "SPEC_KICKOFF_PROMPT must keep its kickoff marker"
+    );
+    assert_spec_prompt_contains(&[
+        "3. **Define exact contracts and write implementation-ready stories and criteria:**",
+        "Wherever producer and consumer modules depend on one another, including a single dependency",
+        "Structure the user stories as independently verifiable vertical slices",
+        "4. **Hand over:** call `finish_spec` with the complete specification as a markdown document.",
+        "Rules for the document:",
+    ]);
+    assert_spec_template_headings_in_order();
+}
+
+/// The consumer-completion sentence the ticket prompt must append at the end of
+/// its specification-slicing step: every file that still references a surface
+/// the specification removes or renames is assigned to a ticket's scope.
+const TICKETS_CONSUMER_ASSIGNMENT_SENTENCE: &str = "Verify with tools.grep that every production and test file referencing an identifier, selector, action, or test-suite label removed or renamed by the specification is assigned to the scope_of_changes of a ticket.";
+
+/// Core entry-point behavior: when the specification removes or renames an
+/// identifier, selector, action, or test-suite label, slicing requires every
+/// production and test file that still references it to land in a ticket scope.
+#[test]
+fn when_slicing_tickets_given_removed_surface_references_then_prompt_requires_every_consumer_in_a_ticket_scope()
+ {
+    assert_tickets_prompt_contains(&[TICKETS_CONSUMER_ASSIGNMENT_SENTENCE]);
+    assert_eq!(
+        TICKETS_SYSTEM_PROMPT
+            .matches(TICKETS_CONSUMER_ASSIGNMENT_SENTENCE)
+            .count(),
+        1,
+        "the consumer-assignment sentence must appear exactly once in the whole ticket prompt"
+    );
+    let step_two = tickets_step_two();
+    assert_eq!(
+        step_two
+            .matches(TICKETS_CONSUMER_ASSIGNMENT_SENTENCE)
+            .count(),
+        1,
+        "the consumer-assignment sentence must appear exactly once in workflow step 2"
+    );
+    assert!(
+        step_two
+            .trim_end()
+            .ends_with(TICKETS_CONSUMER_ASSIGNMENT_SENTENCE),
+        "the consumer-assignment sentence must close workflow step 2 after the tracker-folding sentences and before step 3"
+    );
+}
+
+/// The coupled-target rule the ticket prompt must append to its
+/// verification-gate guidance: an edited file also exercised by another test
+/// target pulls that target into the focused gate and, when it needs an edit,
+/// into the ticket scope.
+const TICKETS_COUPLED_TARGET_RULE: &str = "When a later ticket removes or renames symbols, selectors, or suite names inside a file that another test target also exercises or inspects, include that coupled test target in the later ticket's focused verification_gate target list, and include it in scope_of_changes as well when it needs an edit; name both coupled test targets in the gate rather than prescribing a repository-wide run.";
+
+/// Return the exported ticket prompt's verification-gate guidance, the
+/// paragraph that follows the handoff schema and precedes the dependency rules.
+fn tickets_gate_guidance() -> &'static str {
+    let start = TICKETS_SYSTEM_PROMPT
+        .find("The `verification_gate` must demonstrate")
+        .expect("TICKETS_SYSTEM_PROMPT must keep its verification-gate guidance");
+    let end = TICKETS_SYSTEM_PROMPT
+        .find("Every `blocked_by` and `blocks` entry must name an id")
+        .expect("TICKETS_SYSTEM_PROMPT must keep the dependency rules after the gate guidance");
+    &TICKETS_SYSTEM_PROMPT[start..end]
+}
+
+/// Core entry-point behavior: a later ticket editing a file that another test
+/// target also exercises names that coupled target in its focused gate.
+#[test]
+fn when_gating_a_later_ticket_given_coupled_test_target_then_prompt_requires_it_in_focused_gate() {
+    assert_tickets_prompt_contains(&[TICKETS_COUPLED_TARGET_RULE]);
+    assert_eq!(
+        TICKETS_SYSTEM_PROMPT
+            .matches(TICKETS_COUPLED_TARGET_RULE)
+            .count(),
+        1,
+        "the coupled-target rule must appear exactly once in the whole ticket prompt"
+    );
+    let guidance = tickets_gate_guidance();
+    assert_eq!(
+        guidance.matches(TICKETS_COUPLED_TARGET_RULE).count(),
+        1,
+        "the coupled-target rule must appear exactly once in the verification-gate guidance"
+    );
+}
+
+/// Edge-case table, no-edit case: a coupled test target that needs no edit is
+/// named in the focused gate only, and scope inclusion stays conditional on an
+/// edit.
+#[test]
+fn when_gating_a_later_ticket_given_coupled_target_needs_no_edit_then_prompt_requires_gate_only_inclusion()
+ {
+    let guidance = tickets_gate_guidance();
+    for needle in [
+        "include that coupled test target in the later ticket's focused verification_gate target list",
+        "name both coupled test targets in the gate rather than prescribing a repository-wide run",
+    ] {
+        assert!(
+            guidance.contains(needle),
+            "the verification-gate guidance must contain `{needle}`"
+        );
+    }
+    let rule = guidance
+        .split_inclusive(';')
+        .find(|sentence| sentence.contains("include that coupled test target"))
+        .expect("the verification-gate guidance must state the coupled-target rule");
+    let gate_only = rule
+        .split(", and include it in scope_of_changes")
+        .next()
+        .expect("the rule must separate gate inclusion from scope inclusion");
+    assert!(
+        gate_only.contains("focused verification_gate target list"),
+        "the coupled target must join the focused gate without requiring an edit: {gate_only}"
+    );
+    assert!(
+        !gate_only.contains("when it needs an edit"),
+        "gate inclusion must be unconditional, while only scope inclusion waits for an edit: {gate_only}"
+    );
+    assert!(
+        rule.contains("include it in scope_of_changes as well when it needs an edit"),
+        "scope inclusion must stay conditional on the coupled target needing an edit: {rule}"
+    );
+}
+
+/// Edge-case table, edit case: a coupled test target that needs an edit lands in
+/// both the focused gate and the ticket's scope of changes.
+#[test]
+fn when_gating_a_later_ticket_given_coupled_target_needs_edit_then_prompt_requires_gate_and_scope_inclusion()
+ {
+    let guidance = tickets_gate_guidance();
+    for needle in [
+        "include that coupled test target in the later ticket's focused verification_gate target list",
+        "include it in scope_of_changes as well when it needs an edit",
+        "name both coupled test targets in the gate rather than prescribing a repository-wide run",
+    ] {
+        assert!(
+            guidance.contains(needle),
+            "the verification-gate guidance must contain `{needle}`"
+        );
+    }
+    let rule = guidance
+        .split_inclusive(';')
+        .find(|sentence| sentence.contains("include that coupled test target"))
+        .expect("the verification-gate guidance must state the coupled-target rule");
+    let scope_clause = rule
+        .split(", and include it in scope_of_changes")
+        .nth(1)
+        .expect("the rule must state when the coupled target belongs in scope_of_changes");
+    assert!(
+        scope_clause.contains("as well when it needs an edit"),
+        "scope inclusion must name the edit case explicitly: {scope_clause}"
+    );
+}
+
+/// Contract and invariant check: appending the consumer-assignment sentence and
+/// the coupled-target rule leaves the handoff schema's eleven fields, the single
+/// expand-migrate-contract sequencing statement, the only-sources-of-task-scope
+/// line, and the five-step workflow unchanged.
+#[test]
+fn when_slicing_tickets_given_existing_handoff_then_fields_sequence_and_scope_sources_stay_unchanged()
+ {
+    assert_ticket_fields_in_order();
+    assert_eq!(
+        TICKETS_SYSTEM_PROMPT
+            .matches("expand, migrate, contract")
+            .count(),
+        1,
+        "Step 3 must remain the sole source of expand-migrate-contract sequencing"
+    );
+
+    let scope_line = TICKETS_SYSTEM_PROMPT
+        .lines()
+        .find(|line| line.contains("only sources of task scope"))
+        .expect("the ticket prompt must name the sources of task scope");
+    assert!(
+        scope_line.contains("The specification below and the live codebase"),
+        "the only scope sources must stay the specification and the live codebase: {scope_line}"
+    );
+    assert!(
+        !scope_line.contains("Plan"),
+        "the scope sources must not include the Plan: {scope_line}"
+    );
+    assert!(
+        !scope_line.contains(".plan/"),
+        "the scope sources must not include tracker documents: {scope_line}"
+    );
+
+    let workflow_start = TICKETS_SYSTEM_PROMPT
+        .find("## Workflow")
+        .expect("TICKETS_SYSTEM_PROMPT must keep its workflow heading");
+    let workflow_end = TICKETS_SYSTEM_PROMPT
+        .find("Scope every ticket behaviourally:")
+        .expect("TICKETS_SYSTEM_PROMPT must end the workflow before the behavioural scoping note");
+    let workflow = &TICKETS_SYSTEM_PROMPT[workflow_start..workflow_end];
+    let steps: Vec<&str> = workflow
+        .lines()
+        .filter(|line| {
+            line.chars().next().is_some_and(|c| c.is_ascii_digit()) && line.contains(". **")
+        })
+        .collect();
+    assert_eq!(
+        steps.len(),
+        5,
+        "the ticket prompt must keep exactly its five existing workflow steps: {steps:?}"
+    );
+    for (header, step) in [
+        "1. **Inspect the codebase (read-only) with `execute_script`:** ",
+        "2. **Slice the specification into vertical slices:**",
+        "3. **Sequence a wide mechanical change as expand, migrate, contract:**",
+        "4. **Look for prefactoring first:**",
+        "5. **Hand over:** call `finish_tickets` with the whole set.",
+    ]
+    .iter()
+    .zip(steps.iter())
+    {
+        assert!(
+            step.starts_with(header),
+            "workflow step must stay `{header}`, found `{step}`"
+        );
+    }
+    assert!(
+        !TICKETS_SYSTEM_PROMPT.contains("6. **"),
+        "the ticket prompt must not gain a sixth workflow step"
+    );
+}
+
+/// Regression: the pre-existing ticket prompt contracts -- opening, workflow
+/// steps, tracker folding, handoff wording, and the narrow gate policy -- keep
+/// holding after the two appends.
+#[test]
+fn when_slicing_tickets_given_existing_prompt_contracts_then_all_pre_existing_tests_still_pass() {
+    assert_tickets_prompt_contains(&[
+        "Turn the specification below into an ordered set of tickets without prompting the user.",
+        "## Workflow",
+        TICKETS_TRACKER_FOLDING_NEEDLE,
+        "Batch small same-shape edits into one ticket only when they share one verification gate",
+        "5. **Hand over:** call `finish_tickets` with the whole set.",
+        "Use a narrow test selection (`cargo test <module>::tests`) for a touched module, or a target selection such as `cargo test --test <target>` for the touched test binary",
+        "never prescribe repository-wide tests or lint (`cargo test`, `cargo clippy`) as a ticket gate",
+        "the harness owns the full-suite and lint runs",
+    ]);
+    assert_ticket_fields_in_order();
+    assert_eq!(
+        TICKETS_SYSTEM_PROMPT
+            .matches("expand, migrate, contract")
+            .count(),
+        1,
+        "Step 3 must remain the sole source of expand-migrate-contract sequencing"
+    );
+}
+
+/// The orphaned-consumer and cross-ticket ordering audit sentence the triage
+/// prompt must append at the end of its ticket-audit step, after the existing
+/// evidence sentence and before the classification step.
+const TRIAGE_CONSUMER_AUDIT_SENTENCE: &str = "For every symbol, selector, attribute, route, or suite title removed or renamed by the specification or a draft ticket, search the whole repository including test suites with tools.grep; a test file that references a removed or renamed contract while no draft ticket includes that file in its scope_of_changes is a concrete broken-consumer omission, classified needs-info by default and naming the exact orphaned file and line in blocker_explanation and notes, reserving ready-for-human for a missing product decision; when an earlier ticket gates one test target while a later ticket removes or renames content in a file that the earlier target directly references without re-verifying or updating the earlier target in the later ticket, report that cross-ticket ordering omission with file-and-line evidence, distinguishing it from a legitimate narrow gate.";
+
+/// Core entry-point behavior: the exported triage prompt requires a whole
+/// repository consumer search for every removed or renamed surface, and the
+/// audit sentence appears verbatim once inside the ticket-audit step.
+#[test]
+fn when_auditing_tickets_given_removed_surface_then_prompt_requires_whole_repository_consumer_search()
+ {
+    assert_triage_step_two_contains(&[TRIAGE_CONSUMER_AUDIT_SENTENCE]);
+    assert_eq!(
+        TRIAGE_SYSTEM_PROMPT
+            .matches(TRIAGE_CONSUMER_AUDIT_SENTENCE)
+            .count(),
+        1,
+        "the consumer audit sentence must appear exactly once in the whole triage prompt"
+    );
+    assert_eq!(
+        triage_step_two()
+            .matches(TRIAGE_CONSUMER_AUDIT_SENTENCE)
+            .count(),
+        1,
+        "the consumer audit sentence must appear exactly once in the ticket-audit step"
+    );
+    assert!(
+        triage_step_two()
+            .trim_end()
+            .ends_with(TRIAGE_CONSUMER_AUDIT_SENTENCE),
+        "the consumer audit sentence must close workflow step 2 after the existing evidence sentence"
+    );
+    assert!(
+        TRIAGE_SYSTEM_PROMPT.contains(&format!(
+            "restatement of the title or the objective is not evidence. {TRIAGE_CONSUMER_AUDIT_SENTENCE}\n\n3. **Classify each draft ticket**"
+        )),
+        "the consumer audit sentence must follow the existing evidence sentence and precede workflow step 3"
+    );
+    for needle in [
+        "For every symbol, selector, attribute, route, or suite title removed or renamed",
+        "search the whole repository including test suites with tools.grep",
+        "a test file that references a removed or renamed contract while no draft ticket includes that file in its scope_of_changes is a concrete broken-consumer omission",
+    ] {
+        assert!(
+            triage_step_two().contains(needle),
+            "the ticket-audit step must contain `{needle}`"
+        );
+    }
+}
+
+/// Edge-case table over the orphaned consumer, the coupled re-verification and
+/// the legitimate narrow gate: an orphaned test consumer maps to needs-info with
+/// its exact file and line as evidence, a later edit invalidating an earlier
+/// gate maps to a cross-ticket ordering omission, and a legitimate narrow gate
+/// stays acceptable.
+const TRIAGE_CONSUMER_AUDIT_CASES: &[(&str, &[&str])] = &[
+    (
+        "orphaned test consumer",
+        &[
+            "a test file that references a removed or renamed contract while no draft ticket includes that file in its scope_of_changes",
+            "is a concrete broken-consumer omission",
+            "classified needs-info by default",
+            "naming the exact orphaned file and line in blocker_explanation and notes",
+            "reserving ready-for-human for a missing product decision",
+        ],
+    ),
+    (
+        "coupled re-verification",
+        &[
+            "when an earlier ticket gates one test target while a later ticket removes or renames content in a file that the earlier target directly references",
+            "without re-verifying or updating the earlier target in the later ticket",
+            "report that cross-ticket ordering omission with file-and-line evidence",
+        ],
+    ),
+    (
+        "legitimate narrow gate",
+        &[
+            "distinguishing it from a legitimate narrow gate",
+            "A gate that selects the touched module or one focused test target is narrow rather than incomplete",
+            "do not flag it merely because the specification describes broader tests or lint that the transition gate and the review phase own",
+        ],
+    ),
+];
+
+/// Edge-case table: each audited consumer case is classified as the prompt
+/// states, with needs-info as the orphaned-consumer default and ready-for-human
+/// reserved for a missing product decision.
+#[test]
+fn when_auditing_tickets_given_orphaned_test_consumer_then_prompt_requires_needs_info_with_file_and_line_evidence()
+ {
+    let step_two = triage_step_two();
+    for (case, needles) in TRIAGE_CONSUMER_AUDIT_CASES {
+        for needle in *needles {
+            assert!(
+                step_two.contains(needle),
+                "the ticket-audit step must contain `{needle}` for the {case} case"
+            );
+        }
+    }
+    assert!(
+        !step_two.contains("ready-for-human by default"),
+        "an orphaned test consumer must not default to ready-for-human"
+    );
+    assert!(
+        !step_two.contains("classified ready-for-human"),
+        "only a missing product decision may reserve ready-for-human"
+    );
+}
+
+/// Edge-case table: a later edit that invalidates an earlier ticket's gated test
+/// target is reported as a cross-ticket ordering omission with file-and-line
+/// evidence, never as a legitimate narrow gate.
+#[test]
+fn when_auditing_tickets_given_later_edit_invalidates_earlier_gate_then_prompt_reports_cross_ticket_ordering_omission()
+ {
+    let step_two = triage_step_two();
+    for needle in [
+        "when an earlier ticket gates one test target while a later ticket removes or renames content in a file that the earlier target directly references without re-verifying or updating the earlier target in the later ticket",
+        "report that cross-ticket ordering omission with file-and-line evidence",
+        "distinguishing it from a legitimate narrow gate",
+    ] {
+        assert!(
+            step_two.contains(needle),
+            "the ticket-audit step must contain `{needle}`"
+        );
+    }
+    let ordering_clause = step_two
+        .split("when an earlier ticket gates one test target")
+        .nth(1)
+        .expect("the ticket-audit step must state the cross-ticket ordering case")
+        .split(';')
+        .next()
+        .expect("the cross-ticket ordering case must have a body");
+    assert!(
+        ordering_clause.contains("without re-verifying or updating the earlier target in the later ticket"),
+        "the cross-ticket finding must stay conditional on the later ticket skipping re-verification: {ordering_clause}"
+    );
+    assert!(
+        step_two.contains(
+            "A gate that selects the touched module or one focused test target is narrow rather than incomplete"
+        ),
+        "a legitimate narrow gate must stay acceptable after the audit sentence is appended"
+    );
+    assert!(
+        !step_two.contains(
+            "A gate that selects the touched module or one focused test target is a cross-ticket ordering omission"
+        ),
+        "a legitimate narrow gate must never be reported as a cross-ticket ordering omission"
+    );
+}
+
+/// Contract and invariant check: appending the audit sentence leaves the legacy
+/// ticket-audit needles, the shared-story narrowing wording, the narrow-gate
+/// acceptance sentence, the five wire states, the kickoff prompt and the
+/// dependency-preservation rules unchanged.
+#[test]
+fn when_auditing_tickets_given_existing_triage_contract_then_legacy_narrowing_and_wire_states_stay_unchanged()
+ {
+    let step_two = triage_step_two();
+    for legacy in TRIAGE_LEGACY_STEP_TWO_NEEDLES {
+        assert!(
+            step_two.contains(legacy),
+            "Step 2 of TRIAGE_SYSTEM_PROMPT must keep the legacy wording `{legacy}`"
+        );
+    }
+    let narrowing = "narrow that ticket's `acceptance_criteria` in its Agent Brief to the criteria its own scope implements";
+    assert_eq!(
+        step_two.matches(narrowing).count(),
+        1,
+        "Step 2 must keep the shared-story narrowing wording exactly once"
+    );
+    for unconditional in [
+        "Always narrow",
+        "always narrow",
+        "narrow every ticket's `acceptance_criteria`",
+    ] {
+        assert!(
+            !step_two.contains(unconditional),
+            "the narrowing directive must stay conditional, never `{unconditional}`"
+        );
+    }
+    assert!(
+        step_two.contains(
+            "A gate that selects the touched module or one focused test target is narrow rather than incomplete"
+        ),
+        "the narrow-gate acceptance sentence must stay in Step 2"
+    );
+
+    for state in [
+        "ready-for-agent",
+        "ready-for-human",
+        "needs-info",
+        "done",
+        "wontfix",
+    ] {
+        assert!(
+            TRIAGE_SYSTEM_PROMPT.contains(state),
+            "TRIAGE_SYSTEM_PROMPT must keep the wire state {state}"
+        );
+    }
+    for retired in [
+        "needs-clarification",
+        "not-actionable",
+        "ready_for_agent",
+        "ready_for_human",
+        "needs_info",
+    ] {
+        assert!(
+            !TRIAGE_SYSTEM_PROMPT.contains(retired),
+            "TRIAGE_SYSTEM_PROMPT must not name the retired wire value {retired}"
+        );
+    }
+
+    for brief_rule in [
+        "the draft ticket's own dependency ids from its YAML front matter under ## Original Tickets, unchanged",
+        "Never add a dependency, never drop one, never repeat one",
+        "Carry the dependencies the draft ticket declared in its YAML front matter, unchanged, in the brief's blocked_by",
+    ] {
+        assert!(
+            TRIAGE_SYSTEM_PROMPT.contains(brief_rule),
+            "TRIAGE_SYSTEM_PROMPT must keep its dependency-preservation rule `{brief_rule}`"
+        );
+    }
+
+    assert!(
+        TRIAGE_KICKOFF_PROMPT
+            .starts_with("The tickets agent has handed over the draft ticket set, and no ticket has run yet."),
+        "TRIAGE_KICKOFF_PROMPT must keep its opening sentence"
+    );
+    assert!(
+        TRIAGE_KICKOFF_PROMPT.ends_with(
+            "Never ask the user anything, and never end your turn without the handoff.\n\n"
+        ),
+        "TRIAGE_KICKOFF_PROMPT must keep its closing sentence"
+    );
+    assert!(
+        !TRIAGE_KICKOFF_PROMPT.contains(TRIAGE_CONSUMER_AUDIT_SENTENCE),
+        "the kickoff prompt must stay unchanged by the audit sentence"
+    );
+}
+
+/// Regression: the pre-existing triage prompt contracts -- opening, workflow
+/// steps, category and state sections, the Agent Brief and output rules -- keep
+/// holding after the audit sentence is appended.
+#[test]
+fn when_auditing_tickets_given_existing_prompt_contracts_then_all_pre_existing_tests_still_pass() {
+    for needle in [
+        "Classify the draft ticket set below and hand the classification over with finish_triage, without asking the user anything.",
+        "1. **Inspect the repository (read-only) with execute_script:**",
+        "2. **Audit every draft ticket against what you found:**",
+        "3. **Classify each draft ticket** as exactly one category and exactly one state",
+        "4. **Hand the whole report over with finish_triage:**",
+        "## Categories (the category field)",
+        "## States (the state field)",
+        "## The Agent Brief (ready-for-agent only)",
+        "## Output rules",
+        "No other value exists.",
+    ] {
+        assert!(
+            TRIAGE_SYSTEM_PROMPT.contains(needle),
+            "TRIAGE_SYSTEM_PROMPT must keep `{needle}`"
+        );
+    }
+    assert!(
+        !TRIAGE_SYSTEM_PROMPT.contains("\n5. **"),
+        "the triage prompt must not gain a fifth workflow step"
+    );
+    for legacy in TRIAGE_LEGACY_STEP_TWO_NEEDLES {
+        assert!(
+            triage_step_two().contains(legacy),
+            "Step 2 of TRIAGE_SYSTEM_PROMPT must keep the legacy wording `{legacy}`"
         );
     }
 }

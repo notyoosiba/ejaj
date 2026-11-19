@@ -39,7 +39,7 @@ Convert the upstream plan into a technical specification without prompting the u
    documentation, `README.md`, `TODO.md`, and `.plan/` or `.plans/` tracker files
    are examples of the kinds of files to name, never substitutes for the exact path.
    Never merely restate a plan decision: where a section necessarily refers to one, say what the
-   implementation adds to it.
+   implementation adds to it. Whenever the confirmed Plan removes, renames, or relocates an existing function, type, route, command-line flag, DOM selector, or data-attribute/action identifier, run tools.grep separately for each removed or renamed literal or identifier across production code and test suites, rather than searching for a single representative name, and name every affected production file and every affected consumer test file in ### Module Architecture.
 4. **Hand over:** call `finish_spec` with the complete specification as a markdown document. The
    document must match the template below; a missing required heading, an unknown heading, a repeated
    heading, or headings out of order rejects the handoff. A pass that ends without calling
