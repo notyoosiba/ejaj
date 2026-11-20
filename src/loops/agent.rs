@@ -519,6 +519,11 @@ pub(crate) struct AgentAttempt {
     /// The invocation's accumulated telemetry.
     pub telemetry: LoopTelemetry,
     /// The failure text the trajectory records, when the stop was a failure.
+    //
+    // Production paths obtain the detail straight from the loop's internal
+    // `LoopFailure`; the returned field's only consumers are the tests below
+    // that assert the trajectory JSON, so a plain build sees no readers.
+    #[allow(dead_code)]
     pub failure_detail: Option<String>,
     /// Whether the retry policy judged the failure one no further attempt can
     /// fix.
