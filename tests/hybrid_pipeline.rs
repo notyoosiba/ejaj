@@ -487,6 +487,33 @@ fn triage_request_index(transport: &common::ScriptedTransport) -> usize {
         .expect("the run made a triage request")
 }
 
+/// The position of the one clarification request the run made, located by its
+/// terminal user message on either wire format.
+fn clarification_request_index(transport: &common::ScriptedTransport) -> usize {
+    transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|body| {
+            let items = body["messages"]
+                .as_array()
+                .or_else(|| body["input"].as_array());
+            let terminal = items.and_then(|items| {
+                items.iter().rev().find_map(|message| {
+                    if message["role"] == "user" {
+                        message["content"].as_str().map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            });
+            terminal
+                .is_some_and(|text| text.starts_with(ejaj::prompts::CLARIFICATION_KICKOFF_MARKER))
+        })
+        .expect("the run made a clarification request")
+}
+
 /// The mode still splits by what a phase does: the additional triage audit
 /// inspects and designs, so hybrid routes it to the giga beside plan, spec,
 /// tickets and review, while the code phase stays on the mid. Summary always
@@ -558,6 +585,82 @@ fn when_triaging_tickets_given_hybrid_mode_then_routes_the_audit_to_giga() {
     // The report the audit produced landed beside the plan and the spec.
     assert!(dir.join("ticket-triage.md").is_file());
     assert_eq!(config.provider(Phase::Triage).name(), "responses");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A blocked needs-info triage stop runs one clarification turn, and hybrid
+/// routes that turn to the giga provider immediately after the triage audit
+/// instead of falling back to the mid provider or running the queue.
+#[test]
+fn when_triaging_given_needs_info_stop_in_hybrid_mode_then_routes_clarification_to_giga() {
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::AsksQuestion),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone())
+        .with_giga(
+            common::test_giga_url(),
+            common::test_giga_model(),
+            Some(common::TEST_API_KEY.to_string()),
+        )
+        .with_mode(Mode::Hybrid);
+    assert_hybrid_routing(&config);
+
+    let dir = scratch_dir();
+    let repository = common::TempRepo::at(dir.clone());
+    repository.commit_baseline();
+
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &dir);
+    assert!(
+        matches!(step, Step::Retry),
+        "a needs-info triage stop with an asking clarification leaves a clean retry: {step:?}"
+    );
+
+    let requests = transport.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        5,
+        "plan, spec, tickets, triage and clarification -- no code or summary request"
+    );
+    assert!(
+        requests[0].to_string().contains(common::PLAN_MARKER),
+        "the first request is the plan pass"
+    );
+    assert!(
+        requests[1].to_string().contains(common::SPEC_MARKER),
+        "the second request is the spec pass"
+    );
+    assert!(
+        requests[2].to_string().contains(common::TICKETS_MARKER),
+        "the third request is the tickets pass"
+    );
+    assert_eq!(
+        triage_request_index(&transport),
+        3,
+        "the triage request follows the three handoff writes"
+    );
+    assert_eq!(
+        clarification_request_index(&transport),
+        4,
+        "the clarification request immediately follows triage and is the last request"
+    );
+
+    let urls = transport.urls_called.lock().unwrap().clone();
+    assert_eq!(urls.len(), 5, "one URL recorded per provider request");
+    assert_eq!(
+        urls[3],
+        common::test_giga_url(),
+        "the triage request must run on the giga provider"
+    );
+    assert_eq!(
+        urls[4],
+        common::test_giga_url(),
+        "the clarification turn must run on the giga provider"
+    );
+    assert_hybrid_routing(&config);
 
     let _ = fs::remove_dir_all(&dir);
 }

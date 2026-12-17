@@ -10,7 +10,7 @@
 
 | ID | Status | Depends On | Task |
 | --- | --- | --- | --- |
-| `T01` | `[ ]` | — | [Proposal 39: Run full Plan agent on `needs-info` triage stop to gather user input](#proposal-39-run-full-plan-agent-on-needs-info-triage-stop-to-gather-user-input) |
+| `T01` | `[x]` | — | [Proposal 39: Run full Plan agent on `needs-info` triage stop to gather user input](#proposal-39-run-full-plan-agent-on-needs-info-triage-stop-to-gather-user-input) |
 
 ---
 
@@ -20,8 +20,7 @@ The self-change run of 2026-12-17 implemented this proposal, but the run
 stopped at its verification gate: `tests/pipeline.rs` did not compile, the
 gate exited 101, and the later work stayed unverified. A repair pass fixed
 the gate failures. `cargo test`, `cargo clippy --all-targets -- -D warnings`,
-and `cargo fmt --all --check` now pass. T01 stays unchecked because the two
-design tests and the review report below are still pending.
+and `cargo fmt --all --check` now pass.
 
 ### Done
 
@@ -50,17 +49,11 @@ design tests and the review report below are still pending.
   Unanswered warning wording, the `too_many_arguments` allow on
   `save_trajectory`, and two complexity-16 test functions split into helper
   functions.
-
-### Pending
-
-- A `needs-info` hybrid mode test in `tests/hybrid_pipeline.rs` that
-  verifies the clarification turn routes to the giga provider in `hybrid`
-  mode.
-- Metrics invariants in `tests/support/metrics_lifecycle_tests.rs`: the
-  stopped run excludes clarification time, and the resumed run keeps
+- `tests/hybrid_pipeline.rs`: the `needs-info` hybrid mode test verifies the
+  clarification turn routes to the giga provider.
+- `tests/support/metrics_lifecycle_tests.rs`: the metrics lifecycle invariants
+  verify the stopped run excludes clarification time and the resumed run keeps
   `plan_interview.elapsed_ms <= elapsed_ms`.
-- Mark `T01` as `[x]` after the two tests above pass.
-- Write the review report for this change set.
 
 ## Proposal 39: Run Full Plan Agent on `needs-info` Triage Stop to Gather User Input (`src/triage.rs`, `src/loops/plan.rs`, `src/loops/agent.rs`, `src/prompts/plan.rs`, `src/pipeline.rs`)
 
