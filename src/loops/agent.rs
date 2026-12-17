@@ -75,6 +75,10 @@ const MAX_TRUNCATION_RECOVERIES: usize = 2;
 /// complete either its intended prose or the tool call it meant to make.
 const TRUNCATION_RECOVERY_INSTRUCTION: &str = "The assistant reply above was cut off. Continue from that partial reply and complete the intended response or tool call. Do not repeat completed content.";
 
+/// The tool result rejecting `finish_plan` during a clarification turn until
+/// the model has asked the user its question.
+const CLARIFICATION_HANDOFF_REJECTION: &str = "A clarification turn must ask the user its clarifying question before any plan handoff. Ask your clarifying question with concrete options and a recommendation, and end your turn waiting for the user's answer rather than answering on the user's behalf.";
+
 /// How many consecutive commentary-only tool-free turns one invocation may
 /// nudge before accepting a further tool-free reply as the turn's end.
 const MAX_COMMENTARY_CONTINUATIONS: usize = 2;
@@ -345,6 +349,13 @@ impl FailureKind {
     }
 }
 
+/// How the plan loop treats a handoff and premature status commentary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanTurnMode {
+    Standard,
+    ClarificationRequired,
+}
+
 // The transcript's spacing, framing and flush policy lives in the shared output
 // coordinator ([`status::shared`]): the model's narration is written as
 // [`status::OutputKind::Narration`] and a permanent call line as
@@ -392,6 +403,7 @@ pub(crate) fn run_agent_loop(
         source,
         InvocationContext::default(),
         None,
+        PlanTurnMode::Standard,
     )
 }
 
@@ -450,7 +462,15 @@ pub(crate) fn run_agent_loop_with_context(
     source: Source<'_>,
     invocation: InvocationContext<'_>,
 ) -> Stop {
-    run_agent_loop_in(messages, config, phase, source, invocation, None)
+    run_agent_loop_in(
+        messages,
+        config,
+        phase,
+        source,
+        invocation,
+        None,
+        PlanTurnMode::Standard,
+    )
 }
 
 /// The same loop with an optional ephemeral queue-contribution accumulator.
@@ -475,6 +495,28 @@ pub(crate) fn run_agent_loop_with_contributions(
         source,
         InvocationContext::default(),
         contributions,
+        PlanTurnMode::Standard,
+    )
+}
+
+/// The same plan loop in clarification-required mode: an unwarranted
+/// `finish_plan` is rejected so the agent asks the user its clarifying
+/// question and waits.
+pub(crate) fn run_agent_loop_clarification_in(
+    messages: &mut Vec<Message>,
+    config: &Config,
+    phase: Phase,
+    source: Source<'_>,
+    invocation: InvocationContext<'_>,
+) -> Stop {
+    run_agent_loop_in(
+        messages,
+        config,
+        phase,
+        source,
+        invocation,
+        None,
+        PlanTurnMode::ClarificationRequired,
     )
 }
 
@@ -486,6 +528,7 @@ fn run_agent_loop_in(
     source: Source<'_>,
     invocation: InvocationContext<'_>,
     contributions: Option<&mut crate::timing::QueueContributions>,
+    mode: PlanTurnMode,
 ) -> Stop {
     let mut ignored_narration = None;
     let mut telemetry = LoopTelemetry::default();
@@ -500,6 +543,7 @@ fn run_agent_loop_in(
         &mut ignored_narration,
         &mut telemetry,
         &clock,
+        mode,
     );
     stop
 }
@@ -575,6 +619,7 @@ pub(crate) fn run_agent_loop_attempt_in(
         &mut narration,
         &mut telemetry,
         &clock,
+        PlanTurnMode::Standard,
     );
     let tool_activity = summarize_tool_activity(messages);
     AgentAttempt {
@@ -713,6 +758,7 @@ enum ParsedCall {
 /// The per-turn state one assistant call group shares.
 struct CallRunner<'a, 'b> {
     phase: Phase,
+    plan_turn_mode: PlanTurnMode,
     source: Source<'a>,
     step: usize,
     invocation: InvocationContext<'a>,
@@ -789,14 +835,7 @@ impl CallRunner<'_, '_> {
     ) -> ParsedCall {
         match tool {
             Tool::FinishPlan(plan) if self.phase == Phase::Plan => {
-                let outcome = self.handoff(
-                    messages,
-                    assistant_index,
-                    call,
-                    waiting,
-                    Stop::Handoff(plan),
-                );
-                ParsedCall::Handoff(outcome)
+                self.finish_plan(messages, assistant_index, call, waiting, plan)
             }
             Tool::FinishSpec(spec) if self.phase == Phase::Spec => {
                 let outcome =
@@ -839,6 +878,35 @@ impl CallRunner<'_, '_> {
             }
             tool => self.run_command(call, tool),
         }
+    }
+
+    /// Handle `finish_plan`: a clarification turn must ask the user before
+    /// handing off, so an unwarranted call is rejected as a tool result;
+    /// every other case hands off exactly as before.
+    fn finish_plan(
+        &mut self,
+        messages: &mut [Message],
+        assistant_index: usize,
+        call: &ToolCall,
+        waiting: bool,
+        plan: Plan,
+    ) -> ParsedCall {
+        if self.plan_turn_mode == PlanTurnMode::ClarificationRequired && !waiting {
+            let (display, result, elapsed) =
+                self.reject(call, CLARIFICATION_HANDOFF_REJECTION.to_string());
+            return ParsedCall::Run {
+                display,
+                result,
+                elapsed,
+            };
+        }
+        ParsedCall::Handoff(self.handoff(
+            messages,
+            assistant_index,
+            call,
+            waiting,
+            Stop::Handoff(plan),
+        ))
     }
 
     /// Clear the status line, drop the handoff call and every call after it
@@ -1057,6 +1125,7 @@ fn run_agent_loop_capturing(
     last_narration: &mut Option<String>,
     telemetry: &mut LoopTelemetry,
     clock: &dyn Clock,
+    mode: PlanTurnMode,
 ) -> (Stop, LoopFailure) {
     let started = clock.now();
     let (stop, steps_taken, failure) = run_agent_loop_inner(
@@ -1068,6 +1137,7 @@ fn run_agent_loop_capturing(
         contributions,
         last_narration,
         telemetry,
+        mode,
     );
     telemetry.elapsed_ms = floor_duration_millis(clock.now().saturating_sub(started));
     if let Err(error) = save_trajectory(
@@ -1096,6 +1166,7 @@ fn run_agent_loop_inner(
     mut contributions: Option<&mut crate::timing::QueueContributions>,
     last_narration: &mut Option<String>,
     telemetry: &mut LoopTelemetry,
+    mode: PlanTurnMode,
 ) -> (Stop, usize, LoopFailure) {
     // Drawn before every blocking operation below and erased before every
     // write; Drop covers the error returns and the final break. The size shown
@@ -1296,6 +1367,7 @@ fn run_agent_loop_inner(
                 &mut consecutive_recoveries,
                 &mut consecutive_continuations,
                 telemetry,
+                mode,
             ) {
                 return (stop, step, LoopFailure::none());
             }
@@ -1309,6 +1381,7 @@ fn run_agent_loop_inner(
 
         let mut runner = CallRunner {
             phase,
+            plan_turn_mode: mode,
             source,
             step,
             invocation,
@@ -1353,30 +1426,33 @@ fn run_agent_loop_inner(
 
 /// The phase-appropriate continuation prompt appended when a control-tool phase
 /// emits mid-turn status commentary without calling a tool or asking the user.
-fn premature_turn_continuation_instruction(phase: Phase) -> &'static str {
-    match phase {
-        Phase::Plan => {
+fn premature_turn_continuation_instruction(phase: Phase, mode: PlanTurnMode) -> &'static str {
+    match (phase, mode) {
+        (Phase::Plan, PlanTurnMode::ClarificationRequired) => {
+            "The assistant reply above ended with status commentary without asking the user your clarifying question. Do not reply with status commentary alone: ask the user your clarifying question explicitly, with concrete options and a recommendation, and wait for the user's answer."
+        }
+        (Phase::Plan, PlanTurnMode::Standard) => {
             "The assistant reply above ended with status commentary without calling `finish_plan` or asking the user a question. Do not reply with status commentary alone: if no blocking decision remains, call `finish_plan` now with the complete plan; otherwise ask the user your blocking question explicitly and wait."
         }
-        Phase::Spec => {
+        (Phase::Spec, _) => {
             "The assistant reply above ended without calling `finish_spec`. Do not reply with status commentary alone: call `finish_spec` now to hand over the complete specification, or call `execute_script` if further read-only inspection is needed."
         }
-        Phase::Tickets => {
+        (Phase::Tickets, _) => {
             "The assistant reply above ended without calling `finish_tickets`. Do not reply with status commentary alone: call `finish_tickets` now to hand over the complete ticket set, or call `execute_script` if further read-only inspection is needed."
         }
-        Phase::Triage => {
+        (Phase::Triage, _) => {
             "The assistant reply above ended without calling `finish_triage`. Do not reply with status commentary alone: call `finish_triage` now to hand over the complete triage report, or call `execute_script` if further read-only inspection is needed."
         }
-        Phase::Review => {
+        (Phase::Review, _) => {
             "The assistant reply above ended without calling `finish_review`. Do not reply with status commentary alone: call `finish_review` now to hand over the complete review report, or call `execute_script` if further read-only inspection is needed."
         }
-        Phase::Code => {
+        (Phase::Code, _) => {
             "The assistant reply above ended with status commentary without calling a tool. Do not reply with status commentary alone: continue working with `bash` or `execute_script`, or call `task_complete` once the verification gate exits 0."
         }
-        Phase::Summary => {
+        (Phase::Summary, _) => {
             unreachable!("the summary phase has no control-tool continuation prompt")
         }
-        Phase::Diagnose => {
+        (Phase::Diagnose, _) => {
             "The assistant reply above ended with status commentary alone. Do not reply with status commentary alone: call `execute_script` if further read-only inspection is needed, or provide the complete Markdown answer now."
         }
     }
@@ -1441,6 +1517,7 @@ fn resolve_tool_free_turn(
     consecutive_recoveries: &mut usize,
     consecutive_continuations: &mut usize,
     telemetry: &mut LoopTelemetry,
+    mode: PlanTurnMode,
 ) -> Option<Stop> {
     if messages[assistant_index].truncated {
         if *consecutive_recoveries < MAX_TRUNCATION_RECOVERIES {
@@ -1470,7 +1547,7 @@ fn resolve_tool_free_turn(
         && is_premature_commentary_turn(&messages[assistant_index], phase, ran_tool_in_invocation)
     {
         messages.push(Message::user(premature_turn_continuation_instruction(
-            phase,
+            phase, mode,
         )));
         *consecutive_continuations += 1;
         return None;
@@ -1492,6 +1569,7 @@ fn floor_duration_millis(duration: Duration) -> u64 {
 
 /// Persist the conversation trajectory to `<session-dir>/trajectories/<phase>.traj.json`
 /// when an `.ejaj/` session directory is supplied.
+#[allow(clippy::too_many_arguments)]
 fn save_trajectory(
     invocation: InvocationContext<'_>,
     config: &Config,
@@ -1691,6 +1769,15 @@ fn asks_the_user(content: Option<&str>) -> bool {
         "await your",
     ];
     MARKERS.iter().any(|marker| lowered.contains(marker))
+}
+
+/// Whether an assistant message carries non-blank text that addresses the
+/// user as a question or confirmation request.
+pub(crate) fn reply_asks_the_user(message: &Message) -> bool {
+    message
+        .content
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty() && asks_the_user(Some(text)))
 }
 
 /// Format the running-label target for `tool` at 1-based `step`:
@@ -3942,6 +4029,99 @@ mod tests {
             _ => panic!("expected the plan handoff"),
         }
         assert_eq!(script.requests(), 1);
+    }
+
+    /// Clarification mode rejects an unwarranted `finish_plan` as a tool
+    /// result, keeps the turn going, and lets a later question end it cleanly.
+    #[test]
+    fn when_clarification_turn_given_premature_handoff_without_question_then_rejects_call_and_ends_with_question()
+     {
+        let question = "Which option should the clarification use?\n\nA) One\nB) Two";
+        let script = Script::new(vec![
+            reply(
+                Some("Handing the settled design over now."),
+                &[("finish_plan", finish_plan_arguments())],
+            ),
+            reply(Some(question), &[]),
+        ]);
+        let config = config(script.clone());
+        let mut messages = plan_transcript();
+
+        let stop = run_agent_loop_clarification_in(
+            &mut messages,
+            &config,
+            Phase::Plan,
+            Source::None,
+            InvocationContext::default(),
+        );
+
+        assert!(matches!(stop, Stop::TurnEnd));
+        assert_eq!(
+            script.requests(),
+            2,
+            "the rejected call must let the loop continue to the question"
+        );
+        let rejection = last_tool_result(&messages);
+        assert!(rejection.contains("clarifying question"), "{rejection}");
+        assert!(rejection.contains("options"), "{rejection}");
+        assert!(rejection.contains("recommendation"), "{rejection}");
+        assert!(rejection.contains("wait"), "{rejection}");
+        let last_assistant = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .expect("the question reply is replayed");
+        assert_eq!(last_assistant.content.as_deref(), Some(question));
+    }
+
+    /// Clarification mode suspends on a question even when the same reply
+    /// carries a trailing handoff call, dropping that call and every call after
+    /// it so the question stays the last assistant message.
+    #[test]
+    fn when_clarification_turn_given_question_with_trailing_handoff_then_suspends_and_drops_trailing_calls()
+     {
+        let question = "Which option should the clarification use?\n\nA) One\nB) Two";
+        let script = Script::new(vec![reply(
+            Some(question),
+            &[
+                ("finish_plan", finish_plan_arguments()),
+                (
+                    "execute_script",
+                    serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                ),
+            ],
+        )]);
+        let config = config(script.clone());
+        let mut messages = plan_transcript();
+
+        let stop = run_agent_loop_clarification_in(
+            &mut messages,
+            &config,
+            Phase::Plan,
+            Source::None,
+            InvocationContext::default(),
+        );
+
+        assert!(matches!(stop, Stop::TurnEnd));
+        assert_eq!(
+            script.requests(),
+            1,
+            "the turn must wait for the user's answer"
+        );
+        assert!(
+            !messages.iter().any(|message| message.role == Role::Tool),
+            "the dropped handoff and every call after it leave no tool result"
+        );
+        let last_assistant = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .expect("the question reply is replayed");
+        assert_eq!(last_assistant.content.as_deref(), Some(question));
+        assert!(
+            last_assistant.tool_calls.is_none(),
+            "the question reply keeps no trailing calls"
+        );
     }
 
     /// Only the plan interview is a conversation: a question in an unattended
@@ -13244,6 +13424,7 @@ mod tests {
                 &mut narration,
                 &mut telemetry,
                 &clock,
+                PlanTurnMode::Standard,
             );
             assert!(matches!(stop, Stop::TurnEnd));
             telemetry.elapsed_ms
@@ -13378,6 +13559,93 @@ mod tests {
         assert!(matches!(attempt.stop, Stop::TurnEnd));
         assert_eq!(script.requests(), 2);
         assert_eq!(attempt.telemetry.plan_turns_suspended_for_user_answers, 1);
+    }
+
+    /// In clarification mode, commentary-only prose continues with an
+    /// instruction to ask the clarifying question explicitly and wait, with no
+    /// finish_plan direction.
+    #[test]
+    fn when_commentary_turn_given_clarification_mode_then_continuation_asks_explicitly_and_waits() {
+        let script = Script::new(vec![
+            responses_call(
+                "call-clarify-recon",
+                "execute_script",
+                serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                None,
+            ),
+            responses_text("Recon complete — I have enough context to ask."),
+            responses_text("### Q1 - Which option?\n\nA) One\nB) Two"),
+        ]);
+        let config = hybrid_config(script.clone());
+        let mut messages = plan_transcript();
+
+        let stop = run_agent_loop_clarification_in(
+            &mut messages,
+            &config,
+            Phase::Plan,
+            Source::None,
+            InvocationContext::default(),
+        );
+
+        assert!(matches!(stop, Stop::TurnEnd));
+        assert_eq!(script.requests(), 3);
+        let sent = script.sent();
+        let third_input = sent[2]["input"]
+            .as_array()
+            .expect("the third request carries an input array");
+        let last_item = third_input.last().expect("the continuation prompt is last");
+        assert_eq!(last_item["role"], serde_json::json!("user"));
+        let continuation = last_item["content"]
+            .as_str()
+            .expect("the continuation prompt carries text");
+        assert_eq!(
+            continuation,
+            "The assistant reply above ended with status commentary without asking the user your clarifying question. Do not reply with status commentary alone: ask the user your clarifying question explicitly, with concrete options and a recommendation, and wait for the user's answer."
+        );
+        assert!(!continuation.contains("finish_plan"));
+    }
+
+    /// Standard mode keeps the exact existing continuation wording and lets a
+    /// premature finish_plan hand off as before.
+    #[test]
+    fn when_commentary_turn_given_standard_mode_then_continuation_wording_is_unchanged() {
+        let script = Script::new(vec![
+            responses_call(
+                "call-standard-recon",
+                "execute_script",
+                serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                None,
+            ),
+            responses_text("Recon complete — the design is consistent."),
+            responses_call(
+                "call-standard-finish",
+                "finish_plan",
+                finish_plan_arguments(),
+                None,
+            ),
+        ]);
+        let config = hybrid_config(script.clone());
+        let mut messages = plan_transcript();
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Plan, Source::None);
+
+        assert!(
+            matches!(stop, Stop::Handoff(ref plan) if plan.goal == "Typed plan handoff"),
+            "a standard plan handoff still ends the turn"
+        );
+        assert_eq!(script.requests(), 3);
+        let sent = script.sent();
+        let third_input = sent[2]["input"]
+            .as_array()
+            .expect("the third request carries an input array");
+        let last_item = third_input.last().expect("the continuation prompt is last");
+        assert_eq!(last_item["role"], serde_json::json!("user"));
+        assert_eq!(
+            last_item["content"],
+            serde_json::json!(
+                "The assistant reply above ended with status commentary without calling `finish_plan` or asking the user a question. Do not reply with status commentary alone: if no blocking decision remains, call `finish_plan` now with the complete plan; otherwise ask the user your blocking question explicitly and wait."
+            )
+        );
     }
 
     /// Explicit wire `"phase": "commentary"` recovers even on the first step

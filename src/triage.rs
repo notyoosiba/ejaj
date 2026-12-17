@@ -382,6 +382,48 @@ impl TriageReport {
         document
     }
 
+    /// Render only the classifications that do not authorize the queue, in
+    /// draft-ticket order, for concise terminal needs-info output.
+    ///
+    /// Each selected classification is rendered through the same per-ticket
+    /// markdown [TriageReport::to_markdown] uses, so the concise rendering never
+    /// drifts from the artifact. Authorizing states (ready-for-agent and done)
+    /// are omitted, and a report where every classification authorizes the queue
+    /// renders as the empty string.
+    pub fn to_blocked_markdown(&self, tickets: &TicketSet) -> String {
+        let by_id: HashMap<&str, &TriageTicket> = self
+            .tickets
+            .iter()
+            .map(|classification| (classification.ticket_id.as_str(), classification))
+            .collect();
+
+        let mut selected = Vec::new();
+        for ticket in &tickets.tickets {
+            let id = ticket.id.trim();
+            let Some(classification) = by_id.get(id) else {
+                continue;
+            };
+            if classification.state.authorizes_queue() {
+                continue;
+            }
+            selected.push(classification_markdown(
+                id,
+                ticket.title.trim(),
+                classification,
+            ));
+        }
+
+        if selected.is_empty() {
+            return String::new();
+        }
+
+        let mut blocks = vec![TRIAGE_TITLE.to_string()];
+        blocks.extend(selected);
+        let mut document = blocks.join("\n\n");
+        document.push('\n');
+        document
+    }
+
     /// Render the validated audit notes and Agent Brief for `ticket_id`, when
     /// that ticket is present, ready for an agent, and carries a brief.
     ///
@@ -2210,5 +2252,132 @@ cargo test triage::tests
         assert!(!context.contains("Blocked by"), "{context}");
         assert!(!context.contains("0-base"), "{context}");
         assert!(!context.contains("Second slice"), "{context}");
+    }
+
+    // -- Blocked-only rendering --------------------------------------------
+
+    #[test]
+    fn when_rendering_blocked_report_given_mixed_classifications_then_lists_only_non_authorizing_in_draft_order()
+     {
+        let tickets = TicketSet {
+            tickets: vec![
+                draft_ticket("1-first", "First slice", &[]),
+                draft_ticket("2-second", "Second slice", &["1-first"]),
+                draft_ticket("3-third", "Third slice", &["1-first"]),
+            ],
+        };
+        let report = report_of(vec![
+            blocked_classification(
+                "3-third",
+                "Third slice",
+                TriageState::Wontfix,
+                "The run will not execute this ticket.",
+            ),
+            ready_classification("1-first", "First slice", &[]),
+            blocked_classification(
+                "2-second",
+                "Second slice",
+                TriageState::NeedsInfo,
+                "The draft ticket needs a human answer.",
+            ),
+        ]);
+
+        assert_eq!(report.validate_against(&specification(), &tickets), Ok(()));
+        let markdown = report.to_blocked_markdown(&tickets);
+
+        assert_eq!(
+            markdown,
+            concat!(
+                "# Ticket triage report\n\n",
+                "## 2-second: Second slice\n\n",
+                "- **Category:** bug\n",
+                "- **State:** needs-info\n",
+                "- **Notes:**\n",
+                "  - The draft ticket was audited against the draft set.\n",
+                "- **Blocker explanation:** The draft ticket needs a human answer.\n\n",
+                "## 3-third: Third slice\n\n",
+                "- **Category:** bug\n",
+                "- **State:** wontfix\n",
+                "- **Notes:**\n",
+                "  - The draft ticket was audited against the draft set.\n",
+                "- **Blocker explanation:** The run will not execute this ticket.\n",
+            )
+        );
+        assert!(!markdown.contains("1-first: First slice"), "{markdown}");
+        assert!(!markdown.contains(BRIEF_HEADING), "{markdown}");
+    }
+
+    #[test]
+    fn when_rendering_blocked_report_given_every_ticket_authorizes_then_returns_empty_string() {
+        let tickets = two_ticket_draft();
+        let report = report_of(vec![
+            ready_classification("1-first", "First slice", &[]),
+            blocked_classification(
+                "2-second",
+                "Second slice",
+                TriageState::Done,
+                "The existing implementation already satisfies the ticket.",
+            ),
+        ]);
+
+        assert_eq!(report.validate_against(&specification(), &tickets), Ok(()));
+        assert_eq!(report.to_blocked_markdown(&tickets), "");
+
+        let empty_tickets = TicketSet {
+            tickets: Vec::new(),
+        };
+        assert_eq!(
+            report_of(Vec::new()).to_blocked_markdown(&empty_tickets),
+            ""
+        );
+    }
+
+    #[test]
+    fn when_rendering_blocked_report_given_ready_and_done_beside_blockers_then_omits_agent_briefs_and_authorizing_sections()
+     {
+        let tickets = TicketSet {
+            tickets: vec![
+                draft_ticket("1-first", "First slice", &[]),
+                draft_ticket("2-second", "Second slice", &[]),
+                draft_ticket("3-third", "Third slice", &[]),
+            ],
+        };
+        let done_explanation = "The existing implementation already satisfies the ticket.";
+        let report = report_of(vec![
+            ready_classification("1-first", "First slice", &[]),
+            blocked_classification(
+                "2-second",
+                "Second slice",
+                TriageState::Done,
+                done_explanation,
+            ),
+            blocked_classification(
+                "3-third",
+                "Third slice",
+                TriageState::NeedsInfo,
+                "The draft ticket needs a human answer.",
+            ),
+        ]);
+
+        assert_eq!(report.validate_against(&specification(), &tickets), Ok(()));
+        let markdown = report.to_blocked_markdown(&tickets);
+
+        assert_eq!(
+            markdown,
+            concat!(
+                "# Ticket triage report\n\n",
+                "## 3-third: Third slice\n\n",
+                "- **Category:** bug\n",
+                "- **State:** needs-info\n",
+                "- **Notes:**\n",
+                "  - The draft ticket was audited against the draft set.\n",
+                "- **Blocker explanation:** The draft ticket needs a human answer.\n",
+            )
+        );
+        assert!(!markdown.contains("1-first: First slice"), "{markdown}");
+        assert!(!markdown.contains("2-second: Second slice"), "{markdown}");
+        assert!(!markdown.contains(BRIEF_HEADING), "{markdown}");
+        assert!(!markdown.contains("Implement First slice."), "{markdown}");
+        assert!(!markdown.contains(done_explanation), "{markdown}");
     }
 }

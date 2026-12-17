@@ -421,7 +421,8 @@ mod tests {
 
         let ready_for_human = bullet(states, "- ready-for-human:");
         assert!(
-            ready_for_human.contains("needs a human decision or human work before an agent can run it")
+            ready_for_human
+                .contains("needs a human decision or human work before an agent can run it")
         );
         assert!(ready_for_human.contains("blocker_explanation"));
         assert!(ready_for_human.contains("no Agent Brief"));
@@ -558,7 +559,8 @@ mod tests {
     /// needles, the four workflow steps and the kickoff wording -- keep holding
     /// after the consumer audit sentence is appended.
     #[test]
-    fn when_auditing_tickets_given_existing_prompt_contracts_then_all_pre_existing_tests_still_pass() {
+    fn when_auditing_tickets_given_existing_prompt_contracts_then_all_pre_existing_tests_still_pass()
+     {
         assert_names(TRIAGE_SYSTEM_PROMPT, REQUIRED_NEEDLES);
         assert_names(
             TRIAGE_SYSTEM_PROMPT,
@@ -575,7 +577,12 @@ mod tests {
         );
         assert_names(
             TRIAGE_KICKOFF_PROMPT,
-            &["specification", "draft ticket", "execute_script", "finish_triage"],
+            &[
+                "specification",
+                "draft ticket",
+                "execute_script",
+                "finish_triage",
+            ],
         );
     }
 }

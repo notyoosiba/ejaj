@@ -7,9 +7,12 @@
 //! testing policy, and the existing templates with known literal text.
 
 use ejaj::prompts::{
-    DIAGNOSE_SYSTEM_PROMPT, PLAN_SYSTEM_PROMPT, SPEC_KICKOFF_PROMPT, SPEC_SYSTEM_PROMPT,
-    SUMMARY_SYSTEM_PROMPT, TICKETS_SYSTEM_PROMPT, TRIAGE_KICKOFF_PROMPT, TRIAGE_SYSTEM_PROMPT,
+    CLARIFICATION_KICKOFF_MARKER, DIAGNOSE_SYSTEM_PROMPT, PLAN_SYSTEM_PROMPT, SPEC_KICKOFF_PROMPT,
+    SPEC_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT, TICKETS_SYSTEM_PROMPT, TRIAGE_KICKOFF_PROMPT,
+    TRIAGE_SYSTEM_PROMPT, clarification_kickoff,
 };
+use ejaj::tickets::{Ticket, TicketSet};
+use ejaj::triage::{AgentBrief, TriageCategory, TriageReport, TriageState, TriageTicket};
 
 /// The opening sentence every existing plan-prompt consumer already relies on.
 const OPENING_MARKER: &str =
@@ -1948,7 +1951,8 @@ fn when_auditing_tickets_given_later_edit_invalidates_earlier_gate_then_prompt_r
         .next()
         .expect("the cross-ticket ordering case must have a body");
     assert!(
-        ordering_clause.contains("without re-verifying or updating the earlier target in the later ticket"),
+        ordering_clause
+            .contains("without re-verifying or updating the earlier target in the later ticket"),
         "the cross-ticket finding must stay conditional on the later ticket skipping re-verification: {ordering_clause}"
     );
     assert!(
@@ -2038,9 +2042,16 @@ fn when_auditing_tickets_given_existing_triage_contract_then_legacy_narrowing_an
         );
     }
 
+    assert_triage_kickoff_prompt_contract();
+}
+
+/// The triage kickoff prompt keeps its opening sentence, its closing
+/// sentence, and no audit sentence.
+fn assert_triage_kickoff_prompt_contract() {
     assert!(
-        TRIAGE_KICKOFF_PROMPT
-            .starts_with("The tickets agent has handed over the draft ticket set, and no ticket has run yet."),
+        TRIAGE_KICKOFF_PROMPT.starts_with(
+            "The tickets agent has handed over the draft ticket set, and no ticket has run yet."
+        ),
         "TRIAGE_KICKOFF_PROMPT must keep its opening sentence"
     );
     assert!(
@@ -2087,4 +2098,492 @@ fn when_auditing_tickets_given_existing_prompt_contracts_then_all_pre_existing_t
             "Step 2 of TRIAGE_SYSTEM_PROMPT must keep the legacy wording `{legacy}`"
         );
     }
+}
+
+/// A draft ticket template for the clarification-kickoff contract tests.
+fn clarification_ticket(id: &str, title: &str) -> Ticket {
+    Ticket {
+        id: id.to_string(),
+        blocked_by: Vec::new(),
+        blocks: Vec::new(),
+        title: title.to_string(),
+        objective: "Placeholder objective.".to_string(),
+        acceptance_criteria: vec!["Placeholder criterion.".to_string()],
+        prerequisites_assumed: "Placeholder prerequisites.".to_string(),
+        out_of_scope: vec!["Placeholder out of scope.".to_string()],
+        scope_of_changes: vec!["Placeholder scope.".to_string()],
+        test_expectations: vec!["when_placeholder_given_context_then_outcome".to_string()],
+        verification_gate: "cargo test --test placeholder".to_string(),
+    }
+}
+
+/// A triage classification template matching one draft ticket for the
+/// clarification-kickoff contract tests.
+fn clarification_classification(ticket: &Ticket, state: TriageState) -> TriageTicket {
+    let agent_brief = if state == TriageState::ReadyForAgent {
+        Some(AgentBrief {
+            target_behavior: "Placeholder brief target.".to_string(),
+            acceptance_criteria: vec!["Placeholder brief criterion.".to_string()],
+            out_of_scope: vec!["Placeholder brief out of scope.".to_string()],
+            blocked_by: Vec::new(),
+        })
+    } else {
+        None
+    };
+    let blocker_explanation = if state == TriageState::ReadyForAgent {
+        None
+    } else {
+        Some(format!("Placeholder blocker for {}.", ticket.id))
+    };
+    TriageTicket {
+        ticket_id: ticket.id.clone(),
+        ticket_title: ticket.title.clone(),
+        category: TriageCategory::Enhancement,
+        state,
+        notes: vec![format!("Placeholder note for {}.", ticket.id)],
+        blocker_explanation,
+        agent_brief,
+    }
+}
+
+/// Core entry-point behavior and maximum-limit boundary at the clarification
+/// kickoff seam: the first line is the public marker constant, the
+/// instructions require read-only repository inspection, a 1–3 sentence
+/// summary, 1–3 numbered questions with 2–4 options and a simplicity-favouring
+/// recommendation, and waiting for the user without calling `finish_plan`.
+/// Actionable needs-info blockers render in draft-ticket order with every
+/// draft ticket field, trimmed list entries, the `None.` marker for empty
+/// lists, and a blocker explanation longer than the 600-byte retry cap in
+/// full.
+#[test]
+fn when_triage_stops_given_needs_info_blockers_then_kickoff_carries_full_draft_details_beyond_the_retry_cap()
+ {
+    let long_explanation = format!(
+        "{}The full blocker explanation ends with trailing-marker-9f3a.",
+        "Clarification blocker detail that must stay untruncated. ".repeat(12)
+    );
+    assert!(
+        long_explanation.len() > 600,
+        "the blocker must exceed the 600-byte retry cap"
+    );
+
+    let detailed = Ticket {
+        title: "Clarify alpha workflow".to_string(),
+        objective: "Confirm how the alpha workflow resolves ambiguous requests.".to_string(),
+        acceptance_criteria: vec![
+            "Alpha accepts the confirmed default.".to_string(),
+            "  Beta reports the trimmed boundary.  ".to_string(),
+            "   ".to_string(),
+        ],
+        prerequisites_assumed: "The alpha triage types already compile.".to_string(),
+        scope_of_changes: vec!["src/alpha.rs".to_string(), "tests/alpha.rs".to_string()],
+        test_expectations: vec!["when_alpha_given_beta_then_gamma".to_string()],
+        verification_gate: "cargo test --test alpha".to_string(),
+        ..clarification_ticket("01-needs", "Clarify alpha workflow")
+    };
+    let mut detailed_classification =
+        clarification_classification(&detailed, TriageState::NeedsInfo);
+    detailed_classification.notes = vec![
+        "Checked the alpha callers.".to_string(),
+        "  Confirmed no existing clarification path.  ".to_string(),
+    ];
+    detailed_classification.blocker_explanation = Some(long_explanation.clone());
+
+    let minimal = Ticket {
+        title: "Clarify minimal case".to_string(),
+        objective: "Settle the minimal clarification case.".to_string(),
+        acceptance_criteria: Vec::new(),
+        prerequisites_assumed: "Nothing is assumed.".to_string(),
+        scope_of_changes: vec!["   ".to_string()],
+        test_expectations: Vec::new(),
+        verification_gate: "cargo test --test minimal".to_string(),
+        ..clarification_ticket("02-minimal", "Clarify minimal case")
+    };
+    let mut minimal_classification = clarification_classification(&minimal, TriageState::NeedsInfo);
+    minimal_classification.notes = vec!["   ".to_string()];
+    minimal_classification.blocker_explanation = Some("Minimal blocker explanation.".to_string());
+
+    let report = TriageReport {
+        tickets: vec![minimal_classification, detailed_classification],
+    };
+    let set = TicketSet {
+        tickets: vec![detailed, minimal],
+    };
+
+    let kickoff = clarification_kickoff(&report, &set);
+
+    assert_eq!(
+        kickoff.lines().next(),
+        Some(CLARIFICATION_KICKOFF_MARKER),
+        "the kickoff's first line must be the public marker constant"
+    );
+    assert_eq!(CLARIFICATION_KICKOFF_MARKER, "[TRIAGE CLARIFICATION]");
+    for needle in [
+        "read-only repository inspection",
+        "1–3 sentence summary",
+        "1–3 numbered questions",
+        "2–4 options per question",
+        "### Q<n>",
+        "**Recommendation:**",
+        "favouring simplicity",
+        "waiting for the user",
+        "without calling `finish_plan`",
+    ] {
+        assert!(
+            kickoff.contains(needle),
+            "the instructions must name `{needle}`"
+        );
+    }
+
+    for needle in [
+        "### 01-needs: Clarify alpha workflow",
+        "needs-info",
+        "Checked the alpha callers.",
+        "Confirmed no existing clarification path.",
+        "Confirm how the alpha workflow resolves ambiguous requests.",
+        "The alpha triage types already compile.",
+        "Alpha accepts the confirmed default.",
+        "Beta reports the trimmed boundary.",
+        "src/alpha.rs",
+        "tests/alpha.rs",
+        "when_alpha_given_beta_then_gamma",
+        "cargo test --test alpha",
+    ] {
+        assert!(
+            kickoff.contains(needle),
+            "the kickoff must carry `{needle}`"
+        );
+    }
+    assert_kickoff_draft_detail_boundaries(&kickoff, &long_explanation);
+}
+
+/// Boundary assertions for the detailed and minimal kickoff fixture: trimmed
+/// note and list entries, the untruncated over-cap blocker explanation,
+/// draft-ticket rendering order, and the minimal ticket's empty-list markers.
+fn assert_kickoff_draft_detail_boundaries(kickoff: &str, long_explanation: &str) {
+    assert!(
+        !kickoff.contains("  Confirmed no existing clarification path.  "),
+        "note entries must be trimmed"
+    );
+    assert!(
+        !kickoff.contains("  Beta reports the trimmed boundary.  "),
+        "list entries must be trimmed"
+    );
+    assert!(
+        kickoff.contains(long_explanation),
+        "a blocker explanation longer than 600 bytes must be carried in full"
+    );
+    assert!(
+        kickoff.contains("trailing-marker-9f3a"),
+        "the tail of an over-600-byte blocker explanation must survive"
+    );
+    assert!(
+        kickoff.len() > long_explanation.len(),
+        "the kickoff must not truncate the blocker explanation to the retry cap"
+    );
+
+    let detailed_position = kickoff
+        .find("### 01-needs: Clarify alpha workflow")
+        .expect("the detailed blocker must render");
+    let minimal_position = kickoff
+        .find("### 02-minimal: Clarify minimal case")
+        .expect("the minimal blocker must render");
+    assert!(
+        detailed_position < minimal_position,
+        "actionable blockers must render in draft-ticket order, not report order"
+    );
+
+    let minimal_section = &kickoff[minimal_position..];
+    assert!(
+        minimal_section.contains("None."),
+        "empty list fields must render the `None.` marker"
+    );
+    assert!(
+        !minimal_section.contains("-  \n"),
+        "blank list entries must be dropped instead of rendered as bullets"
+    );
+}
+
+/// Core entry-point behavior for a mixed blocked report: needs-info and
+/// ready-for-human blockers keep every full draft ticket field, while each
+/// wontfix item appears only with identifier, title, state and blocker
+/// explanation under an explicit read-only out-of-scope/non-question heading,
+/// with none of its notes or draft ticket fields rendered.
+#[test]
+fn when_triage_stops_given_mixed_wontfix_report_then_kickoff_marks_wontfix_as_read_only_context() {
+    let needs = Ticket {
+        title: "Confirm needs-info field".to_string(),
+        objective: "NEEDS-OBJECTIVE-VALUE".to_string(),
+        acceptance_criteria: vec!["NEEDS-CRITERION-VALUE".to_string()],
+        prerequisites_assumed: "NEEDS-PREREQUISITES-VALUE".to_string(),
+        scope_of_changes: vec!["NEEDS-SCOPE-VALUE".to_string()],
+        test_expectations: vec!["when_needs_given_context_then_outcome".to_string()],
+        verification_gate: "cargo test --test needs".to_string(),
+        ..clarification_ticket("01-needs", "Confirm needs-info field")
+    };
+    let mut needs_classification = clarification_classification(&needs, TriageState::NeedsInfo);
+    needs_classification.notes = vec!["NEEDS-NOTE-VALUE".to_string()];
+    needs_classification.blocker_explanation = Some("NEEDS-EXPLANATION-VALUE".to_string());
+
+    let human = Ticket {
+        title: "Confirm human field".to_string(),
+        objective: "HUMAN-OBJECTIVE-VALUE".to_string(),
+        acceptance_criteria: vec!["HUMAN-CRITERION-VALUE".to_string()],
+        prerequisites_assumed: "HUMAN-PREREQUISITES-VALUE".to_string(),
+        scope_of_changes: vec!["HUMAN-SCOPE-VALUE".to_string()],
+        test_expectations: vec!["when_human_given_context_then_outcome".to_string()],
+        verification_gate: "cargo test --test human".to_string(),
+        ..clarification_ticket("02-human", "Confirm human field")
+    };
+    let mut human_classification = clarification_classification(&human, TriageState::ReadyForHuman);
+    human_classification.notes = vec!["HUMAN-NOTE-VALUE".to_string()];
+    human_classification.blocker_explanation = Some("HUMAN-EXPLANATION-VALUE".to_string());
+
+    let wontfix = Ticket {
+        title: "Retire obsolete gamma".to_string(),
+        objective: "WONTFIX-OBJECTIVE-MUST-NOT-APPEAR".to_string(),
+        acceptance_criteria: vec!["WONTFIX-CRITERION-MUST-NOT-APPEAR".to_string()],
+        prerequisites_assumed: "WONTFIX-PREREQUISITES-MUST-NOT-APPEAR".to_string(),
+        out_of_scope: vec!["WONTFIX-OUT-OF-SCOPE-MUST-NOT-APPEAR".to_string()],
+        scope_of_changes: vec!["WONTFIX-SCOPE-MUST-NOT-APPEAR".to_string()],
+        test_expectations: vec!["WONTFIX-TEST-MUST-NOT-APPEAR".to_string()],
+        verification_gate: "cargo test --test WONTFIX-GATE-MUST-NOT-APPEAR".to_string(),
+        ..clarification_ticket("03-wontfix", "Retire obsolete gamma")
+    };
+    let mut wontfix_classification = clarification_classification(&wontfix, TriageState::Wontfix);
+    wontfix_classification.notes = vec!["WONTFIX-NOTE-MUST-NOT-APPEAR".to_string()];
+    wontfix_classification.blocker_explanation =
+        Some("Gamma duplicates existing behavior outside this run's scope.".to_string());
+
+    let second_wontfix = Ticket {
+        title: "Drop legacy delta".to_string(),
+        objective: "WONTFIX2-OBJECTIVE-MUST-NOT-APPEAR".to_string(),
+        ..clarification_ticket("04-wontfix", "Drop legacy delta")
+    };
+    let mut second_wontfix_classification =
+        clarification_classification(&second_wontfix, TriageState::Wontfix);
+    second_wontfix_classification.blocker_explanation =
+        Some("Delta is redundant; this run will not execute it.".to_string());
+
+    let report = TriageReport {
+        tickets: vec![
+            needs_classification,
+            human_classification,
+            wontfix_classification,
+            second_wontfix_classification,
+        ],
+    };
+    let set = TicketSet {
+        tickets: vec![needs, human, wontfix, second_wontfix],
+    };
+
+    let kickoff = clarification_kickoff(&report, &set);
+    assert_eq!(kickoff.lines().next(), Some(CLARIFICATION_KICKOFF_MARKER));
+
+    for needle in [
+        "### 01-needs: Confirm needs-info field",
+        "needs-info",
+        "NEEDS-NOTE-VALUE",
+        "NEEDS-EXPLANATION-VALUE",
+        "NEEDS-OBJECTIVE-VALUE",
+        "NEEDS-PREREQUISITES-VALUE",
+        "NEEDS-CRITERION-VALUE",
+        "NEEDS-SCOPE-VALUE",
+        "when_needs_given_context_then_outcome",
+        "cargo test --test needs",
+        "### 02-human: Confirm human field",
+        "ready-for-human",
+        "HUMAN-NOTE-VALUE",
+        "HUMAN-EXPLANATION-VALUE",
+        "HUMAN-OBJECTIVE-VALUE",
+        "HUMAN-PREREQUISITES-VALUE",
+        "HUMAN-CRITERION-VALUE",
+        "HUMAN-SCOPE-VALUE",
+        "when_human_given_context_then_outcome",
+        "cargo test --test human",
+    ] {
+        assert!(
+            kickoff.contains(needle),
+            "the kickoff must carry `{needle}`"
+        );
+    }
+
+    for needle in [
+        "### 03-wontfix: Retire obsolete gamma",
+        "wontfix",
+        "Gamma duplicates existing behavior outside this run's scope.",
+        "### 04-wontfix: Drop legacy delta",
+        "Delta is redundant; this run will not execute it.",
+    ] {
+        assert!(
+            kickoff.contains(needle),
+            "the kickoff must carry wontfix context `{needle}`"
+        );
+    }
+
+    let wontfix_heading = "## Out-of-scope / non-question context";
+    let heading_position = kickoff.find(wontfix_heading).expect(
+        "co-occurring wontfix items must have an explicit out-of-scope/non-question heading",
+    );
+    let actionable_position = kickoff
+        .find("## Actionable blockers")
+        .expect("actionable blockers must have their own section");
+    assert!(
+        actionable_position < heading_position,
+        "the wontfix context section must follow the actionable blockers"
+    );
+    assert!(
+        !kickoff[..heading_position].contains("### 03-wontfix"),
+        "wontfix items belong only in the out-of-scope context section"
+    );
+    let wontfix_section = &kickoff[heading_position..];
+    assert!(
+        wontfix_section.contains("read-only"),
+        "the wontfix section must be marked read-only"
+    );
+    assert!(
+        wontfix_section.contains("not questions for the user"),
+        "the wontfix section must be marked as non-question context"
+    );
+
+    for forbidden in [
+        "WONTFIX-OBJECTIVE-MUST-NOT-APPEAR",
+        "WONTFIX-CRITERION-MUST-NOT-APPEAR",
+        "WONTFIX-PREREQUISITES-MUST-NOT-APPEAR",
+        "WONTFIX-OUT-OF-SCOPE-MUST-NOT-APPEAR",
+        "WONTFIX-SCOPE-MUST-NOT-APPEAR",
+        "WONTFIX-TEST-MUST-NOT-APPEAR",
+        "WONTFIX-GATE-MUST-NOT-APPEAR",
+        "WONTFIX-NOTE-MUST-NOT-APPEAR",
+        "WONTFIX2-OBJECTIVE-MUST-NOT-APPEAR",
+    ] {
+        assert!(
+            !kickoff.contains(forbidden),
+            "wontfix draft fields and notes must not render: `{forbidden}`"
+        );
+    }
+}
+
+/// Regression and contract check for authorizing classifications beside a
+/// blocker: ready-for-agent and done tickets, their draft fields and every
+/// Agent Brief value are omitted entirely, while the waiting instructions and
+/// the separate pinned plan system prompt remain intact.
+#[test]
+fn when_triage_stops_given_ready_and_done_tickets_then_kickoff_omits_them_and_waiting_instructions_are_present()
+ {
+    let blocker = Ticket {
+        title: "Settle blocker question".to_string(),
+        objective: "BLOCKER-OBJECTIVE-VALUE".to_string(),
+        acceptance_criteria: vec!["BLOCKER-CRITERION-VALUE".to_string()],
+        prerequisites_assumed: "BLOCKER-PREREQUISITES-VALUE".to_string(),
+        scope_of_changes: vec!["BLOCKER-SCOPE-VALUE".to_string()],
+        test_expectations: vec!["when_blocker_given_context_then_outcome".to_string()],
+        verification_gate: "cargo test --test blocker".to_string(),
+        ..clarification_ticket("01-blocker", "Settle blocker question")
+    };
+    let mut blocker_classification = clarification_classification(&blocker, TriageState::NeedsInfo);
+    blocker_classification.notes = vec!["BLOCKER-NOTE-VALUE".to_string()];
+    blocker_classification.blocker_explanation = Some("BLOCKER-EXPLANATION-VALUE".to_string());
+
+    let ready = Ticket {
+        title: "Ready agent ticket".to_string(),
+        objective: "READY-OBJECTIVE-MUST-NOT-APPEAR".to_string(),
+        acceptance_criteria: vec!["READY-CRITERION-MUST-NOT-APPEAR".to_string()],
+        prerequisites_assumed: "READY-PREREQUISITES-MUST-NOT-APPEAR".to_string(),
+        out_of_scope: vec!["READY-OUT-OF-SCOPE-MUST-NOT-APPEAR".to_string()],
+        scope_of_changes: vec!["READY-SCOPE-MUST-NOT-APPEAR".to_string()],
+        test_expectations: vec!["when_ready_given_context_then_outcome".to_string()],
+        verification_gate: "cargo test --test READY-GATE-MUST-NOT-APPEAR".to_string(),
+        ..clarification_ticket("02-ready", "Ready agent ticket")
+    };
+    let mut ready_classification = clarification_classification(&ready, TriageState::ReadyForAgent);
+    ready_classification.agent_brief = Some(AgentBrief {
+        target_behavior: "READY-BRIEF-TARGET-MUST-NOT-APPEAR".to_string(),
+        acceptance_criteria: vec!["READY-BRIEF-CRITERION-MUST-NOT-APPEAR".to_string()],
+        out_of_scope: vec!["READY-BRIEF-OUT-OF-SCOPE-MUST-NOT-APPEAR".to_string()],
+        blocked_by: Vec::new(),
+    });
+
+    let done = Ticket {
+        title: "Done ticket".to_string(),
+        objective: "DONE-OBJECTIVE-MUST-NOT-APPEAR".to_string(),
+        acceptance_criteria: vec!["DONE-CRITERION-MUST-NOT-APPEAR".to_string()],
+        prerequisites_assumed: "DONE-PREREQUISITES-MUST-NOT-APPEAR".to_string(),
+        scope_of_changes: vec!["DONE-SCOPE-MUST-NOT-APPEAR".to_string()],
+        test_expectations: vec!["when_done_given_context_then_outcome".to_string()],
+        verification_gate: "cargo test --test DONE-GATE-MUST-NOT-APPEAR".to_string(),
+        ..clarification_ticket("03-done", "Done ticket")
+    };
+    let mut done_classification = clarification_classification(&done, TriageState::Done);
+    done_classification.blocker_explanation = Some("DONE-EXPLANATION-MUST-NOT-APPEAR".to_string());
+
+    let report = TriageReport {
+        tickets: vec![
+            blocker_classification,
+            ready_classification,
+            done_classification,
+        ],
+    };
+    let set = TicketSet {
+        tickets: vec![blocker, ready, done],
+    };
+
+    let kickoff = clarification_kickoff(&report, &set);
+    assert_eq!(kickoff.lines().next(), Some(CLARIFICATION_KICKOFF_MARKER));
+
+    for needle in [
+        "read-only repository inspection",
+        "1–3 sentence summary",
+        "1–3 numbered questions",
+        "2–4 options per question",
+        "### Q<n>",
+        "**Recommendation:**",
+        "favouring simplicity",
+        "waiting for the user",
+        "without calling `finish_plan`",
+        "### 01-blocker: Settle blocker question",
+        "needs-info",
+        "BLOCKER-EXPLANATION-VALUE",
+        "BLOCKER-OBJECTIVE-VALUE",
+    ] {
+        assert!(
+            kickoff.contains(needle),
+            "the kickoff must carry `{needle}`"
+        );
+    }
+
+    for forbidden in [
+        "02-ready",
+        "Ready agent ticket",
+        "ready-for-agent",
+        "READY-OBJECTIVE-MUST-NOT-APPEAR",
+        "READY-PREREQUISITES-MUST-NOT-APPEAR",
+        "READY-CRITERION-MUST-NOT-APPEAR",
+        "READY-OUT-OF-SCOPE-MUST-NOT-APPEAR",
+        "READY-SCOPE-MUST-NOT-APPEAR",
+        "READY-GATE-MUST-NOT-APPEAR",
+        "when_ready_given_context_then_outcome",
+        "READY-BRIEF-TARGET-MUST-NOT-APPEAR",
+        "READY-BRIEF-CRITERION-MUST-NOT-APPEAR",
+        "READY-BRIEF-OUT-OF-SCOPE-MUST-NOT-APPEAR",
+        "03-done",
+        "Done ticket",
+        "**State:** done",
+        "DONE-OBJECTIVE-MUST-NOT-APPEAR",
+        "DONE-PREREQUISITES-MUST-NOT-APPEAR",
+        "DONE-CRITERION-MUST-NOT-APPEAR",
+        "DONE-SCOPE-MUST-NOT-APPEAR",
+        "DONE-GATE-MUST-NOT-APPEAR",
+        "when_done_given_context_then_outcome",
+        "DONE-EXPLANATION-MUST-NOT-APPEAR",
+    ] {
+        assert!(
+            !kickoff.contains(forbidden),
+            "ready-for-agent and done content must be omitted: `{forbidden}`"
+        );
+    }
+    assert!(
+        !PLAN_SYSTEM_PROMPT.contains(CLARIFICATION_KICKOFF_MARKER),
+        "the clarification kickoff must stay separate from the pinned plan system prompt"
+    );
 }

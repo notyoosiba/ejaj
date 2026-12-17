@@ -167,6 +167,14 @@ pub enum Step {
 /// the whole process; each spec pass and each tickets pass is fresh, the code
 /// agent is driven only by the queue -- one ticket per fresh transcript -- and
 /// the summary pass runs once, in its own transcript, after the queue.
+/// A needs-info triage stop whose clarification turn is owed after the run
+/// finalizes: the plan, the full report and the draft set it gates.
+struct TriageClarification {
+    plan: Plan,
+    report: TriageReport,
+    set: TicketSet,
+}
+
 pub struct Pipeline {
     config: Config,
     scope: String,
@@ -212,6 +220,7 @@ pub struct Pipeline {
     summary_metrics: Option<SummaryMetrics>,
     /// The phase that explains the current run's retry terminal outcome.
     run_terminal_detail: Option<String>,
+    pending_clarification: Option<TriageClarification>,
 }
 
 /// Finish one measured queue round: report the existing total and residual
@@ -283,6 +292,7 @@ impl Pipeline {
             transition_gate_metrics: TransitionGateMetrics::default(),
             summary_metrics: None,
             run_terminal_detail: None,
+            pending_clarification: None,
         }
     }
 
@@ -332,7 +342,11 @@ impl Pipeline {
         self.plan_agent.accept_handoff(&plan);
 
         let step = self.run_after_handoff(&plan, dir);
-        self.finalize_run(dir, step)
+        let step = self.finalize_run(dir, step);
+        match self.pending_clarification.take() {
+            Some(pending) => self.run_triage_clarification(pending, dir),
+            None => step,
+        }
     }
 
     /// Drive every phase after a validated plan handoff to its terminal Step.
@@ -348,6 +362,7 @@ impl Pipeline {
         self.transition_gate_metrics = TransitionGateMetrics::default();
         self.summary_metrics = None;
         self.run_terminal_detail = None;
+        self.pending_clarification = None;
 
         // The plan is rendered from the object the plan agent handed over --
         // never the model's raw text -- so `plan.md` parses back into the same
@@ -897,12 +912,70 @@ impl Pipeline {
     /// Take the existing blocked-report retry: log the valid report's findings
     /// and return to the plan REPL with the blocker detail. The report on disk
     /// stays the authority; no ticket runs.
+    fn contains_needs_info(report: &TriageReport) -> bool {
+        report
+            .tickets
+            .iter()
+            .any(|c| c.state == TriageState::NeedsInfo)
+    }
+
+    fn run_triage_clarification(&mut self, pending: TriageClarification, dir: &Path) -> Step {
+        let kickoff = crate::prompts::clarification_kickoff(&pending.report, &pending.set);
+        let _ = status::shared().stdout_log("\n=== Plan agent ===\n");
+        let clarification_started = self.clock.now();
+        let (outcome, elapsed) = measured_with(&*self.clock, || {
+            self.plan_agent
+                .ask_clarification_in(&kickoff, InvocationContext::new(&self.root, dir))
+        });
+        match outcome {
+            plan::ClarificationOutcome::Asked => {
+                self.run_started = Some(clarification_started);
+                self.plan_elapsed = elapsed;
+                Step::Retry
+            }
+            plan::ClarificationOutcome::Unanswered => {
+                let _ = status::shared().stderr_log(
+                    "[WARN] The clarification turn ended: no clarifying question was produced.",
+                );
+                self.plan_agent.record_downstream_retry(
+                    &pending.plan,
+                    "triage",
+                    &triage_blockers(&pending.report),
+                );
+                Step::Retry
+            }
+            plan::ClarificationOutcome::Failed(kind) => {
+                let _ = status::shared().stderr_log(&format!(
+                    "[WARN] The clarification turn failed ({}).",
+                    kind.label()
+                ));
+                self.plan_agent.record_downstream_retry(
+                    &pending.plan,
+                    "triage",
+                    &triage_blockers(&pending.report),
+                );
+                Step::Retry
+            }
+        }
+    }
+
     fn blocked_triage_retry(
         &mut self,
         plan: &Plan,
         report: &TriageReport,
         set: &TicketSet,
     ) -> Step {
+        if Self::contains_needs_info(report) {
+            let _ = status::shared().stdout_log(&report.to_blocked_markdown(set));
+            let _ = status::shared().stderr_log("[WARN] Triage stopped on needs-info, so no subset of the draft set executed. Returning to the Plan agent to gather user input before the next run.");
+            let step = self.downstream_retry(plan, "triage", triage_blockers(report));
+            self.pending_clarification = Some(TriageClarification {
+                plan: plan.clone(),
+                report: report.clone(),
+                set: set.clone(),
+            });
+            return step;
+        }
         let _ = status::shared().stdout_log(&report.to_markdown(set));
         let _ = status::shared().stderr_log(
             "[WARN] Triage did not mark every draft ticket ready-for-agent, so no ticket ran; the findings above say what blocks each one. The run is incomplete and retryable: no subset of the draft set executes, and no answer is waited for. Deal with the blockers and call `finish_plan` again to start a new run.",

@@ -19,7 +19,7 @@ pub use code::{
     CODE_SYSTEM_PROMPT, CODE_TDD_DISCIPLINE, CODE_TICKET_KICKOFF_PROMPT, ticket_kickoff,
 };
 pub use diagnose::{DIAGNOSE_SYSTEM_PROMPT, diagnostic_kickoff};
-pub use plan::PLAN_SYSTEM_PROMPT;
+pub use plan::{CLARIFICATION_KICKOFF_MARKER, PLAN_SYSTEM_PROMPT, clarification_kickoff};
 pub use review::{REVIEW_KICKOFF_PROMPT, REVIEW_SYSTEM_PROMPT};
 pub use spec::{SPEC_KICKOFF_PROMPT, SPEC_SYSTEM_PROMPT};
 pub use summary::{SUMMARY_KICKOFF_PROMPT, SUMMARY_SYSTEM_PROMPT, summary_correction};

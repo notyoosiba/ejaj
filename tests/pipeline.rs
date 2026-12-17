@@ -2657,8 +2657,8 @@ fn when_followup_triage_is_blocked_given_human_finding_then_retries_once_with_fo
         &[(FOLLOWUP_BLOCKED_CHILD, "1")],
     );
     assert!(
-        transcript.contains("[WARN] Triage did not mark every draft ticket ready-for-agent"),
-        "the existing blocked-triage warning must reach the caller: {transcript}"
+        transcript.contains("[WARN] Triage stopped on needs-info"),
+        "the needs-info stop notice must reach the caller: {transcript}"
     );
     assert!(
         transcript.contains(repaired_id),
@@ -2966,8 +2966,8 @@ fn when_triaging_tickets_given_needs_info_then_blocks_entire_queue() {
     assert_no_queue(&dir, &transport);
     assert_eq!(
         transport.urls_called.lock().unwrap().len(),
-        4,
-        "three handoff steps and the one triage pass, and nothing else"
+        5,
+        "three handoff steps, the one triage pass and the one clarification turn, and nothing else"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -2995,24 +2995,28 @@ fn when_triaging_tickets_given_needs_info_then_blocks_entire_queue() {
         "the blocker explanation the report carries must reach the caller: {transcript}"
     );
     assert!(
-        transcript.contains("[WARN] Triage did not mark every draft ticket ready-for-agent"),
-        "the blocked-run warning must reach the caller: {transcript}"
+        transcript.contains("[WARN] Triage stopped on needs-info, so no subset of the draft set executed. Returning to the Plan agent to gather user input before the next run."),
+        "the needs-info stop notice must reach the caller: {transcript}"
     );
     assert!(
-        transcript.contains("incomplete and retryable"),
-        "the caller must be told the run is incomplete and retryable: {transcript}"
+        !transcript.contains("no answer is waited for"),
+        "a needs-info stop must not claim no answer is waited for: {transcript}"
     );
     assert!(
-        transcript.contains("no subset of the draft set executes"),
-        "the caller must be told no ready ticket is partially executed: {transcript}"
+        !transcript.contains("incomplete and retryable"),
+        "a needs-info stop omits the straight-retry guidance: {transcript}"
     );
     assert!(
-        transcript.contains("no answer is waited for"),
-        "the caller must be told the run does not wait for interactive input: {transcript}"
+        !transcript.contains("[WARN] Triage did not mark every draft ticket ready-for-agent"),
+        "the needs-info stop omits the straight-retry warning: {transcript}"
     );
     assert!(
-        transcript.contains("call `finish_plan` again to start a new run"),
-        "the caller must be told a new run is required after the blocker: {transcript}"
+        !transcript.contains("call `finish_plan` again to start a new run"),
+        "the needs-info stop omits the new-run guidance: {transcript}"
+    );
+    assert!(
+        transcript.contains("no clarifying question was produced"),
+        "the unconfigured clarification falls back with its warning: {transcript}"
     );
 }
 
@@ -3107,7 +3111,7 @@ fn when_triaging_tickets_given_one_blocked_ticket_in_multiple_then_runs_no_parti
 
     // No subset ran: no ticket, and no code-agent request.
     assert_no_queue(&dir, &transport);
-    assert_eq!(transport.urls_called.lock().unwrap().len(), 4);
+    assert_eq!(transport.urls_called.lock().unwrap().len(), 5);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -12087,6 +12091,28 @@ fn blocked_triage_arguments(explanation: &str) -> String {
     serde_json::json!({ "triage": { "tickets": tickets } }).to_string()
 }
 
+/// The wontfix counterpart of the blocked arguments: the same one-ticket
+/// fixture gated wontfix-only, so a long outcome keeps the full report dump,
+/// the exact no-answer warning and the straight downstream retry.
+fn wontfix_triage_arguments(explanation: &str) -> String {
+    let set = harmless_ticket_set();
+    let tickets: Vec<serde_json::Value> = set
+        .tickets
+        .iter()
+        .map(|ticket| {
+            serde_json::json!({
+                "ticket_id": ticket.id.trim(),
+                "ticket_title": ticket.title.trim(),
+                "category": "bug",
+                "state": "wontfix",
+                "notes": ["Audited against the repository."],
+                "blocker_explanation": explanation,
+            })
+        })
+        .collect();
+    serde_json::json!({ "triage": { "tickets": tickets } }).to_string()
+}
+
 /// Every reply a successful queue and review need, ended by summary, plus the
 /// plan turn of the next ask.
 fn run_then_resume_replies(first: HandoverReply, summary: HandoverReply) -> Vec<HandoverReply> {
@@ -12619,7 +12645,7 @@ fn when_resuming_plan_given_long_downstream_outcome_then_preserves_both_ends_aro
     let plan = common::harmless_plan_fixture();
     let plan_markdown = plan.to_markdown();
     let explanation = format!("BEGIN-DIAGNOSTIC {} END-DIAGNOSTIC", "m".repeat(5_000));
-    let source = blocked_triage_source(&explanation);
+    let source = wontfix_triage_source(&explanation);
     let marker = "...[omitted]...";
     let expected_prefix = &source[..293];
     let expected_suffix = &source[source.len() - 292..];
@@ -12627,7 +12653,7 @@ fn when_resuming_plan_given_long_downstream_outcome_then_preserves_both_ends_aro
         finish_plan_reply(&plan_markdown),
         finish_spec_reply(),
         finish_tickets_reply(),
-        HandoverReply::tool("finish_triage", blocked_triage_arguments(&explanation)),
+        HandoverReply::tool("finish_triage", wontfix_triage_arguments(&explanation)),
         HandoverReply::silent(),
     ]);
     let HandoverRun {
@@ -12688,7 +12714,7 @@ fn when_resuming_plan_given_long_downstream_outcome_then_preserves_both_ends_aro
         "the source ending is retained: {outcome:?}"
     );
     assert!(
-        outcome.starts_with(&format!("{}BEGIN-DIAGNOSTIC", blocked_triage_source(""))),
+        outcome.starts_with(&format!("{}BEGIN-DIAGNOSTIC", wontfix_triage_source(""))),
         "the named blocker leads the bounded outcome: {outcome:?}"
     );
     assert!(
@@ -12860,6 +12886,7 @@ fn handover_outcome(handover: &str) -> &str {
 
 /// The exact downstream detail a blocked triage report produces: the draft
 /// ticket's id and state followed by the model's blocker explanation.
+#[allow(dead_code)]
 fn blocked_triage_source(explanation: &str) -> String {
     let ticket = harmless_ticket_set()
         .tickets
@@ -12869,8 +12896,20 @@ fn blocked_triage_source(explanation: &str) -> String {
     format!("{} (needs-info): {explanation}", ticket.id.trim())
 }
 
+/// The wontfix counterpart of the blocked source: the same contract line the
+/// long-outcome handover carries, with the wontfix state.
+fn wontfix_triage_source(explanation: &str) -> String {
+    let ticket = harmless_ticket_set()
+        .tickets
+        .first()
+        .cloned()
+        .expect("the harmless fixture has one ticket");
+    format!("{} (wontfix): {explanation}", ticket.id.trim())
+}
+
 /// Drive one blocked triage pass through a full plan resumption and return the
 /// resumed request's messages plus the canonical plan handover.
+#[allow(dead_code)]
 fn resume_after_blocked_triage(explanation: &str) -> (Vec<serde_json::Value>, String) {
     let plan = common::harmless_plan_fixture();
     let plan_markdown = plan.to_markdown();
@@ -12879,6 +12918,48 @@ fn resume_after_blocked_triage(explanation: &str) -> (Vec<serde_json::Value>, St
         finish_spec_reply(),
         finish_tickets_reply(),
         HandoverReply::tool("finish_triage", blocked_triage_arguments(explanation)),
+        HandoverReply::silent(),
+    ]);
+    let HandoverRun {
+        mut pipeline,
+        transport,
+        artifacts,
+        repository,
+        dir,
+    } = run;
+
+    assert!(
+        matches!(pipeline.ask("first request", &artifacts), Step::Retry),
+        "a blocked draft set is retryable"
+    );
+    assert!(
+        matches!(pipeline.ask("second request", &artifacts), Step::Retry),
+        "the resumed plan turn ends in another retry"
+    );
+
+    let requests = transport.requests();
+    assert_eq!(
+        requests.len(),
+        5,
+        "plan, spec, tickets, triage and the resumed plan"
+    );
+    let messages = sent_messages(&requests[4]).clone();
+
+    drop(repository);
+    let _ = fs::remove_dir_all(&dir);
+    (messages, plan_markdown)
+}
+
+/// The wontfix counterpart of the resumed blocked-triage drive: a wontfix-only
+/// gate keeps the straight retry, so the resumed request is request four.
+fn resume_after_wontfix_triage(explanation: &str) -> (Vec<serde_json::Value>, String) {
+    let plan = common::harmless_plan_fixture();
+    let plan_markdown = plan.to_markdown();
+    let run = handover_run(vec![
+        finish_plan_reply(&plan_markdown),
+        finish_spec_reply(),
+        finish_tickets_reply(),
+        HandoverReply::tool("finish_triage", wontfix_triage_arguments(explanation)),
         HandoverReply::silent(),
     ]);
     let HandoverRun {
@@ -13060,7 +13141,7 @@ fn when_resuming_plan_given_collapsed_outcome_at_six_hundred_bytes_then_preserve
         .first()
         .cloned()
         .expect("the harmless fixture has one ticket");
-    let prefix = format!("{} (needs-info): ", ticket.id.trim());
+    let prefix = format!("{} (wontfix): ", ticket.id.trim());
     let detail = format!("{prefix}{}", "x".repeat(600 - prefix.len()));
     assert_eq!(
         detail.len(),
@@ -13074,7 +13155,7 @@ fn when_resuming_plan_given_collapsed_outcome_at_six_hundred_bytes_then_preserve
         finish_tickets_reply(),
         HandoverReply::tool(
             "finish_triage",
-            blocked_triage_arguments(&detail[prefix.len()..]),
+            wontfix_triage_arguments(&detail[prefix.len()..]),
         ),
         HandoverReply::silent(),
     ]);
@@ -13167,10 +13248,10 @@ fn when_resuming_plan_given_empty_downstream_outcome_then_preserves_empty_collap
 #[test]
 fn when_resuming_plan_given_multibyte_outcome_over_limit_then_retains_utf8_safe_prefix_and_suffix_within_byte_cap()
  {
-    let explanation = "é".repeat(1_000);
-    let source = blocked_triage_source(&explanation);
+    let explanation = format!("x{}", "é".repeat(1_000));
+    let source = wontfix_triage_source(&explanation);
     let marker = "...[omitted]...";
-    let (messages, _plan_markdown) = resume_after_blocked_triage(&explanation);
+    let (messages, _plan_markdown) = resume_after_wontfix_triage(&explanation);
 
     assert_eq!(messages.len(), 3);
     let handover = messages[1]["content"]
@@ -13215,7 +13296,7 @@ fn when_resuming_plan_given_multibyte_outcome_over_limit_then_retains_utf8_safe_
         "the source ending is retained: {kept_suffix:?}"
     );
     assert!(
-        kept_prefix[blocked_triage_source("").len()..]
+        kept_prefix[wontfix_triage_source("x").len()..]
             .chars()
             .all(|character| character == 'é'),
         "the kept prefix is whole multibyte characters: {kept_prefix:?}"
@@ -13226,7 +13307,7 @@ fn when_resuming_plan_given_multibyte_outcome_over_limit_then_retains_utf8_safe_
     );
     assert_eq!(
         outcome.matches('é').count(),
-        127 + 146,
+        128 + 146,
         "only the retained whole characters survive"
     );
     assert!(
@@ -13241,7 +13322,7 @@ fn when_resuming_plan_given_multibyte_outcome_over_limit_then_retains_utf8_safe_
 fn when_resuming_plan_given_unicode_whitespace_and_multibyte_boundaries_then_collapses_and_truncates_without_invalid_utf8()
  {
     let messy = "DÉTAIL\u{2003}BLOQUÉ\u{00A0}\t🚀\n ".repeat(300);
-    let (messages, _plan_markdown) = resume_after_blocked_triage(&messy);
+    let (messages, _plan_markdown) = resume_after_wontfix_triage(&messy);
     let handover = messages[1]["content"]
         .as_str()
         .expect("the triage handover carries text")
@@ -13273,7 +13354,7 @@ fn when_resuming_plan_given_unicode_whitespace_and_multibyte_boundaries_then_col
         outcome.len()
     );
     assert!(
-        outcome.starts_with(&format!("{}DÉTAIL", blocked_triage_source(""))),
+        outcome.starts_with(&format!("{}DÉTAIL", wontfix_triage_source(""))),
         "the source beginning is retained: {outcome:?}"
     );
     assert!(
@@ -13296,7 +13377,7 @@ fn when_resuming_plan_given_unicode_whitespace_and_multibyte_boundaries_then_col
 fn when_resuming_plan_given_long_outcome_then_preserves_canonical_plan_phase_and_handover_field_order()
  {
     let explanation = format!("CONTRACT-START {} CONTRACT-END", "c".repeat(3_000));
-    let source = blocked_triage_source(&explanation);
+    let source = wontfix_triage_source(&explanation);
     let marker = "...[omitted]...";
     let expected_outcome = format!(
         "{}{}{}",
@@ -13304,7 +13385,7 @@ fn when_resuming_plan_given_long_outcome_then_preserves_canonical_plan_phase_and
         marker,
         &source[source.len() - 292..]
     );
-    let (messages, plan_markdown) = resume_after_blocked_triage(&explanation);
+    let (messages, plan_markdown) = resume_after_wontfix_triage(&explanation);
 
     assert_eq!(messages.len(), 3, "system, handover and the new user line");
     assert_eq!(messages[0]["role"], "system");
@@ -13358,14 +13439,14 @@ fn when_resuming_plan_given_long_outcome_then_preserves_canonical_plan_phase_and
 #[test]
 fn when_recording_downstream_outcome_given_long_detail_then_retains_ending_diagnostics() {
     let explanation = format!("LEADING-DETAIL {} FINAL-GATE-DIAGNOSTIC", "x".repeat(4_000));
-    let (messages, plan_markdown) = resume_after_blocked_triage(&explanation);
+    let (messages, plan_markdown) = resume_after_wontfix_triage(&explanation);
     let handover = messages[1]["content"]
         .as_str()
         .expect("the triage handover carries text");
     assert!(handover.starts_with(&plan_markdown));
     let outcome = handover_outcome(handover);
     assert!(
-        outcome.starts_with(&format!("{}LEADING-DETAIL", blocked_triage_source(""))),
+        outcome.starts_with(&format!("{}LEADING-DETAIL", wontfix_triage_source(""))),
         "the named detail leads the bounded outcome: {outcome:?}"
     );
     assert!(
@@ -17054,4 +17135,300 @@ fn when_asking_given_repository_preflight_cannot_read_then_stops_before_plan_spe
             .is_none(),
         "the failed preflight writes no artifact"
     );
+}
+
+// -- Clarification orchestration after a needs-info stop -------------------
+
+/// How many recorded requests are clarification turns, by their terminal
+/// user message starting with the kickoff marker.
+fn clarification_request_count(transport: &common::ScriptedTransport) -> usize {
+    transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|body| {
+            request_user_messages(body)
+                .last()
+                .is_some_and(|user| user.starts_with("[TRIAGE CLARIFICATION]"))
+        })
+        .count()
+}
+
+/// One scripted run whose pipeline stays alive for a resumed prompt line.
+fn clarification_run(
+    transport: common::ScriptedTransport,
+) -> (Step, PathBuf, Arc<common::ScriptedTransport>, Pipeline) {
+    let transport = Arc::new(transport);
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let dir = scratch_dir();
+    fs::create_dir_all(&dir).expect("the scratch directory is creatable");
+    let repository = common::TempRepo::at(dir.join("repo"));
+    repository.commit_baseline();
+    let artifacts = dir.join("artifacts");
+    fs::create_dir_all(&artifacts).expect("the artifact directory is creatable");
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &artifacts);
+    repository.keep();
+    (step, artifacts, transport, pipeline)
+}
+
+/// The messages of the first request of the resumed prompt line (index 5:
+/// plan, spec, tickets, triage, clarification, then the resumed plan).
+fn resumed_messages(transport: &common::ScriptedTransport) -> Vec<serde_json::Value> {
+    let requests = transport.requests.lock().unwrap().clone();
+    assert!(
+        requests.len() >= 6,
+        "the resumed prompt line must make a plan request"
+    );
+    sent_messages(&requests[5]).clone()
+}
+
+/// Core entry point: an initial needs-info stop runs no ticket, shows only
+/// the concise blocked rendering, and asks the Plan agent exactly one
+/// clarifying question before returning to the REPL.
+#[test]
+fn when_triaging_given_initial_needs_info_then_returns_to_plan_with_clarifying_question_and_concise_blockers()
+ {
+    let (step, dir, transport) = triage_run_with_clarification(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::AsksQuestion),
+    );
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    // The on-disk artifact still records the complete report.
+    let report = triage_artifact(&dir);
+    assert!(report.contains("- **State:** needs-info"), "{report}");
+    assert!(report.contains("- **Category:**"), "{report}");
+    assert!(report.contains("needs a human decision"), "{report}");
+    assert_no_queue(&dir, &transport);
+    assert_eq!(
+        transport.urls_called.lock().unwrap().len(),
+        5,
+        "plan, spec, tickets, triage and exactly one clarification turn"
+    );
+    assert_eq!(clarification_request_count(&transport), 1);
+    let requests = transport.requests.lock().unwrap().clone();
+    let terminal = request_user_messages(&requests[4])
+        .last()
+        .cloned()
+        .expect("the clarification request carries the kickoff");
+    assert!(terminal.starts_with("[TRIAGE CLARIFICATION]"), "{terminal}");
+    assert!(terminal.contains("needs-info"), "{terminal}");
+    assert!(terminal.contains("needs a human decision"), "{terminal}");
+    assert!(
+        !terminal.contains(common::BRIEF_MARKER),
+        "authorizing briefs stay out of the kickoff: {terminal}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Run a caller-built transport over a fresh one-ticket scratch directory.
+fn triage_run_with_clarification(
+    transport: common::ScriptedTransport,
+) -> (Step, PathBuf, Arc<common::ScriptedTransport>) {
+    let transport = Arc::new(transport);
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let dir = scratch_dir();
+    let repository = common::TempRepo::at(dir.clone());
+    repository.commit_baseline();
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &dir);
+    repository.keep();
+    (step, dir, transport)
+}
+
+/// Core entry point: a needs-info follow-up audit after a repair asks the
+/// Plan agent exactly once and still runs no ticket from the repaired set.
+#[test]
+fn when_triaging_given_followup_needs_info_after_repair_then_asks_plan_agent_once() {
+    let repaired = common::repaired_ticket_set();
+    let transport = common::ScriptedTransport::new()
+        .with_triage(common::TriageScript::OneBlocked(TriageState::ReadyForHuman))
+        .with_repair(common::RepairScript::Handoff)
+        .with_repaired_tickets(repaired)
+        .with_followup_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+        .with_clarification(common::ClarificationScript::AsksQuestion);
+    let (step, dir, transport) = triage_run_with_clarification(transport);
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    assert_eq!(repair_request_indices(&transport).len(), 1);
+    assert_eq!(triage_request_indices(&transport).len(), 2);
+    assert_eq!(clarification_request_count(&transport), 1);
+    assert_eq!(transport.urls_called.lock().unwrap().len(), 7);
+    let report = triage_artifact(&dir);
+    assert!(
+        report.contains("1-repaired-verify-command-output"),
+        "{report}"
+    );
+    assert!(report.contains("- **State:** needs-info"), "{report}");
+    assert_no_queue(&dir, &transport);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression: a blocked report with no needs-info classification keeps the
+/// full dump, the straight retry and sends no Plan clarification request,
+/// even when a clarification script is configured.
+#[test]
+fn when_triaging_given_no_needs_info_then_keeps_full_report_and_immediate_retry() {
+    let (step, dir, transport) = triage_run_with_clarification(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::Wontfix))
+            .with_clarification(common::ClarificationScript::AsksQuestion),
+    );
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    assert_no_queue(&dir, &transport);
+    assert_eq!(
+        transport.urls_called.lock().unwrap().len(),
+        4,
+        "plan, spec, tickets and triage only: no clarification turn"
+    );
+    assert_eq!(clarification_request_count(&transport), 0);
+    let report = triage_artifact(&dir);
+    assert!(report.contains("- **State:** wontfix"), "{report}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Edge case: with no clarification script configured (and likewise when the
+/// scripted turn ends without a question) the needs-info stop falls back to
+/// the re-seeded two-message handover on the next prompt line.
+#[test]
+fn when_clarification_given_no_script_configured_then_falls_back_to_reseeded_handover() {
+    for transport in [
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo)),
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::TurnEndWithoutQuestion),
+    ] {
+        let (step, dir, transport, mut pipeline) = clarification_run(transport);
+        assert!(matches!(step, Step::Retry), "{step:?}");
+        assert_eq!(clarification_request_count(&transport), 1);
+        assert_no_queue(&dir, &transport);
+        let _ = pipeline.ask("please retry", &dir);
+        let messages = resumed_messages(&transport);
+        assert_eq!(
+            messages.len(),
+            3,
+            "system, handover and the new line: {messages:?}"
+        );
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "assistant");
+        let handover = messages[1]["content"].as_str().expect("the handover text");
+        assert!(handover.contains("[DOWNSTREAM RETRY]"), "{handover}");
+        assert!(handover.contains("phase: triage"), "{handover}");
+        assert!(handover.contains("needs a human decision"), "{handover}");
+        assert!(
+            !handover.contains("[TRIAGE CLARIFICATION]"),
+            "the re-seeded handover carries no kickoff: {handover}"
+        );
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"], "please retry");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Malformed/invalid boundary: a provider error during the clarification
+/// turn falls back to the same re-seeded handover and returns Retry.
+#[test]
+fn when_clarification_given_provider_error_then_reseeds_handover_and_retries() {
+    let (step, dir, transport, mut pipeline) = clarification_run(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::ProviderError),
+    );
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    assert_eq!(clarification_request_count(&transport), 1);
+    assert_no_queue(&dir, &transport);
+    let _ = pipeline.ask("please retry", &dir);
+    let messages = resumed_messages(&transport);
+    assert_eq!(
+        messages.len(),
+        3,
+        "system, handover and the new line: {messages:?}"
+    );
+    assert_eq!(messages[1]["role"], "assistant");
+    let handover = messages[1]["content"].as_str().expect("the handover text");
+    assert!(handover.contains("phase: triage"), "{handover}");
+    assert_eq!(messages[2]["content"], "please retry");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Maximum-limit boundary: a draft ticket field longer than the 600-byte
+/// retry cap reaches the clarification request in full, with no omission
+/// marker and no truncation.
+#[test]
+fn when_clarification_given_over_600_byte_field_then_kickoff_request_carries_full_text() {
+    let long_field = format!(
+        "{}TAIL-MARKER-600",
+        "field detail that must stay untruncated. ".repeat(20)
+    );
+    assert!(long_field.len() > 600);
+    let mut tickets = harmless_ticket_set();
+    tickets.tickets[0].objective = long_field.clone();
+    let (step, dir, transport) = triage_run_with_clarification(
+        common::ScriptedTransport::new()
+            .with_tickets(tickets)
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::AsksQuestion),
+    );
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    assert_eq!(clarification_request_count(&transport), 1);
+    let requests = transport.requests.lock().unwrap().clone();
+    let terminal = request_user_messages(&requests[4])
+        .last()
+        .cloned()
+        .expect("the clarification request carries the kickoff");
+    assert!(terminal.contains(&long_field), "the full field survives");
+    assert!(terminal.contains("TAIL-MARKER-600"), "{terminal}");
+    assert!(!terminal.contains("...[omitted]..."), "{terminal}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Contract: an Asked clarification retains the kickoff and the question in
+/// the transcript, and the next prompt line resumes normally instead of
+/// re-running the clarification.
+#[test]
+fn when_clarification_asked_given_question_then_transcript_retained_without_rerun() {
+    let (step, dir, transport, mut pipeline) = clarification_run(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::AsksQuestion),
+    );
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    assert_eq!(clarification_request_count(&transport), 1);
+    let _ = pipeline.ask("A", &dir);
+    let messages = resumed_messages(&transport);
+    let texts: Vec<String> = messages
+        .iter()
+        .filter_map(|m| m["content"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("[TRIAGE CLARIFICATION]")),
+        "the kickoff stays in the transcript: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("### Q1")),
+        "the clarifying question stays in the transcript: {texts:?}"
+    );
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str());
+    assert_eq!(
+        last_user,
+        Some("A"),
+        "the next prompt line resumes the plan turn: {messages:?}"
+    );
+    let requests = transport.requests.lock().unwrap().clone();
+    assert_eq!(
+        request_user_messages(&requests[5])
+            .last()
+            .map(|u| u.starts_with("[TRIAGE CLARIFICATION]")),
+        Some(false),
+        "the resumed plan request is not a clarification re-run"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

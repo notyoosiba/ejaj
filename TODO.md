@@ -14,6 +14,54 @@
 
 ---
 
+## Proposal 39 progress
+
+The self-change run of 2026-12-17 implemented this proposal, but the run
+stopped at its verification gate: `tests/pipeline.rs` did not compile, the
+gate exited 101, and the later work stayed unverified. A repair pass fixed
+the gate failures. `cargo test`, `cargo clippy --all-targets -- -D warnings`,
+and `cargo fmt --all --check` now pass. T01 stays unchecked because the two
+design tests and the review report below are still pending.
+
+### Done
+
+- `src/triage.rs`: `to_blocked_markdown` renders only the non-authorizing
+  classifications in draft-ticket order.
+- `src/pipeline.rs`: `blocked_triage_retry` prints the concise blocked
+  report on a `needs-info` stop, keeps the old output for every other
+  blocked report, and carries a `TriageClarification` payload.
+- `src/pipeline.rs`: `run_triage_clarification` runs the clarification turn
+  strictly after `finalize_run` and carries `clarification_elapsed` into
+  the resumed run.
+- `src/prompts/plan.rs`: `clarification_kickoff` and
+  `CLARIFICATION_KICKOFF_MARKER` render actionable blockers in full and
+  list `wontfix` items as read-only context.
+- `src/loops/agent.rs`: `PlanTurnMode::ClarificationRequired` rejects an
+  unwarranted `finish_plan` and suspends a trailing handoff call.
+- `src/loops/plan.rs`: `ask_clarification_in` returns `Asked`, `Unanswered`,
+  or `Failed`.
+- Tests: orchestration tests in `tests/pipeline.rs`, kickoff contract tests
+  in `tests/prompt_contract.rs`, `ClarificationScript` in
+  `tests/common/mod.rs`, and unit tests in `src/loops/agent.rs` and
+  `src/loops/plan.rs`.
+- Gate repairs: the missing `requests` binding in
+  `when_clarification_asked_given_question_then_transcript_retained_without_rerun`,
+  the character-boundary parity in the multibyte truncation test, the
+  Unanswered warning wording, the `too_many_arguments` allow on
+  `save_trajectory`, and two complexity-16 test functions split into helper
+  functions.
+
+### Pending
+
+- A `needs-info` hybrid mode test in `tests/hybrid_pipeline.rs` that
+  verifies the clarification turn routes to the giga provider in `hybrid`
+  mode.
+- Metrics invariants in `tests/support/metrics_lifecycle_tests.rs`: the
+  stopped run excludes clarification time, and the resumed run keeps
+  `plan_interview.elapsed_ms <= elapsed_ms`.
+- Mark `T01` as `[x]` after the two tests above pass.
+- Write the review report for this change set.
+
 ## Proposal 39: Run Full Plan Agent on `needs-info` Triage Stop to Gather User Input (`src/triage.rs`, `src/loops/plan.rs`, `src/loops/agent.rs`, `src/prompts/plan.rs`, `src/pipeline.rs`)
 
 ### Problem

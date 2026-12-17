@@ -5,7 +5,7 @@
 //! the plan agent calls `finish_plan`, which hands its plan to the spec agent.
 
 use crate::Config;
-use crate::api::Message;
+use crate::api::{Message, Role};
 use crate::plan_document::Plan;
 use crate::prompts;
 use crate::tools::{Phase, Source};
@@ -35,6 +35,16 @@ pub enum Outcome {
     /// The plan agent called `finish_plan`: carries the plan object it wrote in
     /// that call, and nothing else from the interview.
     Handoff(Plan),
+}
+
+/// Why one clarification turn returned.
+pub enum ClarificationOutcome {
+    /// The model asked the user a question and is waiting for the answer.
+    Asked,
+    /// The turn ended without the model asking the user anything.
+    Unanswered,
+    /// The loop broke off on an error or the step limit.
+    Failed(FailureKind),
 }
 
 /// The plan agent, from the first REPL line to the last handoff.
@@ -113,6 +123,49 @@ impl Session {
             Stop::Review(_) => unreachable!("the plan agent offers no review handoff"),
             Stop::Triage(_) => unreachable!("the plan agent offers no triage handoff"),
             Stop::Complete => unreachable!("the plan agent offers no completion"),
+        }
+    }
+
+    /// Run one clarification turn: append the kickoff as a user line, require
+    /// the model to ask its clarifying question, and report whether it did.
+    pub fn ask_clarification(&mut self, kickoff: &str) -> ClarificationOutcome {
+        self.ask_clarification_in(kickoff, InvocationContext::default())
+    }
+
+    /// The same clarification turn with the invocation's root and session
+    /// directory forwarded to every tool dispatch.
+    pub(crate) fn ask_clarification_in(
+        &mut self,
+        kickoff: &str,
+        invocation: InvocationContext<'_>,
+    ) -> ClarificationOutcome {
+        self.clear_reasoning();
+        self.messages.push(Message::user(kickoff));
+        let kickoff_index = self.messages.len() - 1;
+        match agent::run_agent_loop_clarification_in(
+            &mut self.messages,
+            &self.config,
+            Phase::Plan,
+            Source::None,
+            invocation,
+        ) {
+            Stop::Failed(kind) => ClarificationOutcome::Failed(kind),
+            Stop::TurnEnd => self.turn_end_clarification_outcome(kickoff_index),
+            _ => ClarificationOutcome::Unanswered,
+        }
+    }
+
+    /// Whether the clarification turn ended with a question after the kickoff.
+    fn turn_end_clarification_outcome(&self, kickoff_index: usize) -> ClarificationOutcome {
+        let asked = self.messages[kickoff_index + 1..]
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .is_some_and(agent::reply_asks_the_user);
+        if asked {
+            ClarificationOutcome::Asked
+        } else {
+            ClarificationOutcome::Unanswered
         }
     }
 
@@ -207,13 +260,19 @@ mod tests {
     /// A transport that serves canned chat-completions replies in order and
     /// records every request body it saw.
     struct Script {
+        status: i32,
         bodies: Mutex<Vec<String>>,
         requests: Mutex<Vec<serde_json::Value>>,
     }
 
     impl Script {
         fn new(bodies: Vec<String>) -> Arc<Script> {
+            Self::with_status(200, bodies)
+        }
+
+        fn with_status(status: i32, bodies: Vec<String>) -> Arc<Script> {
             Arc::new(Script {
+                status,
                 bodies: Mutex::new(bodies),
                 requests: Mutex::new(Vec::new()),
             })
@@ -233,7 +292,7 @@ mod tests {
                 "the plan pass made an unexpected extra request"
             );
             Ok(RawResponse {
-                status: 200,
+                status: self.status,
                 body: bodies.remove(0),
             })
         }
@@ -242,6 +301,20 @@ mod tests {
     fn answer(text: &str) -> String {
         serde_json::json!({
             "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": text,
+                    "tool_calls": [],
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    fn truncated_answer(text: &str) -> String {
+        serde_json::json!({
+            "choices": [{
+                "finish_reason": "length",
                 "message": {
                     "role": "assistant",
                     "content": text,
@@ -363,5 +436,87 @@ mod tests {
             !first.contains("tools.decide"),
             "the disabled first message carries no decision guidance"
         );
+    }
+
+    /// Core entry-point behavior: a clarification reply that asks the user a
+    /// question maps to the Asked outcome and sends the kickoff as the newest
+    /// user message.
+    #[test]
+    fn when_clarification_turn_given_question_reply_then_reports_asked_outcome() {
+        let question =
+            "### Q1 - Which option?\n\nA) One\nB) Two\n\n**Recommendation:** A — simplest.";
+        let script = Script::new(vec![answer(question)]);
+        let config = config(script.clone());
+        let mut session = Session::new(&config, "# scope notice");
+
+        let outcome = session.ask_clarification("Answer the blocked tickets.");
+
+        assert!(matches!(outcome, ClarificationOutcome::Asked));
+        let requests = script.requests();
+        assert_eq!(requests.len(), 1);
+        let sent: Vec<Message> = serde_json::from_value(requests[0]["messages"].clone())
+            .expect("the recorded clarification transcript decodes");
+        assert_eq!(
+            sent.last().and_then(|message| message.content.as_deref()),
+            Some("Answer the blocked tickets."),
+            "the kickoff is appended as the user message the model answers"
+        );
+    }
+
+    /// Boundary: when truncation recovery is exhausted on three cut-off replies
+    /// with no question, the clarification turn reports Unanswered.
+    #[test]
+    fn when_clarification_turn_given_truncated_replies_then_reports_unanswered_outcome() {
+        let script = Script::new(vec![
+            truncated_answer("First partial thought"),
+            truncated_answer("Second partial thought"),
+            truncated_answer("Third partial thought"),
+        ]);
+        let config = config(script.clone());
+        let mut session = Session::new(&config, "# scope notice");
+
+        let outcome = session.ask_clarification("Answer the blocked tickets.");
+
+        assert!(matches!(outcome, ClarificationOutcome::Unanswered));
+        assert_eq!(script.requests().len(), 3);
+    }
+
+    /// Empty/zero boundary: an empty tool-free reply asks nothing, so the
+    /// clarification turn reports Unanswered after one request.
+    #[test]
+    fn when_clarification_turn_given_empty_reply_then_reports_unanswered_outcome() {
+        let script = Script::new(vec![answer("")]);
+        let config = config(script.clone());
+        let mut session = Session::new(&config, "# scope notice");
+
+        let outcome = session.ask_clarification("Answer the blocked tickets.");
+
+        assert!(matches!(outcome, ClarificationOutcome::Unanswered));
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    /// Provider-error boundary: a rejected request maps to the Failed outcome
+    /// carrying the API failure kind without retrying.
+    #[test]
+    fn when_clarification_turn_given_provider_failure_then_reports_failed_outcome() {
+        let script = Script::with_status(
+            400,
+            vec![
+                serde_json::json!({
+                    "error": { "message": "bad request" }
+                })
+                .to_string(),
+            ],
+        );
+        let config = config(script.clone());
+        let mut session = Session::new(&config, "# scope notice");
+
+        let outcome = session.ask_clarification("Answer the blocked tickets.");
+
+        assert!(matches!(
+            outcome,
+            ClarificationOutcome::Failed(FailureKind::Api)
+        ));
+        assert_eq!(script.requests().len(), 1);
     }
 }

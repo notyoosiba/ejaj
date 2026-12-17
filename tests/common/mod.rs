@@ -425,6 +425,25 @@ pub enum CodeScript {
     TransientOncePerRound,
 }
 
+/// How a clarification turn answers the needs-info triage stop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClarificationScript {
+    /// The plan agent asks its clarifying question and waits: the Asked outcome.
+    AsksQuestion,
+    /// The plan agent ends its turn without asking (commentary or empty):
+    /// the Unanswered outcome.
+    TurnEndWithoutQuestion,
+    /// The provider refuses the clarification request with an HTTP 400:
+    /// the Failed outcome.
+    ProviderError,
+}
+
+/// The clarifying question the AsksQuestion script asks.
+const CLARIFICATION_QUESTION: &str = "### Q1 - Which resolution should the plan use?\n\nA) Ask the user to decide now\nB) Defer the decision\n\n**Recommendation:** A — decide now, because the blocked ticket cannot run without it. Would you like to proceed with A?";
+/// The commentary the TurnEndWithoutQuestion script answers with.
+const CLARIFICATION_COMMENTARY: &str =
+    "I am reviewing the blocked tickets and will summarize shortly.";
+
 /// The marker every scripted `ready-for-agent` classification's Agent Brief
 /// carries. It is unique to the brief, so a test can prove the matching
 /// ticket's forwarded audit block reaches the code kickoff while a generated
@@ -1049,6 +1068,13 @@ pub struct ScriptedTransport {
     /// spec handoffs, so a changed plan can be given a replacement
     /// specification. The last payload repeats.
     spec_handoffs: Option<Mutex<VecDeque<String>>>,
+    /// How a needs-info clarification turn is answered, when configured.
+    clarification: Option<ClarificationScript>,
+    /// How many clarification turns this transport has served.
+    clarification_turn: Mutex<usize>,
+    /// Whether the terminal user line is a clarification kickoff already
+    /// seen, so follow-up requests inside the same turn keep routing here.
+    clarification_active: Mutex<bool>,
 }
 
 impl ScriptedTransport {
@@ -1083,6 +1109,58 @@ impl ScriptedTransport {
             plan_turn: Mutex::new(0),
             plan_handoffs: None,
             spec_handoffs: None,
+            clarification: None,
+            clarification_turn: Mutex::new(0),
+            clarification_active: Mutex::new(false),
+        }
+    }
+
+    /// Whether this request belongs to a clarification turn: its terminal
+    /// user message is the clarification kickoff, or an earlier request in
+    /// the same turn already set the active flag. A kickoff detection sets
+    /// the flag; serving the terminal question, turn-end or error clears it.
+    fn clarification_turn_active(&self, outgoing: &api::Outgoing) -> bool {
+        if is_clarification_kickoff(&outgoing.body) {
+            *self.clarification_active.lock().unwrap() = true;
+            return true;
+        }
+        *self.clarification_active.lock().unwrap()
+    }
+
+    /// Answer one clarification-turn request from the configured script.
+    /// With no script configured the kickoff is answered with an empty
+    /// assistant turn-end reply. The terminal question, turn-end and error
+    /// each clear the active flag so later plan requests route normally.
+    fn clarification_response(&self, outgoing: &api::Outgoing) -> Result<RawResponse, CallError> {
+        let script = self.clarification;
+        let turn = {
+            let mut t = self.clarification_turn.lock().unwrap();
+            let cur = *t;
+            *t += 1;
+            cur
+        };
+        match script {
+            None => {
+                *self.clarification_active.lock().unwrap() = false;
+                Ok(turn_end_response(outgoing, ""))
+            }
+            Some(ClarificationScript::ProviderError) => {
+                *self.clarification_active.lock().unwrap() = false;
+                Err(CallError::Api {
+                    status: 400,
+                    message: "the endpoint refused the clarification request".to_string(),
+                })
+            }
+            Some(ClarificationScript::AsksQuestion) => {
+                *self.clarification_active.lock().unwrap() = false;
+                Ok(turn_end_response(outgoing, CLARIFICATION_QUESTION))
+            }
+            Some(ClarificationScript::TurnEndWithoutQuestion) => {
+                // Commentary-only prose with no question ends the turn.
+                let _ = turn;
+                *self.clarification_active.lock().unwrap() = false;
+                Ok(turn_end_response(outgoing, CLARIFICATION_COMMENTARY))
+            }
         }
     }
 
@@ -1153,6 +1231,14 @@ impl ScriptedTransport {
     /// spilled, while spec, tickets and the queue advance exactly as before.
     pub fn with_plan_script(mut self, code: impl Into<String>) -> Self {
         self.plan_script = Some(code.into());
+        self
+    }
+
+    /// Answer a needs-info clarification turn the way the given script says.
+    /// Without a script, the clarification kickoff is answered with an empty
+    /// turn-end reply, so the turn reports Unanswered.
+    pub fn with_clarification(mut self, script: ClarificationScript) -> Self {
+        self.clarification = Some(script);
         self
     }
 
@@ -1617,6 +1703,31 @@ fn summary_reply_response(reply: &SummaryReply, turn: usize) -> Result<RawRespon
     }
 }
 
+/// The terminal (last) user-role message text in an encoded request body, on
+/// either wire format: the chat-completions `messages` array or the Responses
+/// API `input` array, whose items carry the same role/content text shape.
+fn terminal_user_text(body: &serde_json::Value) -> Option<String> {
+    let items = body["messages"]
+        .as_array()
+        .or_else(|| body["input"].as_array())?;
+    items.iter().rev().find_map(|message| {
+        if message["role"] == "user" {
+            message["content"].as_str().map(str::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether the terminal user message of this request starts a clarification
+/// turn: it begins with the triage clarification kickoff marker. Never a
+/// whole-body substring match, so a marker quoted inside an earlier message
+/// or a system prompt cannot trigger the route.
+fn is_clarification_kickoff(body: &serde_json::Value) -> bool {
+    terminal_user_text(body)
+        .is_some_and(|text| text.starts_with(ejaj::prompts::CLARIFICATION_KICKOFF_MARKER))
+}
+
 /// One scripted assistant reply on the chat-completions wire format: its text
 /// when it carries one, and its single optional (tool, arguments) call.
 fn assistant_body(content: Option<&str>, call: Option<(&str, String)>) -> RawResponse {
@@ -1796,6 +1907,12 @@ impl Transport for ScriptedTransport {
                     ));
                 }
             }
+        }
+
+        // A clarification turn is routed on its terminal user line before
+        // any repeating-handoffs reset or plan-script route can claim it.
+        if self.clarification_turn_active(outgoing) {
+            return self.clarification_response(outgoing);
         }
 
         // A later ask over the same plan agent starts its handoff sequence
