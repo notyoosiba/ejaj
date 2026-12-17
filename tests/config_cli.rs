@@ -829,6 +829,19 @@ fn when_metrics_are_requested_given_missing_credentials_then_prints_the_report()
     let default = start_in(&scratch, &[], &["--metrics"]);
     default.assert_success();
     assert!(
+        default.stdout.starts_with(
+            "0 runs analyzed, 1 metrics files skipped\n\n# ejaj Execution Metrics\n\n"
+        ),
+        "the report must appear verbatim off-terminal with no prefix or startup noise\nstdout:\n{}",
+        default.stdout
+    );
+    assert!(
+        default.stdout.ends_with("- Loop elapsed: 0 ms\n")
+            && !default.stdout.ends_with("\n\n"),
+        "the report must end with exactly one final newline\nstdout:\n{}",
+        default.stdout
+    );
+    assert!(
         default.stdout.contains("# ejaj Execution Metrics"),
         "the default metrics request must print the report\nstdout:\n{}",
         default.stdout
@@ -856,6 +869,19 @@ fn when_metrics_are_requested_given_missing_credentials_then_prints_the_report()
 
     let explicit = start_in(&scratch, &[], &["--metrics", "relative-corpus"]);
     explicit.assert_success();
+    assert!(
+        explicit.stdout.starts_with(
+            "0 runs analyzed, 2 metrics files skipped\n\n# ejaj Execution Metrics\n\n"
+        ),
+        "the explicit report must appear verbatim off-terminal with no prefix or startup noise\nstdout:\n{}",
+        explicit.stdout
+    );
+    assert!(
+        explicit.stdout.ends_with("- Loop elapsed: 0 ms\n")
+            && !explicit.stdout.ends_with("\n\n"),
+        "the explicit report must end with exactly one final newline\nstdout:\n{}",
+        explicit.stdout
+    );
     assert!(
         explicit.stdout.contains("# ejaj Execution Metrics"),
         "the explicit metrics request must print the report\nstdout:\n{}",

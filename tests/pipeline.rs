@@ -2994,6 +2994,23 @@ fn when_triaging_tickets_given_needs_info_then_blocks_entire_queue() {
         transcript.contains("needs a human decision"),
         "the blocker explanation the report carries must reach the caller: {transcript}"
     );
+    let expected_blocked_report = concat!(
+        "# Ticket triage report\n\n",
+        "## 1-verify-command-output: Verify command outputs exactly 'ejaj-e2e-ok'\n\n",
+        "- **Category:** bug\n",
+        "- **State:** needs-info\n",
+        "- **Notes:**\n",
+        "  - Audited `1-verify-command-output` against the repository.\n",
+        "- **Blocker explanation:** The draft ticket is not ready for an agent (needs-info) and needs a human decision.\n",
+    );
+    assert!(
+        transcript.contains(expected_blocked_report),
+        "the blocked report must reach the non-terminal caller verbatim: {transcript}"
+    );
+    assert!(
+        !transcript.contains(&format!("{expected_blocked_report}\n\n")),
+        "the blocked report must end with exactly one newline, with no blank line from double framing: {transcript}"
+    );
     assert!(
         transcript.contains("[WARN] Triage stopped on needs-info, so no subset of the draft set executed. Returning to the Plan agent to gather user input before the next run."),
         "the needs-info stop notice must reach the caller: {transcript}"

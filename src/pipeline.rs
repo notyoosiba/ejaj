@@ -96,7 +96,7 @@ use crate::orchestrator;
 use crate::plan_document::Plan;
 use crate::review::{ReviewReport, render_reviews};
 use crate::specification::Specification;
-use crate::status::{self, OutputCoordinator, OutputKind, OutputSink};
+use crate::status::{self, OutputCoordinator, OutputSink};
 use crate::tickets::{Ticket, TicketSet};
 use crate::timing::{Clock, MonotonicClock, measured_with};
 use crate::triage::{TRIAGE_ARTIFACT, TriageReport, TriageState};
@@ -629,7 +629,7 @@ impl Pipeline {
         // Unattended, once, in its own transcript: the spec agent turns the plan
         // the user just confirmed into a self-contained technical specification.
         // No user turn happens in between.
-        let _ = status::shared().stdout_log("\n=== Spec agent ===\n");
+        let _ = status::shared().stdout_markdown("\n=== Spec agent ===\n");
         let (attempt, elapsed) = {
             let clock = self.clock.as_ref();
             status::timed("spec pass", || {
@@ -716,7 +716,7 @@ impl Pipeline {
         // Unattended, once, in its own transcript: the tickets agent turns the
         // specification into the ordered set the queue runs. There is no direct
         // specification-to-code path any more.
-        let _ = status::shared().stdout_log("\n=== Tickets agent ===\n");
+        let _ = status::shared().stdout_markdown("\n=== Tickets agent ===\n");
         let (attempt, elapsed) = {
             let clock = self.clock.as_ref();
             status::timed("tickets pass", || {
@@ -802,7 +802,7 @@ impl Pipeline {
         // original draft set -- the specification it was sliced from and every
         // draft ticket, unchanged -- before the queue is constructed or run. The
         // pass is offered no `bash` and its scripts run read-only.
-        let _ = status::shared().stdout_log("\n=== Triage agent ===\n");
+        let _ = status::shared().stdout_markdown("\n=== Triage agent ===\n");
         let (attempt, elapsed) = {
             let clock = self.clock.as_ref();
             status::timed("triage pass", || {
@@ -921,7 +921,7 @@ impl Pipeline {
 
     fn run_triage_clarification(&mut self, pending: TriageClarification, dir: &Path) -> Step {
         let kickoff = crate::prompts::clarification_kickoff(&pending.report, &pending.set);
-        let _ = status::shared().stdout_log("\n=== Plan agent ===\n");
+        let _ = status::shared().stdout_markdown("\n=== Plan agent ===\n");
         let clarification_started = self.clock.now();
         let (outcome, elapsed) = measured_with(&*self.clock, || {
             self.plan_agent
@@ -966,7 +966,8 @@ impl Pipeline {
         set: &TicketSet,
     ) -> Step {
         if Self::contains_needs_info(report) {
-            let _ = status::shared().stdout_log(&report.to_blocked_markdown(set));
+            let blocked = report.to_blocked_markdown(set);
+            let _ = status::shared().stdout_markdown(blocked.strip_suffix('\n').unwrap_or(&blocked));
             let _ = status::shared().stderr_log("[WARN] Triage stopped on needs-info, so no subset of the draft set executed. Returning to the Plan agent to gather user input before the next run.");
             let step = self.downstream_retry(plan, "triage", triage_blockers(report));
             self.pending_clarification = Some(TriageClarification {
@@ -976,7 +977,8 @@ impl Pipeline {
             });
             return step;
         }
-        let _ = status::shared().stdout_log(&report.to_markdown(set));
+        let markdown = report.to_markdown(set);
+        let _ = status::shared().stdout_markdown(markdown.strip_suffix('\n').unwrap_or(&markdown));
         let _ = status::shared().stderr_log(
             "[WARN] Triage did not mark every draft ticket ready-for-agent, so no ticket ran; the findings above say what blocks each one. The run is incomplete and retryable: no subset of the draft set executes, and no answer is waited for. Deal with the blockers and call `finish_plan` again to start a new run.",
         );
@@ -1030,7 +1032,7 @@ impl Pipeline {
         dir: &Path,
     ) -> Result<TicketSet, Step> {
         let invocation = InvocationContext::new(&self.root, dir);
-        let _ = status::shared().stdout_log("\n=== Tickets repair agent ===\n");
+        let _ = status::shared().stdout_markdown("\n=== Tickets repair agent ===\n");
         match tickets::repair_tickets_in(
             &self.config,
             &self.scope,
@@ -1189,7 +1191,7 @@ impl Pipeline {
         status_path: &Path,
         report_path: &Path,
     ) -> orchestrator::QueueResult {
-        let _ = status::shared().stdout_log("\n=== Ticket queue ===\n");
+        let _ = status::shared().stdout_markdown("\n=== Ticket queue ===\n");
         orchestrator::record_precompleted(&progress.prior_completed, status_path, report_path)
     }
 
@@ -1201,7 +1203,7 @@ impl Pipeline {
         status_path: &Path,
         report_path: &Path,
     ) -> orchestrator::QueueResult {
-        let _ = status::shared().stdout_log("\n=== Ticket queue ===\n");
+        let _ = status::shared().stdout_markdown("\n=== Ticket queue ===\n");
         // The whole invocation is one interval: the ticket attempts, their
         // verification gates, every persistence write and the report are all
         // inside the call this measures, and none of them is timed apart. A
@@ -1252,7 +1254,7 @@ impl Pipeline {
             return Ok(TransitionGate::Passed);
         };
 
-        let _ = status::shared().stdout_log(&format!("\n=== Transition gate ({command}) ===\n"));
+        let _ = status::shared().stdout_markdown(&format!("\n=== Transition gate ({command}) ===\n"));
         // The measured interval encloses the command invocation alone: the
         // header above and every result line below stay outside it, and nothing
         // is reported -- the gate adds accounting, never output. A missing
@@ -1338,7 +1340,7 @@ impl Pipeline {
         tickets_dir: &Path,
     ) -> Result<ReviewRound, Step> {
         let invocation = InvocationContext::new(&self.root, dir);
-        let _ = status::shared().stdout_log("\n=== Review agent ===\n");
+        let _ = status::shared().stdout_markdown("\n=== Review agent ===\n");
         let existing_ids: Vec<String> = progress
             .all_tickets
             .iter()
@@ -2339,7 +2341,7 @@ fn emit_summary<S: OutputSink>(
     text: &str,
 ) -> io::Result<()> {
     let payload = text.strip_suffix('\n').unwrap_or(text);
-    coordinator.stdout(OutputKind::Log, payload)
+    coordinator.stdout_markdown(payload)
 }
 
 /// Write one run artifact and name it on the console. The artifact name is the
@@ -2464,6 +2466,7 @@ fn ejaj_ancestor(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::OutputKind;
     use std::time::Duration;
 
     /// A sink that records the bytes written to stdout, so the exact payload the
@@ -2471,12 +2474,17 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         stdout: String,
+        stdout_terminal: bool,
     }
 
     impl OutputSink for RecordingSink {
         fn write_stdout(&mut self, bytes: &str) -> io::Result<()> {
             self.stdout.push_str(bytes);
             Ok(())
+        }
+
+        fn stdout_is_terminal(&self) -> bool {
+            self.stdout_terminal
         }
 
         fn flush_stdout(&mut self) -> io::Result<()> {
@@ -2512,6 +2520,41 @@ mod tests {
             out.last(),
             Some(OutputKind::Log),
             "the summary is one framed message"
+        );
+    }
+
+    /// Core entry-point / contract: with a terminal sink, the canonical summary
+    /// is printer-rendered through the Markdown route exactly once and still
+    /// counts as one ordinary log message.
+    #[test]
+    fn when_summary_is_emitted_given_terminal_sink_then_styled_markdown_is_emitted_once_as_a_log() {
+        let text = "Summary title\n\nBody text.\n";
+        let mut out = OutputCoordinator::new(RecordingSink {
+            stdout_terminal: true,
+            ..Default::default()
+        });
+
+        emit_summary(&mut out, text).expect("the write succeeds");
+
+        assert_eq!(
+            out.sink().stdout,
+            "\u{1b}[38;2;192;202;245mSummary title\u{1b}[39m\n\n\u{1b}[38;2;192;202;245mBody text.\u{1b}[39m\n",
+            "the canonical summary must be printer-rendered once with the coordinator terminator"
+        );
+        assert_eq!(
+            out.sink().stdout.matches("Summary title").count(),
+            1,
+            "the summary title is emitted exactly once"
+        );
+        assert_eq!(
+            out.sink().stdout.matches("Body text.").count(),
+            1,
+            "the summary body is emitted exactly once"
+        );
+        assert_eq!(
+            out.last(),
+            Some(OutputKind::Log),
+            "the summary is still one framed log message"
         );
     }
 
