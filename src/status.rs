@@ -21,6 +21,12 @@
 //! unrecognized, differently cased or non-leading tag is left alone, so a
 //! redirected or piped log stays plain.
 //!
+//! A Markdown payload routed through [`OutputCoordinator::stdout_markdown`] is
+//! also an ordinary [`OutputKind::Log`]: it keeps generic log spacing, log-kind
+//! attribution and failure atomicity, while its bytes are rendered through
+//! [`render_stdout_markdown`] -- the block printer and Tokyo Night skin on a
+//! terminal, verbatim off one, and never severity-coloured in either branch.
+//!
 //! The whole program is synchronous: `run_agent_loop` blocks inside a plain
 //! `minreq::post(..).send()`, and tool output is only printed once the command
 //! has finished. Without something on screen, a slow call and a crashed one
@@ -55,11 +61,14 @@
 //! That label machinery -- and its non-terminal no-op -- applies only to the
 //! one-row status and call labels. Narration has its own, separate switch:
 //! [`agent_text`] asks `IsTerminal` about *stdout* directly, not the status
-//! line's `TERM=dumb` check, and on a terminal renders the model's Markdown
-//! with the module's one canonical Tokyo Night skin (`tokyo_night_skin`),
-//! while every redirected transcript keeps the `# `-prefixed plain text.
-//! [`render_agent_text`] is the same decision with the answer passed in, so
-//! unit tests need neither a terminal nor any mutation of the real stdout.
+//! line's `TERM=dumb` check, and on a terminal feeds the model's Markdown
+//! through the private line-buffered block printer, which flushes each block
+//! through the module's one canonical Tokyo Night skin (`tokyo_night_skin`).
+//! The printer accepts arbitrary chunks and produces the same bytes as one
+//! whole feed, while every redirected transcript keeps the `# `-prefixed
+//! plain text. [`render_agent_text`] is the same decision with the answer
+//! passed in, so unit tests need neither a terminal nor any mutation of the
+//! real stdout.
 //! Non-terminal (and dumb) stdout still disables the status line, so piped
 //! input and redirected logs stay free of escape codes; in that mode every
 //! `Status` method is a no-op and no call site has to care.
@@ -482,9 +491,10 @@ pub fn thinking_report(
 }
 
 /// A block of agent (model) narration, ready to print, for the stdout this
-/// process actually has: Markdown styled by the module's one canonical Tokyo
-/// Night skin (`tokyo_night_skin`) when stdout is a terminal, and the
-/// `# `-prefixed plain text otherwise.
+/// process actually has: Markdown flushed through the private line-buffered
+/// block printer with the module's one canonical Tokyo Night skin
+/// (`tokyo_night_skin`) when stdout is a terminal, and the `# `-prefixed
+/// plain text otherwise.
 ///
 /// This is the production selector: it asks [`IsTerminal`] about *stdout*, and
 /// it deliberately ignores the status line's `TERM=dumb` check -- a `dumb`
@@ -502,10 +512,14 @@ pub fn agent_text(content: &str) -> String {
 ///
 /// `terminal` picks one of two output contracts:
 ///
-/// - `true`: the original, unprefixed narration rendered as Markdown by the
-///   module's canonical Tokyo Night skin (`tokyo_night_skin`) -- no `# `
-///   marker is added, so headings, emphasis and lists are interpreted and
-///   styled rather than shown literally. Embedded blank lines survive as blank
+/// - `true`: the original, unprefixed narration fed once through the private
+///   line-buffered block printer and rendered as Markdown by the module's
+///   canonical Tokyo Night skin (`tokyo_night_skin`) -- no `# ` marker is
+///   added, so headings, emphasis and lists are interpreted and styled rather
+///   than shown literally. Blocks are flushed on blank lines outside a fence
+///   or on a closing fence and joined by exactly one blank line; leading and
+///   trailing blank lines emit nothing, while blank lines inside a fence
+///   survive verbatim. Embedded blank lines between blocks survive as blank
 ///   lines.
 /// - `false`: the established plain-text transcript form, `# ` before every
 ///   non-empty line, blank and whitespace-only lines left untouched. It
@@ -520,10 +534,35 @@ pub fn agent_text(content: &str) -> String {
 /// reply runs it can never be confused with a call line.
 pub fn render_agent_text(content: &str, terminal: bool) -> String {
     if terminal {
-        markdown_agent_text(content)
+        let mut printer = BlockBufferedMarkdownPrinter::new();
+        let mut rendered = printer.push(content);
+        rendered.push_str(&printer.finish());
+        rendered
     } else {
         plain_agent_text(content)
     }
+}
+
+/// Render one Markdown payload for the stdout Markdown log route: the
+/// isolated pure seam behind [`OutputCoordinator::stdout_markdown`].
+///
+/// `terminal` picks one of two output contracts, with no prefix and no line
+/// terminator in either branch:
+///
+/// - `false`: the payload exactly as handed over, byte for byte -- even when
+///   it begins with a severity tag or already contains escape sequences.
+/// - `true`: a fresh private block printer fed the payload in one `push`
+///   and finished, rendering the Markdown through the canonical Tokyo Night
+///   skin. Severity colouring is never applied here: a leading `[INFO]` is
+///   Markdown text like any other.
+pub fn render_stdout_markdown(payload: &str, terminal: bool) -> String {
+    if !terminal {
+        return payload.to_string();
+    }
+    let mut printer = BlockBufferedMarkdownPrinter::new();
+    let mut rendered = printer.push(payload);
+    rendered.push_str(&printer.finish());
+    rendered
 }
 
 /// The plain-text narration contract: `# ` before every line that carries
@@ -607,8 +646,8 @@ const TOOL_CALL_FG: Color = Color::Rgb {
 /// default is what keeps everything the palette does not name -- paragraph and
 /// list margins, bullet and quote characters, rules, tables, the heading-level
 /// alignment -- rendering exactly as termimad renders it today; the styles
-/// below are the only behaviour this module changes. Narration is rendered
-/// once per model reply, so nothing here is worth caching.
+/// below are the only behaviour this module changes. The block printer builds
+/// one skin for its whole fed stream, so nothing here is worth caching.
 ///
 /// The palette is foreground only. No style introduced here sets a background,
 /// and the two backgrounds the default skin does carry -- the grey behind
@@ -658,26 +697,140 @@ fn tokyo_night_skin() -> MadSkin {
     skin
 }
 
-/// The terminal narration contract: the original, unprefixed Markdown rendered
-/// by termimad with the module's one canonical Tokyo Night skin
-/// (`tokyo_night_skin`).
+/// Whether `line` is a fenced-code delimiter: optional leading whitespace,
+/// then a run of at least three backticks with no further backtick anywhere
+/// after the run. Tilde fences are deliberately not recognised.
+fn is_fence_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let ticks = trimmed.chars().take_while(|&c| c == '`').count();
+    ticks >= 3 && !trimmed[ticks..].contains('`')
+}
+
+/// Render one Markdown block through `skin` at unbounded width.
 ///
-/// termimad still does the parsing and the layout; only the styles come from
-/// this module. termimad terminates the block it renders with a newline. The
-/// transcript contract here is that a renderer adds no line terminator of its
-/// own, so the termimad-supplied one is dropped and the caller's `println!`
-/// puts it back -- which is what keeps narration and call lines terminated
-/// identically. An empty input renders to nothing at all.
-fn markdown_agent_text(content: &str) -> String {
-    // `MadSkin::text` is termimad's entry point for a skin of your own: it
-    // parses the Markdown and formats it with that skin, where the
-    // `termimad::text` convenience path would format it with the crate's
-    // default one. Rendering it into a `String` (rather than printing it)
-    // keeps the write -- and the decision behind it -- in the caller's hands.
-    let rendered = tokyo_night_skin().text(content, None).to_string();
+/// termimad still does the parsing and layout; only the styles come from this
+/// module. termimad terminates the block it renders with a newline. The
+/// transcript contract is that a renderer adds no line terminator of its own,
+/// so exactly one termimad-supplied newline is dropped and the caller's
+/// `println!` puts it back -- which keeps narration and call lines terminated
+/// identically. An empty block renders to nothing at all.
+fn render_markdown_block(skin: &MadSkin, block: &str) -> String {
+    let rendered = skin.text(block, None).to_string();
     match rendered.strip_suffix('\n') {
         Some(without_terminator) => without_terminator.to_string(),
         None => rendered,
+    }
+}
+
+/// A private line-buffered Markdown printer for terminal narration.
+///
+/// Chunks may split anywhere -- inside a line, inside a word, inside a fence
+/// marker, or between the `\r` and `\n` of a CRLF pair. The printer holds
+/// the incomplete trailing line in `partial_line`, folds each complete line
+/// into `block` according to the fence/blank-line state machine, and renders
+/// a flushed block through the canonical Tokyo Night skin. Returned fragments
+/// are joined across calls by the caller's concatenation, with exactly
+/// `\n\n` between rendered blocks and no trailing newline added.
+struct BlockBufferedMarkdownPrinter {
+    skin: MadSkin,
+    partial_line: String,
+    block: String,
+    in_fence: bool,
+    emitted_any: bool,
+}
+
+impl BlockBufferedMarkdownPrinter {
+    fn new() -> Self {
+        Self {
+            skin: tokyo_night_skin(),
+            partial_line: String::new(),
+            block: String::new(),
+            in_fence: false,
+            emitted_any: false,
+        }
+    }
+
+    /// Feed `chunk`, returning any blocks that are flushed by the lines it
+    /// completes. A complete line loses a single trailing `\r` before its
+    /// `\n`, which also handles CRLF split across two chunks because the
+    /// carried `partial_line` is prefixed to the next chunk.
+    fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let mut pending = std::mem::take(&mut self.partial_line);
+        pending.push_str(chunk);
+        let mut output = String::new();
+        let mut start = 0;
+        while let Some(offset) = pending[start..].find('\n') {
+            let end = start + offset;
+            let raw_line = &pending[start..end];
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            self.fold_line(line, &mut output);
+            start = end + 1;
+        }
+        self.partial_line = pending[start..].to_string();
+        output
+    }
+
+    /// Finish the current session: fold a non-empty trailing partial line when
+    /// it is inside a fence or carries non-blank text, flush the remaining
+    /// block, and reset every piece of state so a second finish is empty.
+    fn finish(&mut self) -> String {
+        let mut output = String::new();
+        let tail = std::mem::take(&mut self.partial_line);
+        if !tail.is_empty() && (self.in_fence || !tail.trim().is_empty()) {
+            self.fold_line(&tail, &mut output);
+        }
+        self.in_fence = false;
+        self.flush_block(&mut output);
+        self.partial_line.clear();
+        self.block.clear();
+        self.emitted_any = false;
+        output
+    }
+
+    /// Fold one complete line into the block state machine.
+    fn fold_line(&mut self, line: &str, output: &mut String) {
+        if self.in_fence {
+            self.append_block_line(line);
+            if is_fence_line(line) {
+                self.in_fence = false;
+                self.flush_block(output);
+            }
+            return;
+        }
+        if line.trim().is_empty() {
+            self.flush_block(output);
+            return;
+        }
+        if is_fence_line(line) {
+            self.in_fence = true;
+        }
+        self.append_block_line(line);
+    }
+
+    fn append_block_line(&mut self, line: &str) {
+        if !self.block.is_empty() {
+            self.block.push('\n');
+        }
+        self.block.push_str(line);
+    }
+
+    fn flush_block(&mut self, output: &mut String) {
+        if self.block.is_empty() {
+            return;
+        }
+        let rendered = render_markdown_block(&self.skin, &self.block);
+        self.block.clear();
+        if rendered.is_empty() {
+            return;
+        }
+        if self.emitted_any {
+            output.push_str("\n\n");
+        }
+        output.push_str(&rendered);
+        self.emitted_any = true;
     }
 }
 
@@ -956,13 +1109,14 @@ impl ReportPhase {
 }
 
 /// The semantic context of one stdout message. Only `thinking_log` supplies a
-/// report phase; every other route writes a plain payload whose bytes the
-/// coordinator never interprets.
+/// report phase; a plain log or a Markdown log is an ordinary message whose
+/// bytes the coordinator never treats as a semantic report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MessageContext {
     Plain,
     Report(ReportPhase),
     NoncanonicalReport,
+    Markdown,
 }
 
 /// What the immediately preceding successful stdout write was, for the
@@ -1000,7 +1154,7 @@ enum SpacingMarker {
 /// newlines included.
 ///
 /// The bytes that depend on their destination are the tool call, the
-/// thinking report and the log. A call line is written through
+/// thinking report, the log and the Markdown log. A call line is written through
 /// [`render_tool_call`], so it is the whole payload in the palette's cyan when
 /// the sink's stdout is a terminal and the plain payload when it is not. A
 /// report submitted through [`OutputCoordinator::thinking_log`] is written
@@ -1009,9 +1163,12 @@ enum SpacingMarker {
 /// written through [`render_log`], so a recognized leading severity tag is the
 /// conventional severity colour when the stream carrying it is a terminal and
 /// every byte is plain when it is not; a log with no recognized tag is
-/// untouched either way. The escape codes live *inside* the payload, before
-/// the newline, so the separator and the terminator stay plain and narration is
-/// written exactly as its caller handed it over.
+/// untouched either way. A Markdown log is rendered through
+/// [`render_stdout_markdown`]: the block printer and Tokyo Night skin on a
+/// terminal and the payload verbatim off one, with no severity colouring. The
+/// escape codes live *inside* the payload, before the newline, so the separator
+/// and the terminator stay plain and narration is written exactly as its caller
+/// handed it over.
 ///
 /// The remembered kind is updated only after the message was written and
 /// flushed, so a write that fails leaves the previous kind in place. A message
@@ -1090,6 +1247,19 @@ impl<S: OutputSink> OutputCoordinator<S> {
         self.stdout(OutputKind::Log, payload)
     }
 
+    /// Write one Markdown payload to stdout as an ordinary
+    /// [`OutputKind::Log`].
+    ///
+    /// The payload is rendered through [`render_stdout_markdown`] against the
+    /// sink's stdout: rendered through the block printer on the canonical Tokyo
+    /// Night skin on a terminal, and written byte for byte off one. Severity
+    /// colouring is never applied to this route, even when the payload begins
+    /// with a `[INFO]`-style tag; the framing, spacing and failure atomicity are
+    /// exactly those of a plain log.
+    pub fn stdout_markdown(&mut self, payload: &str) -> io::Result<()> {
+        self.write(OutputKind::Log, payload, MessageContext::Markdown)
+    }
+
     /// Write one operation's elapsed duration to stdout as an informational log
     /// line ([`elapsed_line`]).
     ///
@@ -1137,7 +1307,8 @@ impl<S: OutputSink> OutputCoordinator<S> {
     /// stream, and it is the only place that colours anything: a
     /// [`OutputKind::ToolCall`] payload goes through [`render_tool_call`], a
     /// [`OutputKind::Log`] payload carrying a report context goes through the
-    /// complete-payload cyan renderer, and every other [`OutputKind::Log`]
+    /// complete-payload cyan renderer, a log carrying the Markdown context goes
+    /// through [`render_stdout_markdown`], and every other [`OutputKind::Log`]
     /// payload goes through [`render_log`], while narration is written byte for
     /// byte as handed over. The report context is semantic, so a generic log
     /// that merely looks like a report is never coloured as one. The separator
@@ -1183,6 +1354,9 @@ impl<S: OutputSink> OutputCoordinator<S> {
                 render_thinking_report(payload, terminal)
             }
             (OutputKind::Log, MessageContext::Plain) => render_log(payload, terminal),
+            (OutputKind::Log, MessageContext::Markdown) => {
+                render_stdout_markdown(payload, terminal)
+            }
             (OutputKind::Narration, _) => payload.to_string(),
         };
         self.sink.write_stdout(&format!("{separator}{payload}\n"))?;
@@ -1366,8 +1540,9 @@ static COORDINATOR: Mutex<OutputCoordinator<StdioSink>> =
 /// Borrow the process-wide coordinator for one output operation.
 ///
 /// Production call sites write through this and keep the established stream:
-/// [`OutputCoordinator::stdout`] (or one of its `tool_call`, `narration` and
-/// `stdout_log` forms) for stdout output, [`OutputCoordinator::stderr_log`]
+/// [`OutputCoordinator::stdout`] (or one of its `tool_call`, `narration`,
+/// `stdout_log` and `stdout_markdown` forms) for stdout output,
+/// [`OutputCoordinator::stderr_log`]
 /// for warnings and errors.
 ///
 /// Unit tests do not use it: they build their own [`OutputCoordinator`] over a
@@ -1917,6 +2092,354 @@ mod tests {
         assert!(terminal.contains('\u{1b}'));
         assert!(!terminal.starts_with(AGENT_PREFIX));
         assert_ne!(plain, terminal);
+    }
+
+    /// Feed `chunks` through a fresh line-buffered printer and concatenate
+    /// every returned fragment plus the `finish` fragment, exactly as a
+    /// streaming caller would.
+    fn feed_markdown_chunks<'a>(chunks: impl IntoIterator<Item = &'a str>) -> String {
+        let mut printer = BlockBufferedMarkdownPrinter::new();
+        let mut rendered = String::new();
+        for chunk in chunks {
+            rendered.push_str(&printer.push(chunk));
+        }
+        rendered.push_str(&printer.finish());
+        rendered
+    }
+
+    /// Edge-case table / contract: arbitrary chunk boundaries inside a line,
+    /// inside a word, inside an opening fence marker, around CRLF, and
+    /// interleaved empty chunks all produce the same block sequence as one
+    /// push of the entire document.
+    #[test]
+    fn when_markdown_is_fed_in_arbitrary_chunks_given_splits_inside_lines_words_fence_markers_and_crlf_then_output_matches_single_chunk_output()
+     {
+        let corpus = "# Title\n\n\
+                      Intro with **strong**, *italic* and `cargo test` inline.\n\n\
+                      - one\n- two\n\n\
+                      | Name | Value |\n| --- | --- |\n| alpha | beta |\n\n\
+                      ```rust\nlet x = 1;\n```";
+        let expected = styled_markdown(corpus);
+        assert_eq!(feed_markdown_chunks([corpus]), expected);
+        assert!(
+            expected.contains(HEADING),
+            "heading keeps the heading colour"
+        );
+        assert!(
+            expected.contains(EMPHASIS),
+            "emphasis keeps the emphasis colour"
+        );
+        assert!(expected.contains(CODE), "code keeps the code colour");
+        assert!(!expected.contains(BACKGROUND_SET));
+
+        let by_line: Vec<&str> = corpus.split_inclusive('\n').collect();
+        let fence_start = corpus.find("```rust").unwrap();
+        let after_first_backtick = &corpus[..fence_start + 1];
+        let after_second_backtick = &corpus[fence_start + 1..fence_start + 2];
+        let fence_remainder = &corpus[fence_start + 2..];
+        let word_split = corpus.find("strong").unwrap() + 2;
+        let inside_word = [&corpus[..word_split], &corpus[word_split..]];
+
+        let mut with_empty_chunks = vec![""];
+        for line in &by_line {
+            with_empty_chunks.push(line);
+            with_empty_chunks.push("");
+        }
+
+        let crlf = corpus.replace('\n', "\r\n");
+        let mut crlf_split_at_newline = Vec::new();
+        for line in crlf.split_inclusive('\n') {
+            let (without_newline, newline) = line.split_at(line.len() - 1);
+            crlf_split_at_newline.push(without_newline.to_string());
+            crlf_split_at_newline.push(newline.to_string());
+        }
+
+        let chunkings: Vec<(&str, Vec<&str>)> = vec![
+            ("whole document", vec![corpus]),
+            ("one line at a time", by_line.clone()),
+            (
+                "split after first and second fence backticks",
+                vec![after_first_backtick, after_second_backtick, fence_remainder],
+            ),
+            ("split inside a word", inside_word.to_vec()),
+            ("empty chunks interleaved", with_empty_chunks),
+        ];
+
+        for (name, chunks) in chunkings {
+            assert_eq!(
+                feed_markdown_chunks(chunks),
+                expected,
+                "chunking must not change the rendered blocks: {name}"
+            );
+        }
+        assert_eq!(
+            feed_markdown_chunks(crlf_split_at_newline.iter().map(String::as_str)),
+            expected,
+            "CRLF split between \\r and \\n must match the LF corpus"
+        );
+        assert_eq!(
+            feed_markdown_chunks([crlf.as_str()]),
+            expected,
+            "a whole CRLF document must match the LF corpus"
+        );
+    }
+
+    /// Edge-case table / malformed: a single-line inline code span that starts
+    /// with backticks is never a fence, does not flush early, and cannot
+    /// swallow the blank line and block that follow.
+    #[test]
+    fn when_inline_code_span_resembles_a_fence_given_single_line_code_then_renders_inline_without_flushing_early()
+     {
+        for content in ["`cargo test`", "run ```code``` now"] {
+            let mut printer = BlockBufferedMarkdownPrinter::new();
+            assert_eq!(
+                printer.push(content),
+                "",
+                "an inline-code line cannot flush before its terminating newline"
+            );
+            let mut rendered = printer.push("\n\nnext");
+            rendered.push_str(&printer.finish());
+            let expected = format!(
+                "{}\n\n{}",
+                styled_markdown(content),
+                styled_markdown("next")
+            );
+            assert_eq!(
+                rendered, expected,
+                "inline code must not open a fence or swallow the next block: {content:?}"
+            );
+            assert!(!rendered.contains(BACKGROUND_SET));
+        }
+
+        assert_eq!(
+            render_agent_text("`cargo test`", true),
+            format!("{CODE}cargo test{ORDINARY_END}")
+        );
+    }
+
+    /// Core behaviour / contract: a fenced block accumulates blank lines
+    /// verbatim until its closing fence, and content after that fence is a
+    /// separate block joined by exactly one blank line.
+    #[test]
+    fn when_fenced_block_contains_blank_lines_given_closing_fence_then_blank_lines_survive_and_following_content_is_separate()
+     {
+        let fenced = "```rust\nlet a = 1;\n\nlet b = 2;\n```";
+        let payload = format!("{fenced}\n\nafter");
+        let rendered = feed_markdown_chunks([payload.as_str()]);
+        let expected = format!(
+            "{}\n\n{}",
+            styled_markdown(fenced),
+            styled_markdown("after")
+        );
+
+        assert_eq!(rendered, expected);
+        assert!(rendered.contains("let a = 1;"));
+        assert!(rendered.contains("let b = 2;"));
+        assert!(rendered.contains(CODE));
+        assert!(
+            rendered.contains(&format!("{}\n\n", styled_markdown(fenced))),
+            "the block is followed by exactly one blank line before the next block"
+        );
+    }
+
+    /// Edge-case table / malformed: an unclosed fence still flushes its block
+    /// at finish so the fenced content is rendered rather than dropped.
+    #[test]
+    fn when_fence_is_never_closed_given_finish_then_fenced_content_still_renders() {
+        let payload = "```rust\nlet value = 7;";
+        let rendered = feed_markdown_chunks([payload]);
+
+        assert_eq!(rendered, styled_markdown(payload));
+        assert!(rendered.contains("let value = 7;"));
+        assert!(rendered.contains(CODE));
+        assert!(!rendered.is_empty());
+    }
+
+    /// Empty/zero boundary / contract: empty input, empty chunks,
+    /// whitespace-only payloads, and a second finish after reset all return
+    /// the empty string.
+    #[test]
+    fn when_input_is_empty_or_whitespace_only_given_finish_then_returns_empty_and_a_second_finish_also_returns_empty()
+     {
+        let mut fresh = BlockBufferedMarkdownPrinter::new();
+        assert_eq!(fresh.finish(), "");
+        assert_eq!(
+            fresh.finish(),
+            "",
+            "a second finish on a fresh printer is empty"
+        );
+
+        for payload in ["", " ", "   \t ", "\n", "\n\n", " \t\n \n\t"] {
+            let mut printer = BlockBufferedMarkdownPrinter::new();
+            let mut rendered = printer.push(payload);
+            rendered.push_str(&printer.finish());
+            assert_eq!(
+                rendered, "",
+                "whitespace-only input must finish empty: {payload:?}"
+            );
+            assert_eq!(printer.finish(), "", "state is reset after finish");
+        }
+
+        let mut printer = BlockBufferedMarkdownPrinter::new();
+        assert_eq!(printer.push("hello"), "");
+        assert_eq!(printer.finish(), format!("{ORDINARY}hello{ORDINARY_END}"));
+        assert_eq!(
+            printer.finish(),
+            "",
+            "a second finish after content is empty"
+        );
+    }
+
+    /// Edge-case table / minimum boundary: leading and trailing blank lines
+    /// emit nothing, repeated source blank lines collapse to one separator,
+    /// and finish never adds a trailing newline of its own.
+    #[test]
+    fn when_payload_has_leading_trailing_or_repeated_blank_lines_given_rendering_then_blocks_are_joined_by_exactly_one_blank_line()
+     {
+        let payload = "\n\n   \nalpha\n\n\n\nbeta\n\t\n\n";
+        let rendered = feed_markdown_chunks([payload]);
+
+        assert_eq!(
+            rendered,
+            format!("{ORDINARY}alpha{ORDINARY_END}\n\n{ORDINARY}beta{ORDINARY_END}")
+        );
+        assert!(!rendered.starts_with('\n'), "leading blanks emit nothing");
+        assert!(
+            !rendered.ends_with('\n'),
+            "trailing blanks and finish add no newline"
+        );
+        assert_eq!(
+            rendered.matches("\n\n").count(),
+            1,
+            "repeated source blanks collapse to one separator"
+        );
+        assert_eq!(
+            feed_markdown_chunks(["alpha\n\n\n"]),
+            format!("{ORDINARY}alpha{ORDINARY_END}")
+        );
+    }
+
+    /// Regression / contract: terminal narration keeps the established bytes
+    /// for the mixed Markdown corpus, including the ordinary, heading,
+    /// emphasis and code colours, with no background, no `# ` marker, and no
+    /// trailing newline of its own.
+    #[test]
+    fn when_terminal_narration_is_rendered_given_mixed_markdown_corpus_then_matches_existing_bytes_without_background()
+     {
+        let cases = [
+            ("hello", format!("{ORDINARY}hello{ORDINARY_END}")),
+            (
+                "one\ntwo\nthree",
+                format!(
+                    "{ORDINARY}one{ORDINARY_END}\n\
+                     {ORDINARY}two{ORDINARY_END}\n\
+                     {ORDINARY}three{ORDINARY_END}"
+                ),
+            ),
+            ("# One", format!("{HEADING}{BOLD}{UNDERLINE}One{STYLE_END}")),
+            ("## Two", format!("{HEADING}{BOLD}Two{STYLE_END}")),
+            (
+                "### Three",
+                format!("{HEADING}{BOLD}{ITALIC}Three{STYLE_END}"),
+            ),
+            (
+                "#### Four",
+                format!("{HEADING}{BOLD}{ITALIC}Four{STYLE_END}"),
+            ),
+            (
+                "**bold** and *italic*",
+                format!(
+                    "{EMPHASIS}{BOLD}bold{STYLE_END}\
+                     {ORDINARY} and {ORDINARY_END}\
+                     {EMPHASIS}{ITALIC}italic{STYLE_END}"
+                ),
+            ),
+            (
+                "run `cargo test` now",
+                format!(
+                    "{ORDINARY}run {ORDINARY_END}\
+                     {CODE}cargo test{ORDINARY_END}\
+                     {ORDINARY} now{ORDINARY_END}"
+                ),
+            ),
+            (
+                "~~gone~~",
+                format!("{ORDINARY}{CROSSED_OUT}gone{STYLE_END}"),
+            ),
+            (
+                "see [label](https://example.com) now",
+                format!("{ORDINARY}see [label](https://example.com) now{ORDINARY_END}"),
+            ),
+            (
+                "alpha\n\nbeta",
+                format!("{ORDINARY}alpha{ORDINARY_END}\n\n{ORDINARY}beta{ORDINARY_END}"),
+            ),
+        ];
+
+        for (content, expected) in cases {
+            let rendered = render_agent_text(content, true);
+            assert_eq!(
+                rendered, expected,
+                "terminal narration changed: {content:?}"
+            );
+            assert!(
+                !rendered.contains(BACKGROUND_SET) && !rendered.contains(BACKGROUND_RESET),
+                "terminal narration must paint no background: {rendered:?}"
+            );
+            assert!(
+                !rendered.starts_with(AGENT_PREFIX),
+                "terminal narration carries no marker: {rendered:?}"
+            );
+            assert!(
+                !rendered.ends_with('\n'),
+                "terminal narration adds no trailing newline: {rendered:?}"
+            );
+        }
+    }
+
+    /// Contract / pure renderer: the Markdown stdout route is a pure function
+    /// of `(payload, terminal)`. Off a terminal it returns the payload
+    /// unchanged, even when it starts with a severity tag or contains escapes;
+    /// on one it always treats the payload as Markdown text, never applying
+    /// log severity colouring to a leading severity-shaped prefix.
+    #[test]
+    fn when_markdown_payload_is_rendered_given_severity_tagged_text_then_terminal_treats_it_as_markdown_and_nonterminal_returns_it_unchanged()
+     {
+        let cases = ["[INFO] ready", "[WARN] slow", "\u{1b}[35mraw\u{1b}[0m"];
+        for payload in cases {
+            assert_eq!(
+                render_stdout_markdown(payload, false),
+                payload,
+                "off a terminal the Markdown route is the identity: {payload:?}"
+            );
+        }
+
+        for payload in ["[INFO] ready", "[WARN] slow"] {
+            let rendered = render_stdout_markdown(payload, true);
+            assert_eq!(
+                rendered,
+                format!("{ORDINARY}{payload}{ORDINARY_END}"),
+                "terminal Markdown treats a severity-shaped prefix as ordinary text: {payload:?}"
+            );
+            for severity in [INFO_FG, WARN_FG, ERROR_FG] {
+                assert!(
+                    !rendered.contains(severity),
+                    "terminal Markdown must not apply log severity colouring: {rendered:?}"
+                );
+            }
+        }
+
+        let escaped = render_stdout_markdown("\u{1b}[35mraw\u{1b}[0m", true);
+        assert!(
+            !escaped.is_empty(),
+            "an escape-containing payload still renders"
+        );
+        for severity in [INFO_FG, WARN_FG, ERROR_FG] {
+            assert!(
+                !escaped.contains(severity),
+                "terminal Markdown must not apply log severity colouring: {escaped:?}"
+            );
+        }
     }
 
     // -- Provider-role in-flight status -------------------------------------
@@ -3510,6 +4033,314 @@ mod tests {
             out.last(),
             Some(OutputKind::Narration),
             "a failed flush commits no log kind"
+        );
+    }
+
+    // -- Markdown stdout log route -----------------------------------------
+
+    /// Core entry-point: on a terminal stdout the Markdown route is an
+    /// ordinary log whose payload is rendered through the block printer and
+    /// Tokyo Night skin, framed by the coordinator's separator policy and
+    /// exactly one terminating newline.
+    #[test]
+    fn when_markdown_payload_is_written_given_terminal_sink_then_styled_payload_is_framed_as_log_with_one_terminator()
+     {
+        let mut out = OutputCoordinator::new(RecordingSink::new().stdout_terminal(true));
+        out.stdout_markdown("## Report\n\n- one").unwrap();
+
+        let stdout = out.sink().stdout();
+        let heading = format!("{HEADING}{BOLD}Report{STYLE_END}");
+        assert!(
+            stdout.starts_with(&format!("{heading}\n\n")),
+            "the first block is the styled level-two heading with no leading separator: {stdout:?}"
+        );
+        assert!(
+            stdout.contains("one"),
+            "the list item's text survives: {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("## Report"),
+            "the heading marker is interpreted, not printed literally: {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("- one"),
+            "the list marker is interpreted, not printed literally: {stdout:?}"
+        );
+        assert!(
+            stdout.contains(HEADING) && stdout.contains(BOLD) && stdout.contains(STYLE_END),
+            "Tokyo Night styling is present: {stdout:?}"
+        );
+        assert!(
+            stdout.ends_with('\n') && !stdout.ends_with("\n\n"),
+            "the message ends with exactly one terminator: {stdout:?}"
+        );
+        assert_eq!(
+            stdout.matches('\n').count(),
+            3,
+            "two block-separating newlines plus the one terminator: {stdout:?}"
+        );
+        assert_eq!(out.last(), Some(OutputKind::Log));
+    }
+
+    /// Core entry-point / empty boundary: off a terminal the same call writes
+    /// the payload byte for byte with no prefix and no escape sequence, keeping
+    /// caller newlines ahead of the single coordinator terminator. Empty and
+    /// whitespace-only payloads follow the same framing.
+    #[test]
+    fn when_markdown_payload_is_written_given_nonterminal_sink_then_payload_is_verbatim_including_leading_and_trailing_newlines()
+     {
+        let cases = [
+            ("## Report\n\n- one", "## Report\n\n- one\n"),
+            ("\nleading", "\nleading\n"),
+            ("trailing\n", "trailing\n\n"),
+            ("", "\n"),
+            ("   ", "   \n"),
+            (" \n\t", " \n\t\n"),
+            ("[INFO] verbatim", "[INFO] verbatim\n"),
+        ];
+        for (payload, expected) in cases {
+            let mut out = OutputCoordinator::new(RecordingSink::new());
+            out.stdout_markdown(payload).unwrap();
+            assert_eq!(
+                out.sink().stdout(),
+                expected,
+                "off a terminal the Markdown log keeps the payload byte for byte: {payload:?}"
+            );
+            assert!(
+                !out.sink().stdout().contains('\u{1b}'),
+                "off a terminal no escape sequence may appear: {:?}",
+                out.sink().stdout()
+            );
+            assert_eq!(out.last(), Some(OutputKind::Log));
+        }
+    }
+
+    /// Edge-case table / spacing: the Markdown route is an ordinary log for
+    /// spacing. A previous log on either stream leaves no separator, a previous
+    /// non-log kind leaves exactly one blank-line separator, and the route
+    /// records the log kind after a successful write and flush.
+    #[test]
+    fn when_markdown_payloads_and_logs_are_interleaved_given_mixed_kinds_and_streams_then_generic_log_spacing_applies()
+     {
+        let mut after_stdout_log = OutputCoordinator::new(RecordingSink::new());
+        after_stdout_log.stdout_log("[INFO] before").unwrap();
+        after_stdout_log.stdout_markdown("## after").unwrap();
+        assert_eq!(
+            after_stdout_log.sink().stdout(),
+            "[INFO] before\n## after\n"
+        );
+        assert_eq!(after_stdout_log.last(), Some(OutputKind::Log));
+
+        let mut after_stderr_log = OutputCoordinator::new(RecordingSink::new());
+        after_stderr_log.stderr_log("[WARN] before").unwrap();
+        after_stderr_log.stdout_markdown("## after").unwrap();
+        assert_eq!(after_stderr_log.sink().stderr(), "[WARN] before\n");
+        assert_eq!(
+            after_stderr_log.sink().stdout(),
+            "## after\n",
+            "a preceding stderr log is the same global kind and adds no separator"
+        );
+        assert_eq!(after_stderr_log.last(), Some(OutputKind::Log));
+
+        let mut after_narration = OutputCoordinator::new(RecordingSink::new());
+        after_narration.narration("# before").unwrap();
+        after_narration.stdout_markdown("## after").unwrap();
+        assert_eq!(
+            after_narration.sink().stdout(),
+            "# before\n\n## after\n",
+            "a non-log predecessor takes exactly one blank-line separator"
+        );
+        assert_eq!(after_narration.last(), Some(OutputKind::Log));
+
+        let mut after_call = OutputCoordinator::new(RecordingSink::new());
+        after_call.tool_call("$ ls").unwrap();
+        after_call.stdout_markdown("## after").unwrap();
+        assert_eq!(
+            after_call.sink().stdout(),
+            "$ ls\n\n## after\n",
+            "a tool-call predecessor takes exactly one blank-line separator"
+        );
+        assert_eq!(after_call.last(), Some(OutputKind::Log));
+
+        let mut onward = OutputCoordinator::new(RecordingSink::new());
+        onward.stdout_markdown("## first").unwrap();
+        assert_eq!(onward.last(), Some(OutputKind::Log));
+        onward.stdout_markdown("## second").unwrap();
+        onward.stdout_log("[INFO] third").unwrap();
+        onward.narration("# fourth").unwrap();
+        assert_eq!(
+            onward.sink().stdout(),
+            "## first\n## second\n[INFO] third\n\n# fourth\n",
+            "consecutive Markdown logs and a following stdout log share one log block"
+        );
+    }
+
+    /// Boundary / unauthorized: a failed write or flush on the Markdown route
+    /// surfaces the error and leaves both the remembered kind and the spacing
+    /// state untouched, mirroring plain-log atomicity.
+    #[test]
+    fn when_markdown_write_or_flush_fails_given_failing_sink_then_remembered_kind_and_spacing_stay_unchanged()
+     {
+        let mut write_failed = OutputCoordinator::new(RecordingSink::new());
+        write_failed.narration("# existing").unwrap();
+        write_failed.sink_mut().fail = true;
+        let error = write_failed.stdout_markdown("## failed").unwrap_err();
+        assert_eq!(error.to_string(), "stdout write failed");
+        assert_eq!(write_failed.sink().stdout(), "# existing\n");
+        assert_eq!(write_failed.last(), Some(OutputKind::Narration));
+        write_failed.sink_mut().fail = false;
+        write_failed.stdout_markdown("## after").unwrap();
+        assert_eq!(
+            write_failed.sink().stdout(),
+            "# existing\n\n## after\n",
+            "the preserved non-log kind still drives the generic separator"
+        );
+        assert_eq!(write_failed.last(), Some(OutputKind::Log));
+
+        let mut flush_failed = OutputCoordinator::new(RecordingSink::new());
+        flush_failed.narration("# existing").unwrap();
+        flush_failed.sink_mut().fail_flush = true;
+        let error = flush_failed.stdout_markdown("## failed").unwrap_err();
+        assert_eq!(error.to_string(), "stdout flush failed");
+        assert_eq!(
+            flush_failed.sink().stdout(),
+            "# existing\n\n## failed\n",
+            "the failed flush happened after the bytes were handed to the sink"
+        );
+        assert_eq!(flush_failed.last(), Some(OutputKind::Narration));
+        flush_failed.sink_mut().fail_flush = false;
+        flush_failed.stdout_markdown("## after").unwrap();
+        assert_eq!(
+            flush_failed.sink().stdout(),
+            "# existing\n\n## failed\n\n## after\n",
+            "the preserved non-log kind still drives the generic separator"
+        );
+        assert_eq!(flush_failed.last(), Some(OutputKind::Log));
+
+        let report = "#thinking (1.234s) giga model=review-model phase=review context=12,345 B";
+        let mut write_failed_in_review = OutputCoordinator::new(RecordingSink::new());
+        write_failed_in_review
+            .thinking_log(
+                "giga",
+                "review-model",
+                "review",
+                12_345,
+                Duration::from_millis(1_234),
+            )
+            .unwrap();
+        write_failed_in_review.sink_mut().fail = true;
+        let error = write_failed_in_review
+            .stdout_markdown("## failed")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "stdout write failed");
+        assert_eq!(
+            write_failed_in_review.sink().stdout(),
+            format!("{report}\n")
+        );
+        assert_eq!(write_failed_in_review.last(), Some(OutputKind::Log));
+        write_failed_in_review.sink_mut().fail = false;
+        write_failed_in_review
+            .stdout_log("[INFO] still review information")
+            .unwrap();
+        assert_eq!(
+            write_failed_in_review.sink().stdout(),
+            format!("{report}\n\n[INFO] still review information\n"),
+            "the pending review transition survived the failed Markdown write"
+        );
+
+        let mut flush_failed_in_review = OutputCoordinator::new(RecordingSink::new());
+        flush_failed_in_review
+            .thinking_log(
+                "giga",
+                "review-model",
+                "review",
+                12_345,
+                Duration::from_millis(1_234),
+            )
+            .unwrap();
+        flush_failed_in_review.sink_mut().fail_flush = true;
+        let error = flush_failed_in_review
+            .stdout_markdown("## failed")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "stdout flush failed");
+        assert_eq!(
+            flush_failed_in_review.sink().stdout(),
+            format!("{report}\n## failed\n")
+        );
+        assert_eq!(flush_failed_in_review.last(), Some(OutputKind::Log));
+        flush_failed_in_review.sink_mut().fail_flush = false;
+        flush_failed_in_review
+            .stdout_log("[INFO] still review information")
+            .unwrap();
+        assert_eq!(
+            flush_failed_in_review.sink().stdout(),
+            format!("{report}\n## failed\n\n[INFO] still review information\n"),
+            "the pending review transition survived the failed Markdown flush"
+        );
+    }
+
+    /// Contract & invariant: a Markdown log following a review report is
+    /// spaced by the generic kind rule even when its payload starts with
+    /// `[INFO]`, arms no report adjacency, and stores the generic `Other`
+    /// next-spacing marker.
+    #[test]
+    fn when_markdown_payload_begins_with_info_tag_given_following_a_review_report_then_generic_spacing_applies_and_following_call_gets_generic_separator()
+     {
+        let report = "#thinking (1.234s) giga model=review-model phase=review context=12,345 B";
+        let markdown = "[INFO] ## markdown payload";
+
+        let mut after_report = OutputCoordinator::new(RecordingSink::new());
+        after_report
+            .thinking_log(
+                "giga",
+                "review-model",
+                "review",
+                12_345,
+                Duration::from_millis(1_234),
+            )
+            .unwrap();
+        after_report.stdout_markdown(markdown).unwrap();
+        assert_eq!(
+            after_report.sink().stdout(),
+            format!("{report}\n{markdown}\n"),
+            "the Markdown log after a review report takes generic same-kind spacing, not the review-information exception"
+        );
+        assert_eq!(after_report.last(), Some(OutputKind::Log));
+        after_report
+            .tool_call("[1/100] (0.100s) $ echo after")
+            .unwrap();
+        assert_eq!(
+            after_report.sink().stdout(),
+            format!("{report}\n{markdown}\n\n[1/100] (0.100s) $ echo after\n"),
+            "the Markdown log armed no report adjacency, so the call gets the generic separator"
+        );
+
+        let mut next_marker = OutputCoordinator::new(RecordingSink::new());
+        next_marker
+            .thinking_log(
+                "giga",
+                "review-model",
+                "review",
+                12_345,
+                Duration::from_millis(1_234),
+            )
+            .unwrap();
+        next_marker.stdout_markdown(markdown).unwrap();
+        next_marker
+            .thinking_log(
+                "smoll",
+                "summary-model",
+                "summary",
+                23_456,
+                Duration::from_millis(3_000),
+            )
+            .unwrap();
+        assert_eq!(
+            next_marker.sink().stdout(),
+            format!(
+                "{report}\n{markdown}\n#thinking (3.000s) smoll model=summary-model phase=summary context=23,456 B\n"
+            ),
+            "the stored next spacing marker is Other, so the following summary report is spaced by kind alone"
         );
     }
 

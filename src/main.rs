@@ -413,7 +413,7 @@ fn run_metrics(directory: Option<PathBuf>) {
     let target = directory.unwrap_or_else(|| PathBuf::from(project_root()).join(".ejaj"));
     match ejaj::metrics::render_corpus_report(&target) {
         Ok(report) => {
-            let _ = status::shared().stdout_log(report.trim_end_matches('\n'));
+            let _ = status::shared().stdout_markdown(report.trim_end_matches('\n'));
         }
         Err(error) => {
             let _ = status::shared().stderr_log(&format!(
