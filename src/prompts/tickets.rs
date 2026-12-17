@@ -25,7 +25,7 @@ Turn the specification below into an ordered set of tickets without prompting th
    Batch small same-shape edits into one ticket only when they share one verification gate.
    Order the tickets in implementation order
    and name the dependency edges between them: a ticket that builds on another names that id in its
-   `blocked_by`. Fold `README.md`, `TODO.md`, documentation, and `.plan/`/`.plans/` tracker updates into the executable-behavior ticket whose deliverable needs them; never create standalone documentation or tracker tickets for those accompanying updates. Fold setup, configuration, scaffolding, documentation, `README.md`, `TODO.md`, and `.plan/`/`.plans/` tracker updates into the behavioral ticket that needs them rather than creating standalone accompanying-work tickets. Only fold documentation, `README.md`, `TODO.md`, or `.plan/`/`.plans/` tracker updates into a ticket when the specification itself calls for updating them; do not invent tracker or documentation tasks that the specification omits.
+   `blocked_by`. Fold `README.md`, `TODO.md`, documentation, and `.plan/`/`.plans/` tracker updates into the executable-behavior ticket whose deliverable needs them; never create standalone documentation or tracker tickets for those accompanying updates. Fold setup, configuration, scaffolding, documentation, `README.md`, `TODO.md`, and `.plan/`/`.plans/` tracker updates into the behavioral ticket that needs them rather than creating standalone accompanying-work tickets. Only fold documentation, `README.md`, `TODO.md`, or `.plan/`/`.plans/` tracker updates into a ticket when the specification itself calls for updating them; do not invent tracker or documentation tasks that the specification omits. Verify with tools.grep that every production and test file referencing an identifier, selector, action, or test-suite label removed or renamed by the specification is assigned to the scope_of_changes of a ticket.
 3. **Sequence a wide mechanical change as expand, migrate, contract:** one mechanical edit with a
    wide effect -- a rename, a signature change or a shape change that breaks many call sites at
    once -- is not a tracer bullet. Add the new form beside the old form first (the expand), then
@@ -44,6 +44,7 @@ files and modules in `prerequisites_assumed` and `scope_of_changes` so the code 
 straight to them.
 
 When a ticket consumes a contract from a ticket named in its `blocked_by`, `prerequisites_assumed` must state the exact Rust module paths, type names, and complete function signatures, including every parameter type and every return type.
+Every in-set ticket that produces a type, field, function, or behavior the ticket consumes must appear directly in that ticket's `blocked_by` list: a transitive ancestor is never a substitute for a direct edge to the producer.
 When a ticket produces a contract for a ticket named in its `blocks`, `scope_of_changes` must state the exact public type names and complete function signatures, including every parameter type and every return type.
 Always distinguish the consumed prerequisite contract from the produced scope contract. Do not repeat expand-migrate-contract sequencing here: Step 3 remains its sole source.
 Do not invent an interface when the ticket has no applicable `blocked_by` dependency or no downstream `blocks` consumer; write `None.` instead.
@@ -86,7 +87,7 @@ behaviour exists. Recommend a gate that covers the touched modules or one focuse
 Use a narrow test selection (`cargo test <module>::tests`) for a touched module, or a target selection such as `cargo test --test <target>` for the touched test binary.
 Prefer that module or target selection over a `when_*` name-prefix filter, which can skip a named test and pass vacuously; never prescribe repository-wide tests or lint (`cargo test`, `cargo clippy`) as a ticket gate: the harness owns the full-suite and lint runs.
 Do not use the bare command
-`cargo test` when a narrower command proves the behaviour.
+`cargo test` when a narrower command proves the behaviour. When a later ticket removes or renames symbols, selectors, or suite names inside a file that another test target also exercises or inspects, include that coupled test target in the later ticket's focused verification_gate target list, and include it in scope_of_changes as well when it needs an edit; name both coupled test targets in the gate rather than prescribing a repository-wide run.
 
 Every `blocked_by` and `blocks` entry must name an id that exists in the set, and the set must be
 acyclic. The orchestrator runs each ticket's verification gate itself, so the gate must be a real
@@ -145,6 +146,24 @@ anything.
 # Technical specification
 
 ";
+
+/// Sent to the tickets agent when triage found slicing defects in its previous
+/// handoff. It repairs only the reported defects against the unchanged
+/// specification and the live repository, preserving already-ready slices, and
+/// hands over the complete corrected set.
+pub const TICKETS_REPAIR_KICKOFF_PROMPT: &str = concat!(
+    "Triage audited your previous ticket set against the unchanged specification and the live ",
+    "repository and reported slicing blockers. Correct the reported slicing defects -- missing or ",
+    "wrong dependency edges, mismatched producer and consumer contracts, and test expectations or ",
+    "verification gates that do not prove the ticket -- using only the unchanged specification and ",
+    "the live codebase. Preserve every slice triage marked ready-for-agent or done unless the ",
+    "corrected contract requires a related change to the producer or consumer ticket. Do not add ",
+    "scope the specification does not state.\n\n",
+    "The unchanged specification, the complete prior ticket set in its original order, and the ",
+    "initial triage report rendered against that set follow. Inspect the codebase read-only as ",
+    "needed; do not implement anything. End by calling `finish_tickets` with the complete corrected ",
+    "set: a partial set or a plain reply is not a repaired set.\n\n"
+);
 
 #[cfg(test)]
 mod tests {

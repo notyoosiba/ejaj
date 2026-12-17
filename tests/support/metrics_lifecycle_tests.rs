@@ -869,6 +869,283 @@ fn when_triage_report_blocks_queue_given_valid_handoff_then_records_successful_p
     );
 }
 
+/// The terminal (last) user-role message text in an encoded request body, on
+/// either wire format: the chat-completions `messages` array or the Responses
+/// API `input` array, whose items carry the same role/content text shape.
+fn terminal_user_text(body: &serde_json::Value) -> Option<String> {
+    let items = body["messages"]
+        .as_array()
+        .or_else(|| body["input"].as_array())?;
+    items.iter().rev().find_map(|message| {
+        if message["role"] == "user" {
+            message["content"].as_str().map(str::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+/// A delay wrapper at the external Transport boundary: only the clarification
+/// kickoff request sleeps 250 ms before reaching the scripted transport, so a
+/// test can tell a run finalized before that turn from one measured across it.
+struct ClarificationDelayTransport {
+    inner: Arc<common::ScriptedTransport>,
+}
+
+impl Transport for ClarificationDelayTransport {
+    fn send(&self, outgoing: &Outgoing) -> Result<RawResponse, CallError> {
+        let starts_clarification = terminal_user_text(&outgoing.body)
+            .is_some_and(|text| text.starts_with(ejaj::prompts::CLARIFICATION_KICKOFF_MARKER));
+        if starts_clarification {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        self.inner.send(outgoing)
+    }
+}
+
+/// One clarification-scripted pipeline over a real disposable repository and
+/// the delay-wrapped external transport, kept alive across asks by the caller.
+fn clarification_metrics_setup() -> (
+    common::TempRepo,
+    PathBuf,
+    Pipeline,
+    Arc<common::ScriptedTransport>,
+) {
+    let repository = common::TempRepo::new();
+    let run_dir = repository.path().join(".ejaj/clarification-run");
+    fs::create_dir_all(&run_dir).expect("the run directory is creatable");
+    repository.commit_baseline();
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::AsksQuestion)
+            .with_repeating_handoffs(),
+    );
+    let config = config_for(Arc::new(ClarificationDelayTransport {
+        inner: transport.clone(),
+    }));
+    let pipeline = Pipeline::new(&config, "scripted metrics scope", repository.path());
+    (repository, run_dir, pipeline, transport)
+}
+
+/// Core entry-point behavior: a needs-info run finalizes its metrics before the
+/// clarification turn, so the stopped document's elapsed time excludes the
+/// completed clarification delay and records no queue work.
+#[test]
+fn when_needs_info_run_stops_given_clarifying_question_then_stopped_metrics_exclude_clarification_time()
+ {
+    let (_repository, run_dir, mut pipeline, _transport) = clarification_metrics_setup();
+    let step = pipeline.ask(&common::harmless_plan_request(), &run_dir);
+    assert!(
+        matches!(step, Step::Retry),
+        "the blocked needs-info run retries: {step:?}"
+    );
+
+    let metrics = read_metrics(&run_dir);
+    assert_eq!(
+        metrics.terminal_outcome,
+        TerminalOutcome::Retry,
+        "the stopped run persists its retry outcome"
+    );
+    let triage = metrics.triage.as_ref().expect("the triage pass record");
+    assert_eq!(
+        triage.queue_authorized,
+        Some(false),
+        "the needs-info report does not authorize the queue"
+    );
+    assert!(
+        metrics.queue_rounds.is_empty(),
+        "no queue round runs or is recorded for a blocked report"
+    );
+    assert!(
+        metrics.plan_interview.elapsed_ms <= metrics.elapsed_ms,
+        "the plan interview interval stays within the whole stopped run: {} <= {}",
+        metrics.plan_interview.elapsed_ms,
+        metrics.elapsed_ms
+    );
+    assert!(
+        metrics.elapsed_ms < 250,
+        "the stopped run finalizes before the 250 ms clarification turn: {} ms",
+        metrics.elapsed_ms
+    );
+}
+
+/// Contract and invariant: the resumed ask on the same pipeline carries the
+/// clarification interval into the resumed plan interview, while counting only
+/// the user's resumed reply as a turn.
+#[test]
+fn when_plan_resumes_given_clarification_question_then_resumed_metrics_keep_plan_interval_within_run()
+ {
+    let (_repository, run_dir, mut pipeline, _transport) = clarification_metrics_setup();
+    let first = pipeline.ask(&common::harmless_plan_request(), &run_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the first blocked needs-info ask retries: {first:?}"
+    );
+    let stopped_elapsed = read_metrics(&run_dir).elapsed_ms;
+
+    let second = pipeline.ask("A", &run_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the resumed blocked needs-info ask retries: {second:?}"
+    );
+    let resumed = read_metrics(&run_dir);
+    assert!(
+        resumed.plan_interview.elapsed_ms <= resumed.elapsed_ms,
+        "the resumed plan interview interval stays within the whole resumed run: {} <= {}",
+        resumed.plan_interview.elapsed_ms,
+        resumed.elapsed_ms
+    );
+    assert!(
+        resumed.plan_interview.elapsed_ms >= 249,
+        "the 250 ms clarification interval is carried into the resumed plan interview: {} ms",
+        resumed.plan_interview.elapsed_ms
+    );
+    assert!(
+        resumed.elapsed_ms > stopped_elapsed,
+        "the resumed run's elapsed time covers the clarification interval: {} > {}",
+        resumed.elapsed_ms,
+        stopped_elapsed
+    );
+    assert_eq!(
+        resumed.plan_interview.turns, 1,
+        "only the user's resumed reply counts as a plan interview turn"
+    );
+}
+
+/// Contract and invariant: the repair indicators stay absent when no repair is
+/// eligible, stay false from invocation through a failed handoff or a missing or
+/// blocked follow-up, and become true only when the follow-up report authorizes
+/// the repaired set.
+#[test]
+fn when_repair_outcomes_vary_given_authorized_blocked_and_failed_followups_then_records_attempt_and_final_success()
+ {
+    let cases = [
+        (
+            "no eligible repair",
+            common::TriageScript::AllReady,
+            common::RepairScript::TurnEnd,
+            common::TriageScript::AllReady,
+            None,
+            None,
+            true,
+        ),
+        (
+            "authorized follow-up",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::Handoff,
+            common::TriageScript::AllReady,
+            Some(true),
+            Some(true),
+            true,
+        ),
+        (
+            "human blocker",
+            common::TriageScript::Blocked(TriageState::NeedsInfo),
+            common::RepairScript::TurnEnd,
+            common::TriageScript::AllReady,
+            None,
+            None,
+            false,
+        ),
+        (
+            "blocked follow-up",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::Handoff,
+            common::TriageScript::Blocked(TriageState::NeedsInfo),
+            Some(true),
+            Some(false),
+            false,
+        ),
+        (
+            "ready-for-human follow-up",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::Handoff,
+            common::TriageScript::Blocked(TriageState::ReadyForHuman),
+            Some(true),
+            Some(false),
+            false,
+        ),
+        (
+            "missing follow-up",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::Handoff,
+            common::TriageScript::TurnEnd,
+            Some(true),
+            Some(false),
+            false,
+        ),
+        (
+            "failed repair handoff",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::TurnEnd,
+            common::TriageScript::AllReady,
+            Some(true),
+            Some(false),
+            false,
+        ),
+        (
+            "failed repair invocation",
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::RepairScript::ApiError,
+            common::TriageScript::AllReady,
+            Some(true),
+            Some(false),
+            false,
+        ),
+    ];
+
+    for (label, triage_script, repair_script, followup_script, attempted, succeeded, completes) in
+        cases
+    {
+        let transport = common::ScriptedTransport::new()
+            .with_triage(triage_script)
+            .with_repair(repair_script)
+            .with_repaired_tickets(common::repaired_ticket_set())
+            .with_followup_triage(followup_script);
+        let (step, metrics, transport) = metrics_run(transport);
+
+        let repair_requests = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|body| body.to_string().contains(common::REPAIR_MARKER))
+            .count();
+        assert_eq!(
+            repair_requests,
+            usize::from(attempted.is_some()),
+            "{label}: at most one repair request may run per plan handoff"
+        );
+
+        let triage = metrics.triage.as_ref().expect("the triage pass record");
+        assert_eq!(
+            triage.repair_attempted, attempted,
+            "{label}: attempted is absent only when no repair started"
+        );
+        assert_eq!(
+            triage.repair_succeeded, succeeded,
+            "{label}: success becomes true only after an authorizing follow-up"
+        );
+
+        if completes {
+            assert!(
+                matches!(step, Step::Complete),
+                "{label}: an authorized set reaches the queue and completes: {step:?}"
+            );
+        } else {
+            assert!(
+                matches!(step, Step::Retry),
+                "{label}: an unauthorized outcome returns to the plan REPL: {step:?}"
+            );
+            assert!(
+                metrics.queue_rounds.is_empty(),
+                "{label}: an unauthorized set starts no queue round"
+            );
+        }
+    }
+}
+
 /// Edge-case table: each pass records its stable final outcome, retry state and
 /// first-attempt reason for turn ends and the eligible failure kinds, and a
 /// non-eligible failure records no first-attempt reason because no retry ran.

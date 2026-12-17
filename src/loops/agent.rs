@@ -75,6 +75,14 @@ const MAX_TRUNCATION_RECOVERIES: usize = 2;
 /// complete either its intended prose or the tool call it meant to make.
 const TRUNCATION_RECOVERY_INSTRUCTION: &str = "The assistant reply above was cut off. Continue from that partial reply and complete the intended response or tool call. Do not repeat completed content.";
 
+/// The tool result rejecting `finish_plan` during a clarification turn until
+/// the model has asked the user its question.
+const CLARIFICATION_HANDOFF_REJECTION: &str = "A clarification turn must ask the user its clarifying question before any plan handoff. Ask your clarifying question with concrete options and a recommendation, and end your turn waiting for the user's answer rather than answering on the user's behalf.";
+
+/// How many consecutive commentary-only tool-free turns one invocation may
+/// nudge before accepting a further tool-free reply as the turn's end.
+const MAX_COMMENTARY_CONTINUATIONS: usize = 2;
+
 /// How many consecutive assistant turns may issue the same ordered tool calls
 /// before the loop appends a redirect notice to the newest turn's last result.
 const REPEATED_TOOL_CALL_WARN_THRESHOLD: usize = 3;
@@ -297,6 +305,8 @@ struct TrajectorySnapshot<'a> {
     attempt: Option<u32>,
     steps_taken: usize,
     exit_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_detail: Option<&'a str>,
     messages: &'a [Message],
     telemetry: &'a LoopTelemetry,
 }
@@ -337,6 +347,13 @@ impl FailureKind {
             FailureKind::ContextGuard => "context guard reached",
         }
     }
+}
+
+/// How the plan loop treats a handoff and premature status commentary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanTurnMode {
+    Standard,
+    ClarificationRequired,
 }
 
 // The transcript's spacing, framing and flush policy lives in the shared output
@@ -386,6 +403,7 @@ pub(crate) fn run_agent_loop(
         source,
         InvocationContext::default(),
         None,
+        PlanTurnMode::Standard,
     )
 }
 
@@ -444,7 +462,15 @@ pub(crate) fn run_agent_loop_with_context(
     source: Source<'_>,
     invocation: InvocationContext<'_>,
 ) -> Stop {
-    run_agent_loop_in(messages, config, phase, source, invocation, None)
+    run_agent_loop_in(
+        messages,
+        config,
+        phase,
+        source,
+        invocation,
+        None,
+        PlanTurnMode::Standard,
+    )
 }
 
 /// The same loop with an optional ephemeral queue-contribution accumulator.
@@ -469,6 +495,28 @@ pub(crate) fn run_agent_loop_with_contributions(
         source,
         InvocationContext::default(),
         contributions,
+        PlanTurnMode::Standard,
+    )
+}
+
+/// The same plan loop in clarification-required mode: an unwarranted
+/// `finish_plan` is rejected so the agent asks the user its clarifying
+/// question and waits.
+pub(crate) fn run_agent_loop_clarification_in(
+    messages: &mut Vec<Message>,
+    config: &Config,
+    phase: Phase,
+    source: Source<'_>,
+    invocation: InvocationContext<'_>,
+) -> Stop {
+    run_agent_loop_in(
+        messages,
+        config,
+        phase,
+        source,
+        invocation,
+        None,
+        PlanTurnMode::ClarificationRequired,
     )
 }
 
@@ -480,11 +528,12 @@ fn run_agent_loop_in(
     source: Source<'_>,
     invocation: InvocationContext<'_>,
     contributions: Option<&mut crate::timing::QueueContributions>,
+    mode: PlanTurnMode,
 ) -> Stop {
     let mut ignored_narration = None;
     let mut telemetry = LoopTelemetry::default();
     let clock = crate::timing::MonotonicClock::new();
-    run_agent_loop_capturing(
+    let (stop, _failure) = run_agent_loop_capturing(
         messages,
         config,
         phase,
@@ -494,7 +543,9 @@ fn run_agent_loop_in(
         &mut ignored_narration,
         &mut telemetry,
         &clock,
-    )
+        mode,
+    );
+    stop
 }
 
 /// One finished agent loop plus the last assistant narration it printed.
@@ -511,6 +562,16 @@ pub(crate) struct AgentAttempt {
     pub tool_activity: Option<String>,
     /// The invocation's accumulated telemetry.
     pub telemetry: LoopTelemetry,
+    /// The failure text the trajectory records, when the stop was a failure.
+    //
+    // Production paths obtain the detail straight from the loop's internal
+    // `LoopFailure`; the returned field's only consumers are the tests below
+    // that assert the trajectory JSON, so a plain build sees no readers.
+    #[allow(dead_code)]
+    pub failure_detail: Option<String>,
+    /// Whether the retry policy judged the failure one no further attempt can
+    /// fix.
+    pub permanent_failure: bool,
 }
 
 /// Run one loop and keep the last assistant narration it saw.
@@ -548,7 +609,7 @@ pub(crate) fn run_agent_loop_attempt_in(
     let mut narration = None;
     let mut telemetry = LoopTelemetry::default();
     let clock = crate::timing::MonotonicClock::new();
-    let stop = run_agent_loop_capturing(
+    let (stop, failure) = run_agent_loop_capturing(
         messages,
         config,
         phase,
@@ -558,6 +619,7 @@ pub(crate) fn run_agent_loop_attempt_in(
         &mut narration,
         &mut telemetry,
         &clock,
+        PlanTurnMode::Standard,
     );
     let tool_activity = summarize_tool_activity(messages);
     AgentAttempt {
@@ -565,6 +627,8 @@ pub(crate) fn run_agent_loop_attempt_in(
         narration,
         tool_activity,
         telemetry,
+        failure_detail: failure.detail,
+        permanent_failure: failure.permanent,
     }
 }
 
@@ -694,6 +758,7 @@ enum ParsedCall {
 /// The per-turn state one assistant call group shares.
 struct CallRunner<'a, 'b> {
     phase: Phase,
+    plan_turn_mode: PlanTurnMode,
     source: Source<'a>,
     step: usize,
     invocation: InvocationContext<'a>,
@@ -701,6 +766,11 @@ struct CallRunner<'a, 'b> {
     contributions: Option<&'b mut crate::timing::QueueContributions>,
     telemetry: &'b mut LoopTelemetry,
     bash_calls: usize,
+    /// The invocation's one optional decision handle, cloned per dispatch so
+    /// a configured non-summary phase can offer `tools.decide` inside
+    /// `execute_script`. It is resolved once at invocation start, never per
+    /// call, and Summary never carries one.
+    decision_handle: Option<crate::llm::decisions::DecisionHandle>,
 }
 
 impl CallRunner<'_, '_> {
@@ -765,14 +835,7 @@ impl CallRunner<'_, '_> {
     ) -> ParsedCall {
         match tool {
             Tool::FinishPlan(plan) if self.phase == Phase::Plan => {
-                let outcome = self.handoff(
-                    messages,
-                    assistant_index,
-                    call,
-                    waiting,
-                    Stop::Handoff(plan),
-                );
-                ParsedCall::Handoff(outcome)
+                self.finish_plan(messages, assistant_index, call, waiting, plan)
             }
             Tool::FinishSpec(spec) if self.phase == Phase::Spec => {
                 let outcome =
@@ -815,6 +878,35 @@ impl CallRunner<'_, '_> {
             }
             tool => self.run_command(call, tool),
         }
+    }
+
+    /// Handle `finish_plan`: a clarification turn must ask the user before
+    /// handing off, so an unwarranted call is rejected as a tool result;
+    /// every other case hands off exactly as before.
+    fn finish_plan(
+        &mut self,
+        messages: &mut [Message],
+        assistant_index: usize,
+        call: &ToolCall,
+        waiting: bool,
+        plan: Plan,
+    ) -> ParsedCall {
+        if self.plan_turn_mode == PlanTurnMode::ClarificationRequired && !waiting {
+            let (display, result, elapsed) =
+                self.reject(call, CLARIFICATION_HANDOFF_REJECTION.to_string());
+            return ParsedCall::Run {
+                display,
+                result,
+                elapsed,
+            };
+        }
+        ParsedCall::Handoff(self.handoff(
+            messages,
+            assistant_index,
+            call,
+            waiting,
+            Stop::Handoff(plan),
+        ))
     }
 
     /// Clear the status line, drop the handoff call and every call after it
@@ -870,9 +962,14 @@ impl CallRunner<'_, '_> {
             }
         };
         let session_dir = self.invocation.session_dir;
-        let run_tool = || match self.invocation.root {
-            Some(root) => tool.run_with_context_in(root, self.phase, context, session_dir),
-            None => tool.run_with_context(self.phase, context),
+        let run_tool = || {
+            tool.run_with_decisions(
+                self.invocation.root,
+                self.phase,
+                context,
+                session_dir,
+                self.decision_handle.clone(),
+            )
         };
         let (result, elapsed) = match &tool {
             Tool::Bash(_) | Tool::ExecuteScript(_) => {
@@ -1028,9 +1125,10 @@ fn run_agent_loop_capturing(
     last_narration: &mut Option<String>,
     telemetry: &mut LoopTelemetry,
     clock: &dyn Clock,
-) -> Stop {
+    mode: PlanTurnMode,
+) -> (Stop, LoopFailure) {
     let started = clock.now();
-    let (stop, steps_taken) = run_agent_loop_inner(
+    let (stop, steps_taken, failure) = run_agent_loop_inner(
         messages,
         config,
         phase,
@@ -1039,6 +1137,7 @@ fn run_agent_loop_capturing(
         contributions,
         last_narration,
         telemetry,
+        mode,
     );
     telemetry.elapsed_ms = floor_duration_millis(clock.now().saturating_sub(started));
     if let Err(error) = save_trajectory(
@@ -1047,13 +1146,14 @@ fn run_agent_loop_capturing(
         phase,
         steps_taken,
         &stop,
+        failure.detail.as_deref(),
         messages,
         telemetry,
     ) {
         let _ =
             status::shared().stderr_log(&format!("[WARN] could not persist trajectory: {error}"));
     }
-    stop
+    (stop, failure)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1066,7 +1166,8 @@ fn run_agent_loop_inner(
     mut contributions: Option<&mut crate::timing::QueueContributions>,
     last_narration: &mut Option<String>,
     telemetry: &mut LoopTelemetry,
-) -> (Stop, usize) {
+    mode: PlanTurnMode,
+) -> (Stop, usize, LoopFailure) {
     // Drawn before every blocking operation below and erased before every
     // write; Drop covers the error returns and the final break. The size shown
     // comes from the request about to be sent.
@@ -1076,9 +1177,24 @@ fn run_agent_loop_inner(
     // loop starts a new conversation state, and any tool-call reply proves the
     // model resumed, so the count begins again from zero.
     let mut consecutive_recoveries = 0usize;
+    // How many premature-commentary continuation prompts this invocation has
+    // appended since the last reply that carried a tool call, and whether this
+    // invocation has completed at least one tool-call step.
+    let mut consecutive_continuations = 0usize;
+    let mut ran_tool_in_invocation = false;
     // The signature and consecutive count of the newest tool-call turn. It is
     // invocation-local, and a tool-free turn clears it.
     let mut repeated_tool_turns: Option<(Vec<(String, String)>, usize)> = None;
+    // The optional decision handle this invocation exposes to its scripts. It
+    // is resolved once, here, and every dispatch in every turn receives a
+    // clone of it: a configured Jeff block reaches a non-summary phase, and
+    // Summary never carries a handle even when Jeff is configured, so
+    // `tools.decide` stays out of the summary pass entirely.
+    let decision_handle = if phase == Phase::Summary {
+        None
+    } else {
+        config.jeff_decision_handle()
+    };
     for step_idx in 0..MAX_STEPS {
         let step = step_idx + 1;
         let provider = config.provider(phase);
@@ -1091,7 +1207,10 @@ fn run_agent_loop_inner(
         let mut prepared =
             match prepare_for_send(messages, config, phase, provider.as_ref(), telemetry) {
                 Ok(prepared) => prepared,
-                Err(detail) => return (context_guard_stop(&detail), step_idx),
+                Err(detail) => {
+                    let (stop, failure) = context_guard_stop(&detail);
+                    return (stop, step_idx, failure);
+                }
             };
         // The role, model, input rate and canonical phase label named on every
         // report and status line for this turn. Config resolves all of them
@@ -1152,15 +1271,25 @@ fn run_agent_loop_inner(
                         ) {
                             Ok(assistant) => assistant,
                             Err(retry_error) => {
-                                return (report_call_error(&mut status, retry_error), step);
+                                let (stop, failure) = report_call_error(&mut status, retry_error);
+                                return (stop, step, failure);
                             }
                         }
                     }
-                    Ok(None) => return (report_call_error(&mut status, error), step),
-                    Err(detail) => return (context_guard_stop(&detail), step),
+                    Ok(None) => {
+                        let (stop, failure) = report_call_error(&mut status, error);
+                        return (stop, step, failure);
+                    }
+                    Err(detail) => {
+                        let (stop, failure) = context_guard_stop(&detail);
+                        return (stop, step, failure);
+                    }
                 }
             }
-            Err(error) => return (report_call_error(&mut status, error), step),
+            Err(error) => {
+                let (stop, failure) = report_call_error(&mut status, error);
+                return (stop, step, failure);
+            }
         };
 
         // Whether this reply is the model speaking to the user or, in the
@@ -1217,7 +1346,11 @@ fn run_agent_loop_inner(
             telemetry.repeated_tool_aborts = telemetry.repeated_tool_aborts.saturating_add(1);
             telemetry.repeated_turn_aborted = true;
             let _ = status::shared().stderr_log(REPEATED_TOOL_CALL_ABORT_WARNING);
-            return (Stop::Failed(FailureKind::StepLimit), step);
+            return (
+                Stop::Failed(FailureKind::StepLimit),
+                step,
+                LoopFailure::none(),
+            );
         }
         messages.push(assistant);
         // Where that message landed. Its tool results are appended after it, so
@@ -1225,43 +1358,30 @@ fn run_agent_loop_inner(
         let assistant_index = messages.len() - 1;
 
         if tool_calls.is_empty() {
-            // A tool-free reply that the provider stopped at its output limit
-            // is not a finished turn: append one concise instruction after the
-            // partial assistant message and continue in the same transcript.
-            // At most two consecutive prompts are allowed; after that the
-            // still-truncated reply is accepted as the phase's own end. At the
-            // final available step the appended prompt is never sent, so the
-            // existing step limit still governs.
-            if messages[assistant_index].truncated
-                && consecutive_recoveries < MAX_TRUNCATION_RECOVERIES
-            {
-                messages.push(Message::user(TRUNCATION_RECOVERY_INSTRUCTION));
-                telemetry.truncation_recoveries = telemetry.truncation_recoveries.saturating_add(1);
-                consecutive_recoveries += 1;
-                continue;
+            if let Some(stop) = resolve_tool_free_turn(
+                messages,
+                assistant_index,
+                phase,
+                waiting,
+                ran_tool_in_invocation,
+                &mut consecutive_recoveries,
+                &mut consecutive_continuations,
+                telemetry,
+                mode,
+            ) {
+                return (stop, step, LoopFailure::none());
             }
-            // The summary phase has no control tool to end it, so the model's
-            // own last turn is the answer: its text -- absent when the turn
-            // carried none -- is handed to the caller exactly as it was
-            // written, and normalized and validated there.
-            if phase == Phase::Summary {
-                let answer = messages[assistant_index].content.clone();
-                return (Stop::Summary(answer), step);
-            }
-            if waiting {
-                telemetry.plan_turns_suspended_for_user_answers = telemetry
-                    .plan_turns_suspended_for_user_answers
-                    .saturating_add(1);
-            }
-            return (Stop::TurnEnd, step);
+            continue;
         }
 
         // Any tool-call reply -- truncated or not -- shows the model resumed
-        // its work, so the consecutive recovery count starts over.
+        // its work, so the consecutive recovery counts start over.
         consecutive_recoveries = 0;
+        consecutive_continuations = 0;
 
         let mut runner = CallRunner {
             phase,
+            plan_turn_mode: mode,
             source,
             step,
             invocation,
@@ -1269,6 +1389,7 @@ fn run_agent_loop_inner(
             contributions: contributions.as_deref_mut(),
             telemetry: &mut *telemetry,
             bash_calls: 0,
+            decision_handle: decision_handle.clone(),
         };
         let outcome = runner.run(messages, assistant_index, &tool_calls, waiting);
         if redirect_repeated_turn {
@@ -1280,7 +1401,7 @@ fn run_agent_loop_inner(
             annotate_last_tool_result(messages, assistant_index, &tool_turn_signature(&tool_calls));
         }
         if let CallOutcome::Stop(stop) = outcome {
-            return (stop, step);
+            return (stop, step, LoopFailure::none());
         }
 
         if waiting {
@@ -1290,12 +1411,154 @@ fn run_agent_loop_inner(
             telemetry.plan_turns_suspended_for_user_answers = telemetry
                 .plan_turns_suspended_for_user_answers
                 .saturating_add(1);
-            return (Stop::TurnEnd, step);
+            return (Stop::TurnEnd, step, LoopFailure::none());
         }
+        ran_tool_in_invocation = true;
     }
 
     let _ = status::shared().stderr_log("[WARN] step limit reached; the task may be incomplete");
-    (Stop::Failed(FailureKind::StepLimit), MAX_STEPS)
+    (
+        Stop::Failed(FailureKind::StepLimit),
+        MAX_STEPS,
+        LoopFailure::none(),
+    )
+}
+
+/// The phase-appropriate continuation prompt appended when a control-tool phase
+/// emits mid-turn status commentary without calling a tool or asking the user.
+fn premature_turn_continuation_instruction(phase: Phase, mode: PlanTurnMode) -> &'static str {
+    match (phase, mode) {
+        (Phase::Plan, PlanTurnMode::ClarificationRequired) => {
+            "The assistant reply above ended with status commentary without asking the user your clarifying question. Do not reply with status commentary alone: ask the user your clarifying question explicitly, with concrete options and a recommendation, and wait for the user's answer."
+        }
+        (Phase::Plan, PlanTurnMode::Standard) => {
+            "The assistant reply above ended with status commentary without calling `finish_plan` or asking the user a question. Do not reply with status commentary alone: if no blocking decision remains, call `finish_plan` now with the complete plan; otherwise ask the user your blocking question explicitly and wait."
+        }
+        (Phase::Spec, _) => {
+            "The assistant reply above ended without calling `finish_spec`. Do not reply with status commentary alone: call `finish_spec` now to hand over the complete specification, or call `execute_script` if further read-only inspection is needed."
+        }
+        (Phase::Tickets, _) => {
+            "The assistant reply above ended without calling `finish_tickets`. Do not reply with status commentary alone: call `finish_tickets` now to hand over the complete ticket set, or call `execute_script` if further read-only inspection is needed."
+        }
+        (Phase::Triage, _) => {
+            "The assistant reply above ended without calling `finish_triage`. Do not reply with status commentary alone: call `finish_triage` now to hand over the complete triage report, or call `execute_script` if further read-only inspection is needed."
+        }
+        (Phase::Review, _) => {
+            "The assistant reply above ended without calling `finish_review`. Do not reply with status commentary alone: call `finish_review` now to hand over the complete review report, or call `execute_script` if further read-only inspection is needed."
+        }
+        (Phase::Code, _) => {
+            "The assistant reply above ended with status commentary without calling a tool. Do not reply with status commentary alone: continue working with `bash` or `execute_script`, or call `task_complete` once the verification gate exits 0."
+        }
+        (Phase::Summary, _) => {
+            unreachable!("the summary phase has no control-tool continuation prompt")
+        }
+        (Phase::Diagnose, _) => {
+            "The assistant reply above ended with status commentary alone. Do not reply with status commentary alone: call `execute_script` if further read-only inspection is needed, or provide the complete Markdown answer now."
+        }
+    }
+}
+
+/// Whether a non-truncated, non-question tool-free reply in a control-tool
+/// phase is mid-pass commentary that should continue in the same transcript.
+fn is_premature_commentary_turn(
+    message: &Message,
+    phase: Phase,
+    ran_tool_in_invocation: bool,
+) -> bool {
+    if message.commentary {
+        return true;
+    }
+    let has_text = message
+        .content
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty());
+    has_text
+        && ran_tool_in_invocation
+        && matches!(
+            phase,
+            Phase::Plan
+                | Phase::Spec
+                | Phase::Tickets
+                | Phase::Triage
+                | Phase::Review
+                | Phase::Code
+        )
+}
+
+/// Build the terminal stop for a tool-free reply that does not continue.
+fn terminal_tool_free_stop(
+    messages: &[Message],
+    assistant_index: usize,
+    phase: Phase,
+    waiting: bool,
+    telemetry: &mut LoopTelemetry,
+) -> Stop {
+    if phase == Phase::Summary {
+        return Stop::Summary(messages[assistant_index].content.clone());
+    }
+    if waiting {
+        telemetry.plan_turns_suspended_for_user_answers = telemetry
+            .plan_turns_suspended_for_user_answers
+            .saturating_add(1);
+    }
+    Stop::TurnEnd
+}
+
+/// Handle a tool-free assistant reply: either append a bounded recovery or
+/// continuation prompt and return `None` to keep iterating, or return the
+/// terminal `Stop` for this turn.
+#[allow(clippy::too_many_arguments)]
+fn resolve_tool_free_turn(
+    messages: &mut Vec<Message>,
+    assistant_index: usize,
+    phase: Phase,
+    waiting: bool,
+    ran_tool_in_invocation: bool,
+    consecutive_recoveries: &mut usize,
+    consecutive_continuations: &mut usize,
+    telemetry: &mut LoopTelemetry,
+    mode: PlanTurnMode,
+) -> Option<Stop> {
+    if messages[assistant_index].truncated {
+        if *consecutive_recoveries < MAX_TRUNCATION_RECOVERIES {
+            messages.push(Message::user(TRUNCATION_RECOVERY_INSTRUCTION));
+            telemetry.truncation_recoveries = telemetry.truncation_recoveries.saturating_add(1);
+            *consecutive_recoveries += 1;
+            return None;
+        }
+        return Some(terminal_tool_free_stop(
+            messages,
+            assistant_index,
+            phase,
+            waiting,
+            telemetry,
+        ));
+    }
+    if phase == Phase::Summary || waiting {
+        return Some(terminal_tool_free_stop(
+            messages,
+            assistant_index,
+            phase,
+            waiting,
+            telemetry,
+        ));
+    }
+    if *consecutive_continuations < MAX_COMMENTARY_CONTINUATIONS
+        && is_premature_commentary_turn(&messages[assistant_index], phase, ran_tool_in_invocation)
+    {
+        messages.push(Message::user(premature_turn_continuation_instruction(
+            phase, mode,
+        )));
+        *consecutive_continuations += 1;
+        return None;
+    }
+    Some(terminal_tool_free_stop(
+        messages,
+        assistant_index,
+        phase,
+        waiting,
+        telemetry,
+    ))
 }
 
 /// Floor a monotonic duration to whole milliseconds and convert it without
@@ -1306,12 +1569,14 @@ fn floor_duration_millis(duration: Duration) -> u64 {
 
 /// Persist the conversation trajectory to `<session-dir>/trajectories/<phase>.traj.json`
 /// when an `.ejaj/` session directory is supplied.
+#[allow(clippy::too_many_arguments)]
 fn save_trajectory(
     invocation: InvocationContext<'_>,
     config: &Config,
     phase: Phase,
     steps_taken: usize,
     stop: &Stop,
+    failure_detail: Option<&str>,
     messages: &[Message],
     telemetry: &LoopTelemetry,
 ) -> Result<(), String> {
@@ -1342,6 +1607,7 @@ fn save_trajectory(
         attempt: invocation.attempt,
         steps_taken,
         exit_status: stop.exit_status_label(),
+        failure_detail,
         messages,
         telemetry,
     };
@@ -1375,25 +1641,68 @@ fn save_trajectory(
     Err("could not create a unique trajectory file after 10000 attempts".to_string())
 }
 
+/// The failure text and permanence verdict one stopped pass carries.
+///
+/// `detail` is the same text the stderr diagnostic names after its [ERROR]
+/// marker, so the saved trajectory cannot drift from what the user saw.
+/// `permanent` mirrors the retry policy's verdict, letting the queue tell a
+/// failure another attempt may fix from one it cannot.
+struct LoopFailure {
+    detail: Option<String>,
+    permanent: bool,
+}
+
+impl LoopFailure {
+    /// A stop that is not a failure: no detail to save and nothing permanent.
+    fn none() -> LoopFailure {
+        LoopFailure {
+            detail: None,
+            permanent: false,
+        }
+    }
+}
+
 /// Erase the status line, print the failure exactly as it was before the
 /// provider seam landed, and name the label the caller will summarise with.
 /// Both the send failure and the decode failure go through here, so every
 /// `CallError` maps to one stderr diagnostic -- routed through the coordinator
 /// as a log, on the stream it always used -- and one [`FailureKind`].
-fn report_call_error(status: &mut status::Status, error: CallError) -> Stop {
+///
+/// The returned detail is the diagnostic text after its [ERROR] marker, and
+/// the permanence verdict is the retry policy's answer for the original error.
+fn report_call_error(status: &mut status::Status, error: CallError) -> (Stop, LoopFailure) {
     status.clear();
+    let permanent = crate::retry::is_permanent_failure(&error);
     match error {
         CallError::Transport(message) => {
             let _ = status::shared().stderr_log(&format!("[ERROR] {}", message));
-            Stop::Failed(FailureKind::Transport)
+            (
+                Stop::Failed(FailureKind::Transport),
+                LoopFailure {
+                    detail: Some(message),
+                    permanent,
+                },
+            )
         }
         CallError::Api { status, message } => {
             let _ = status::shared().stderr_log(&format!("[ERROR] {} {}", status, message));
-            Stop::Failed(FailureKind::Api)
+            (
+                Stop::Failed(FailureKind::Api),
+                LoopFailure {
+                    detail: Some(format!("{} {}", status, message)),
+                    permanent,
+                },
+            )
         }
         CallError::Malformed(detail) => {
             let _ = status::shared().stderr_log(&format!("[ERROR] Malformed response: {}", detail));
-            Stop::Failed(FailureKind::Malformed)
+            (
+                Stop::Failed(FailureKind::Malformed),
+                LoopFailure {
+                    detail: Some(format!("Malformed response: {}", detail)),
+                    permanent,
+                },
+            )
         }
     }
 }
@@ -1460,6 +1769,15 @@ fn asks_the_user(content: Option<&str>) -> bool {
         "await your",
     ];
     MARKERS.iter().any(|marker| lowered.contains(marker))
+}
+
+/// Whether an assistant message carries non-blank text that addresses the
+/// user as a question or confirmation request.
+pub(crate) fn reply_asks_the_user(message: &Message) -> bool {
+    message
+        .content
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty() && asks_the_user(Some(text)))
 }
 
 /// Format the running-label target for `tool` at 1-based `step`:
@@ -1968,7 +2286,10 @@ struct CompactedHistory {
 /// history is returned unchanged after the body guard. Above Tier 1, the oldest
 /// tool results are stubbed and old reasoning cleared, then the context is
 /// measured again through the active provider. A context still above Tier 2
-/// gets exactly one tool-free handover-summary request; its accepted text
+/// first picks the largest retained-step count whose marker-probe replacement
+/// fits Tier 2, then gets exactly one tool-free handover-summary request over
+/// that selection. If the longer accepted text no longer fits, the retained
+/// tail shrinks further without a second summary request; the accepted text
 /// replaces only the compacted middle. Every failure -- an unpaired history,
 /// an oversized summary body, a summary error, malformed or empty summary text,
 /// an invalid replacement or a replacement still above Tier 2 -- is returned as
@@ -1995,15 +2316,11 @@ fn prepare_for_send(
         return Ok(prepared);
     }
 
-    let CompactedHistory {
-        messages: compacted,
-        prefix_end,
-        tail_start,
-    } = compact_history(messages)?;
+    let compacted = compact_history(messages)?.messages;
     telemetry.tier1_compactions = telemetry.tier1_compactions.saturating_add(1);
     *messages = compacted;
 
-    let mut prepared = provider.prepare(messages, phase);
+    let prepared = provider.prepare(messages, phase);
     if !fits_hard_body_guard(&prepared.outgoing.body) {
         return Err(format!(
             "the encoded request body is still over the {CONTEXT_GUARD_BYTES}-byte hard guard after Tier 1 compaction"
@@ -2011,40 +2328,140 @@ fn prepare_for_send(
     }
 
     if prepared.context_bytes > TIER_TWO_CONTEXT_BYTES {
-        let summary = request_handover_summary(messages, config, phase, provider, telemetry)?;
-        *messages = replacement_history(messages, prefix_end, tail_start, summary)?;
-
-        prepared = provider.prepare(messages, phase);
-        if prepared.context_bytes > TIER_TWO_CONTEXT_BYTES {
-            return Err(format!(
-                "the handover summary left the prepared context at {} bytes, over the {TIER_TWO_CONTEXT_BYTES}-byte Tier 2 watermark",
-                prepared.context_bytes
-            ));
-        }
-        if !fits_hard_body_guard(&prepared.outgoing.body) {
+        let (replacement, fitted) =
+            summarize_after_tier_one(messages, config, phase, provider, telemetry)?;
+        *messages = replacement;
+        if !fits_hard_body_guard(&fitted.outgoing.body) {
             return Err(format!(
                 "the encoded request body is still over the {CONTEXT_GUARD_BYTES}-byte hard guard after the handover summary"
             ));
         }
+        return Ok(fitted);
     }
 
     Ok(prepared)
 }
 
-/// Tier 1: keep the pinned prefix and the six newest assistant tool-call steps
-/// and their results intact, clear reasoning from assistant messages before the
-/// retained tail and replace every older tool result with a one-line stub that
-/// names its function and target and counts the exact UTF-8 bytes omitted.
+/// Select the largest retained-step count whose replacement with a marker-sized
+/// summary fits Tier 2, then ask for the one handover summary over that
+/// compaction and fit the accepted text back into the original Tier 1
+/// transcript. Probing never sends a request and never touches telemetry: the
+/// single summary request and its accounting stay in
+/// [`request_handover_summary`], and the post-summary shrink walks only the
+/// accepted summary down until it fits.
+fn summarize_after_tier_one(
+    messages: &[Message],
+    config: &Config,
+    phase: Phase,
+    provider: &dyn crate::llm::LlmProvider,
+    telemetry: &mut LoopTelemetry,
+) -> Result<(Vec<Message>, crate::llm::Prepared), String> {
+    let (selected, retained_steps) = select_pre_summary_compaction(messages, phase, provider)?;
+    let summary = request_handover_summary(&selected.messages, config, phase, provider, telemetry)?;
+    fit_summary_replacement(messages, &summary, retained_steps, phase, provider)
+}
+
+/// Walk the retained-step count from the six-step default down to zero and pick
+/// the largest compaction whose replacement with a marker-sized summary fits
+/// Tier 2. A tail that starts at or before the pinned prefix has nothing the
+/// summary could replace, so it is skipped. If no count fits, the fallback keeps
+/// nothing but the pinned prefix and the summary. Probing is side-effect free.
+fn select_pre_summary_compaction(
+    messages: &[Message],
+    phase: Phase,
+    provider: &dyn crate::llm::LlmProvider,
+) -> Result<(CompactedHistory, usize), String> {
+    for retained_steps in (0..=RETAINED_TOOL_STEPS).rev() {
+        let compacted = compact_history_retaining(messages, retained_steps)?;
+        if compacted.tail_start <= compacted.prefix_end {
+            continue;
+        }
+        let probe = replacement_history(
+            &compacted.messages,
+            compacted.prefix_end,
+            compacted.tail_start,
+            Message::assistant(HANDOVER_SUMMARY_MARKER),
+        )?;
+        if provider.prepare(&probe, phase).context_bytes <= TIER_TWO_CONTEXT_BYTES {
+            return Ok((compacted, retained_steps));
+        }
+    }
+    Ok((compact_history_retaining(messages, 0)?, 0))
+}
+
+/// Fit the one accepted summary into the Tier 1 transcript by walking the
+/// retained-step count down from the pre-summary selection. The first
+/// replacement at or below Tier 2 wins and is returned with its prepared
+/// request; no second summary request is made. When even the zero-retained
+/// replacement is oversized, the existing Tier 2 error reports that
+/// zero-retained measurement.
+fn fit_summary_replacement(
+    messages: &[Message],
+    summary: &Message,
+    starting_retained_steps: usize,
+    phase: Phase,
+    provider: &dyn crate::llm::LlmProvider,
+) -> Result<(Vec<Message>, crate::llm::Prepared), String> {
+    let mut zero_retained_bytes = 0;
+    for retained_steps in (0..=starting_retained_steps).rev() {
+        let (replacement, prepared) =
+            summary_replacement_at(messages, summary, retained_steps, phase, provider)?;
+        if prepared.context_bytes <= TIER_TWO_CONTEXT_BYTES {
+            return Ok((replacement, prepared));
+        }
+        if retained_steps == 0 {
+            zero_retained_bytes = prepared.context_bytes;
+        }
+    }
+    Err(format!(
+        "the handover summary left the prepared context at {zero_retained_bytes} bytes, over the {TIER_TWO_CONTEXT_BYTES}-byte Tier 2 watermark"
+    ))
+}
+
+/// Rebuild one summary replacement at an explicit retained-step count and
+/// prepare it through the active provider.
+fn summary_replacement_at(
+    messages: &[Message],
+    summary: &Message,
+    retained_steps: usize,
+    phase: Phase,
+    provider: &dyn crate::llm::LlmProvider,
+) -> Result<(Vec<Message>, crate::llm::Prepared), String> {
+    let compacted = compact_history_retaining(messages, retained_steps)?;
+    let replacement = replacement_history(
+        &compacted.messages,
+        compacted.prefix_end,
+        compacted.tail_start,
+        summary.clone(),
+    )?;
+    let prepared = provider.prepare(&replacement, phase);
+    Ok((replacement, prepared))
+}
+
+/// Tier 1 at the retained count the ordinary path uses: the six newest
+/// assistant tool-call steps.
+fn compact_history(messages: &[Message]) -> Result<CompactedHistory, String> {
+    compact_history_retaining(messages, RETAINED_TOOL_STEPS)
+}
+
+/// Tier 1 with an explicit retained tail: keep the pinned prefix and the newest
+/// `retained_steps` assistant tool-call steps and their results intact, clear
+/// reasoning from assistant messages before the retained tail and replace every
+/// older tool result with a one-line stub that names its function and target and
+/// counts the exact UTF-8 bytes omitted.
 ///
 /// The whole history is checked for valid tool-call/result pairing first; an
 /// unpaired history is refused rather than compacted into something a provider
 /// would reject. The tool calls themselves and every `tool_call_id` are left
 /// untouched.
-fn compact_history(messages: &[Message]) -> Result<CompactedHistory, String> {
+fn compact_history_retaining(
+    messages: &[Message],
+    retained_steps: usize,
+) -> Result<CompactedHistory, String> {
     validate_tool_pairing(messages)?;
 
     let prefix_end = pinned_prefix_end(messages);
-    let tail_start = retained_tail_start(messages).max(prefix_end);
+    let tail_start = retained_tail_start_for(messages, retained_steps).max(prefix_end);
     let mut compacted = messages.to_vec();
 
     for message in compacted.iter_mut().take(tail_start) {
@@ -2103,10 +2520,11 @@ fn pinned_prefix_end(messages: &[Message]) -> usize {
     end
 }
 
-/// The index where the retained six-step tail begins: the assistant message of
-/// the sixth-newest tool-call step, the oldest such step when there are fewer,
-/// or the end of the transcript when it holds no tool calls at all.
-fn retained_tail_start(messages: &[Message]) -> usize {
+/// The index where the retained tail of `retained_steps` tool-call steps
+/// begins: the assistant message of the oldest step among the newest
+/// `retained_steps`, the oldest such step when there are fewer, or the end of
+/// the transcript when no step is retained or it holds no tool calls at all.
+fn retained_tail_start_for(messages: &[Message], retained_steps: usize) -> usize {
     let steps: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -2120,11 +2538,21 @@ fn retained_tail_start(messages: &[Message]) -> usize {
         .map(|(index, _)| index)
         .collect();
 
-    if steps.len() > RETAINED_TOOL_STEPS {
-        steps[steps.len() - RETAINED_TOOL_STEPS]
-    } else {
-        steps.first().copied().unwrap_or(messages.len())
+    if retained_steps == 0 || steps.is_empty() {
+        return messages.len();
     }
+    if steps.len() > retained_steps {
+        steps[steps.len() - retained_steps]
+    } else {
+        steps[0]
+    }
+}
+
+/// The index where the retained six-step tail begins, the default the ordinary
+/// path keeps when no adaptive compaction asks for fewer steps.
+#[cfg(test)]
+fn retained_tail_start(messages: &[Message]) -> usize {
+    retained_tail_start_for(messages, RETAINED_TOOL_STEPS)
 }
 
 /// Validate that every assistant tool call has a unique, non-empty id,
@@ -2338,6 +2766,7 @@ fn request_handover_summary_checked(
         extra: serde_json::Map::new(),
         usage,
         truncated: false,
+        commentary: false,
     })
 }
 
@@ -2445,7 +2874,7 @@ fn force_compact_on_overflow(
     let CompactedHistory {
         messages: compacted,
         prefix_end,
-        tail_start,
+        ..
     } = compact_history(messages)?;
     let after_tier_one = provider.prepare(&compacted, phase);
     if !fits_hard_body_guard(&after_tier_one.outgoing.body) {
@@ -2469,18 +2898,20 @@ fn force_compact_on_overflow(
     };
 
     if needs_summary {
-        if tail_start <= prefix_end {
+        // With nothing after the pinned prefix there is no tail the summary
+        // could replace, so the caller keeps the provider's original error.
+        if messages.len() <= prefix_end {
             return Ok(None);
         }
-        let summary = request_handover_summary(&compacted, config, phase, provider, telemetry)?;
-        let replaced = replacement_history(&compacted, prefix_end, tail_start, summary)?;
-        let prepared = provider.prepare(&replaced, phase);
-        if prepared.context_bytes > TIER_TWO_CONTEXT_BYTES {
-            return Err(format!(
-                "the handover summary left the prepared context at {} bytes, over the {TIER_TWO_CONTEXT_BYTES}-byte Tier 2 watermark",
-                prepared.context_bytes
-            ));
-        }
+        // Reuse the ordinary path's adaptive selection and fitting: the summary
+        // covers the dropped tail steps and the retained count shrinks until
+        // the accepted text fits Tier 2.
+        let (selected, retained_steps) =
+            select_pre_summary_compaction(&compacted, phase, provider)?;
+        let summary =
+            request_handover_summary(&selected.messages, config, phase, provider, telemetry)?;
+        let (replaced, prepared) =
+            fit_summary_replacement(&compacted, &summary, retained_steps, phase, provider)?;
         if !fits_hard_body_guard(&prepared.outgoing.body) {
             return Err(format!(
                 "the encoded request body is still over the {CONTEXT_GUARD_BYTES}-byte hard guard after the handover summary"
@@ -2514,12 +2945,18 @@ fn replacement_history(
 }
 
 /// Report a context-guard stop on the shared error stream and hand back the
-/// stop the caller returns.
-fn context_guard_stop(detail: &str) -> Stop {
+/// stop the caller returns with the guard's own detail to save.
+fn context_guard_stop(detail: &str) -> (Stop, LoopFailure) {
     let _ = status::shared().stderr_log(&format!(
         "[ERROR] the context guard stopped the pass: {detail}"
     ));
-    Stop::Failed(FailureKind::ContextGuard)
+    (
+        Stop::Failed(FailureKind::ContextGuard),
+        LoopFailure {
+            detail: Some(detail.to_string()),
+            permanent: false,
+        },
+    )
 }
 
 /// The encoded size of one outgoing body, the measure the context guard uses.
@@ -2889,6 +3326,7 @@ mod tests {
                 extra: serde_json::Map::new(),
                 usage: None,
                 truncated: false,
+                commentary: false,
             },
             Message::tool(&call_id, result),
         ]
@@ -2916,6 +3354,101 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
+        }
+    }
+
+    /// One ordinary transcript with `steps` complete tool-call steps after the
+    /// pinned prefix. Step `index` carries a result of exactly `index * 100`
+    /// bytes, so a stub's omitted-byte count is predictable from the step alone.
+    fn tool_step_history(steps: usize) -> Vec<Message> {
+        let mut messages = vec![
+            Message::system("SYSTEM PROMPT: keep this byte-for-byte."),
+            Message::user("KICKOFF: start the work."),
+        ];
+        for index in 1..=steps {
+            messages.extend(compaction_step(index, "r".repeat(index * 100)));
+        }
+        messages
+    }
+
+    /// One assistant tool-call step that issues `calls` parallel calls, each
+    /// answered by a result of exactly `result_bytes` bytes. Step `index`
+    /// names its calls `call-<index>-<n>` so several such steps can coexist.
+    fn parallel_compaction_step(index: usize, calls: usize, result_bytes: usize) -> Vec<Message> {
+        let ids: Vec<String> = (0..calls)
+            .map(|call| format!("call-{index}-{call}"))
+            .collect();
+        let mut messages = vec![Message {
+            role: Role::Assistant,
+            content: Some(format!("step {index}")),
+            tool_calls: Some(
+                ids.iter()
+                    .map(|id| ToolCall {
+                        id: id.clone(),
+                        kind: "function".to_string(),
+                        function: FunctionCall {
+                            name: "execute_script".to_string(),
+                            arguments: serde_json::json!({ "code": format!("return {index};") })
+                                .to_string(),
+                        },
+                    })
+                    .collect(),
+            ),
+            tool_call_id: None,
+            reasoning_content: Some(format!("reasoning {index}")),
+            extra: serde_json::Map::new(),
+            usage: None,
+            truncated: false,
+            commentary: false,
+        }];
+        for id in ids {
+            messages.push(Message::tool(&id, "r".repeat(result_bytes)));
+        }
+        messages
+    }
+
+    /// A history with `older_steps` large parallel steps whose results Tier 1
+    /// can stub, followed by six parallel steps of `tail_result_bytes` each:
+    /// the oversized tail a proactive summary has to shrink.
+    fn parallel_tail_history(older_steps: usize, tail_result_bytes: usize) -> Vec<Message> {
+        let mut messages = vec![
+            Message::system("SYSTEM PROMPT: keep this byte-for-byte."),
+            Message::user("KICKOFF: start the work."),
+        ];
+        for index in 1..=older_steps {
+            messages.extend(parallel_compaction_step(index, 3, 50 * 1024));
+        }
+        for index in older_steps + 1..=older_steps + RETAINED_TOOL_STEPS {
+            messages.extend(parallel_compaction_step(index, 3, tail_result_bytes));
+        }
+        messages
+    }
+
+    /// A small pinned prefix followed by one assistant step issuing `calls`
+    /// parallel calls whose combined results are `calls * result_bytes` bytes.
+    fn single_oversized_parallel_history(calls: usize, result_bytes: usize) -> Vec<Message> {
+        let mut messages = vec![
+            Message::system("SYSTEM PROMPT: keep this byte-for-byte."),
+            Message::user("KICKOFF: start the work."),
+        ];
+        messages.extend(parallel_compaction_step(1, calls, result_bytes));
+        messages
+    }
+
+    /// One assistant turn that asks for no tool, the narration a transcript can
+    /// carry between its steps and which a tail selection must ignore.
+    fn assistant_narration(text: &str, reasoning: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: Some(text.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: Some(reasoning.to_string()),
+            extra: serde_json::Map::new(),
+            usage: None,
+            truncated: false,
+            commentary: false,
         }
     }
 
@@ -2968,6 +3501,7 @@ mod tests {
                 extra: serde_json::Map::new(),
                 usage: None,
                 truncated: false,
+                commentary: false,
             },
             Message::user("m".repeat(500 * 1024)),
         ];
@@ -2979,6 +3513,16 @@ mod tests {
 
     /// The one handover text every successful summary in these tests returns.
     const HANDOVER_REPLY: &str = "[HANDOVER SUMMARY]\nCompleted/work context: compacted the middle\nDecisions: keep the retained tail\nUnresolved work/blockers: none\nRelevant findings: the ordinary request can proceed";
+
+    /// A valid handover summary whose completed-work line carries
+    /// `padding_bytes` extra bytes, so a marker-sized probe can fit where the
+    /// accepted text no longer does.
+    fn long_handover_reply(padding_bytes: usize) -> String {
+        format!(
+            "{HANDOVER_SUMMARY_MARKER}\nCompleted/work context: {}\nDecisions: keep the retained tail\nUnresolved work/blockers: none\nRelevant findings: the ordinary request can proceed",
+            "s".repeat(padding_bytes)
+        )
+    }
 
     /// The four labeled fields every accepted handover summary must carry.
     const REQUIRED_HANDOVER_LABELS: [&str; 4] = [
@@ -3054,6 +3598,15 @@ mod tests {
         messages
     }
 
+    /// A pinned system prompt alone larger than Tier 1 followed by one
+    /// compactable tool step. No retained count can bring the summary
+    /// replacement below Tier 2, because the prefix itself is oversized.
+    fn oversized_pinned_prefix_history() -> Vec<Message> {
+        let mut messages = vec![Message::system("x".repeat(TIER_ONE_CONTEXT_BYTES + 1))];
+        messages.extend(compaction_step(1, "r".repeat(1024)));
+        messages
+    }
+
     fn context_bytes(config: &Config, messages: &[Message], phase: Phase) -> usize {
         config
             .provider(phase)
@@ -3106,6 +3659,22 @@ mod tests {
                         .is_some_and(|calls| !calls.is_empty())
             })
             .collect()
+    }
+
+    /// The assistant tool-call steps whose results are still whole in one
+    /// compacted request: the retained tail after Tier 1 stubbing. Older
+    /// assistant messages keep their calls but every result is a stub.
+    fn retained_tail_steps(messages: &[Message]) -> Vec<&Message> {
+        let Some(first_whole_result) = messages.iter().position(|message| {
+            message.role == Role::Tool
+                && message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| !is_tool_result_stub(content))
+        }) else {
+            return Vec::new();
+        };
+        assistant_tool_steps(&messages[first_whole_result - 1..])
     }
 
     /// Narration eligibility: a missing `content` or a whitespace-only one has
@@ -3460,6 +4029,99 @@ mod tests {
             _ => panic!("expected the plan handoff"),
         }
         assert_eq!(script.requests(), 1);
+    }
+
+    /// Clarification mode rejects an unwarranted `finish_plan` as a tool
+    /// result, keeps the turn going, and lets a later question end it cleanly.
+    #[test]
+    fn when_clarification_turn_given_premature_handoff_without_question_then_rejects_call_and_ends_with_question()
+     {
+        let question = "Which option should the clarification use?\n\nA) One\nB) Two";
+        let script = Script::new(vec![
+            reply(
+                Some("Handing the settled design over now."),
+                &[("finish_plan", finish_plan_arguments())],
+            ),
+            reply(Some(question), &[]),
+        ]);
+        let config = config(script.clone());
+        let mut messages = plan_transcript();
+
+        let stop = run_agent_loop_clarification_in(
+            &mut messages,
+            &config,
+            Phase::Plan,
+            Source::None,
+            InvocationContext::default(),
+        );
+
+        assert!(matches!(stop, Stop::TurnEnd));
+        assert_eq!(
+            script.requests(),
+            2,
+            "the rejected call must let the loop continue to the question"
+        );
+        let rejection = last_tool_result(&messages);
+        assert!(rejection.contains("clarifying question"), "{rejection}");
+        assert!(rejection.contains("options"), "{rejection}");
+        assert!(rejection.contains("recommendation"), "{rejection}");
+        assert!(rejection.contains("wait"), "{rejection}");
+        let last_assistant = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .expect("the question reply is replayed");
+        assert_eq!(last_assistant.content.as_deref(), Some(question));
+    }
+
+    /// Clarification mode suspends on a question even when the same reply
+    /// carries a trailing handoff call, dropping that call and every call after
+    /// it so the question stays the last assistant message.
+    #[test]
+    fn when_clarification_turn_given_question_with_trailing_handoff_then_suspends_and_drops_trailing_calls()
+     {
+        let question = "Which option should the clarification use?\n\nA) One\nB) Two";
+        let script = Script::new(vec![reply(
+            Some(question),
+            &[
+                ("finish_plan", finish_plan_arguments()),
+                (
+                    "execute_script",
+                    serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                ),
+            ],
+        )]);
+        let config = config(script.clone());
+        let mut messages = plan_transcript();
+
+        let stop = run_agent_loop_clarification_in(
+            &mut messages,
+            &config,
+            Phase::Plan,
+            Source::None,
+            InvocationContext::default(),
+        );
+
+        assert!(matches!(stop, Stop::TurnEnd));
+        assert_eq!(
+            script.requests(),
+            1,
+            "the turn must wait for the user's answer"
+        );
+        assert!(
+            !messages.iter().any(|message| message.role == Role::Tool),
+            "the dropped handoff and every call after it leave no tool result"
+        );
+        let last_assistant = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .expect("the question reply is replayed");
+        assert_eq!(last_assistant.content.as_deref(), Some(question));
+        assert!(
+            last_assistant.tool_calls.is_none(),
+            "the question reply keeps no trailing calls"
+        );
     }
 
     /// Only the plan interview is a conversation: a question in an unattended
@@ -6686,6 +7348,411 @@ mod tests {
         assert!(validate_tool_pairing(&ordinary).is_ok());
     }
 
+    /// Core entry-point behavior: six parallel multi-call steps whose tail is
+    /// ~288 KiB after Tier 1 are proactively shrunk before the single summary
+    /// request, so the ordinary request carries the accepted summary plus fewer
+    /// than six byte-identical retained steps and no Tier 2 failure.
+    #[test]
+    fn when_compacting_given_parallel_steps_with_oversized_tail_then_shrinks_retained_steps_and_sends_summarized_history()
+     {
+        let script = Script::new(vec![
+            reply(Some(HANDOVER_REPLY), &[]),
+            reply(Some("done"), &[]),
+        ]);
+        let config = config(script.clone());
+        let original = parallel_tail_history(2, 16 * 1024);
+        let mut messages = original.clone();
+
+        assert!(
+            context_bytes(&config, &original, Phase::Code) > TIER_ONE_CONTEXT_BYTES,
+            "the fixture must cross the Tier 1 watermark"
+        );
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(attempt.telemetry.tier1_compactions, 1);
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+        assert_eq!(
+            script.requests(),
+            2,
+            "one summary then one ordinary request"
+        );
+
+        let sent = script.sent();
+        assert_eq!(
+            sent[0]["tools"],
+            serde_json::json!([]),
+            "the summary request advertises no tools"
+        );
+
+        let summary_request = recorded_messages(&sent[0], "messages");
+        let first_retained = summary_request
+            .iter()
+            .position(|message| {
+                message.role == Role::Tool
+                    && message
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| !is_tool_result_stub(content))
+            })
+            .expect("the selected compaction retains some tool results");
+        let summary_steps = assistant_tool_steps(&summary_request[first_retained - 1..]);
+        assert!(
+            summary_steps.len() < RETAINED_TOOL_STEPS,
+            "the summary request carries the selected sub-six compaction: {} steps",
+            summary_steps.len()
+        );
+        let dropped_stubs: Vec<&Message> = summary_request
+            .iter()
+            .filter(|message| {
+                message.role == Role::Tool
+                    && message
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| content.contains("16384 bytes omitted"))
+            })
+            .collect();
+        assert!(
+            !dropped_stubs.is_empty(),
+            "tool results of dropped tail steps are stubbed in the summary request"
+        );
+        for stub in dropped_stubs {
+            let content = stub.content.as_deref().unwrap();
+            assert!(
+                content.contains("execute_script"),
+                "the stub names the tool function: {content}"
+            );
+            assert!(
+                content.contains("return"),
+                "the stub names the target: {content}"
+            );
+        }
+
+        let ordinary = recorded_messages(&sent[1], "messages");
+        assert_eq!(
+            serde_json::to_value(&ordinary[..2]).unwrap(),
+            serde_json::to_value(&original[..2]).unwrap(),
+            "the pinned prefix is byte-identical"
+        );
+        assert_eq!(
+            ordinary[2].content.as_deref(),
+            Some(HANDOVER_REPLY),
+            "the accepted summary follows the prefix"
+        );
+        let ordinary_steps = assistant_tool_steps(&ordinary);
+        assert!(
+            ordinary_steps.len() < RETAINED_TOOL_STEPS,
+            "fewer than six steps are retained: {}",
+            ordinary_steps.len()
+        );
+        assert!(
+            !ordinary_steps.is_empty(),
+            "some retained tool-call steps survive"
+        );
+        assert_eq!(
+            serde_json::to_value(&ordinary[3..]).unwrap(),
+            serde_json::to_value(&original[original.len() - (ordinary.len() - 3)..]).unwrap(),
+            "every retained step is byte-identical to the original"
+        );
+        for step in &ordinary_steps {
+            assert!(
+                step.reasoning_content.is_some(),
+                "a retained assistant step keeps its reasoning content"
+            );
+        }
+        assert!(validate_tool_pairing(&ordinary).is_ok());
+        assert!(
+            context_bytes(&config, &ordinary, Phase::Code) <= TIER_TWO_CONTEXT_BYTES,
+            "the ordinary request is at or below Tier 2"
+        );
+    }
+
+    /// Core entry-point behavior: one assistant step whose parallel results
+    /// alone exceed Tier 2 cannot keep any tail step once a summary replaces
+    /// the middle, so the ordinary request is exactly the pinned prefix and the
+    /// accepted handover summary with no tool messages.
+    #[test]
+    fn when_compacting_given_single_oversized_step_then_drops_all_tail_steps_and_sends_summarized_history()
+     {
+        let script = Script::new(vec![
+            reply(Some(HANDOVER_REPLY), &[]),
+            reply(Some("done"), &[]),
+        ]);
+        let config = config(script.clone());
+        let original = single_oversized_parallel_history(30, 16 * 1024);
+        let mut messages = original.clone();
+
+        assert!(
+            context_bytes(&config, &original, Phase::Code) > TIER_ONE_CONTEXT_BYTES,
+            "the fixture must cross the Tier 1 watermark"
+        );
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(attempt.telemetry.tier1_compactions, 1);
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+        assert_eq!(
+            script.requests(),
+            2,
+            "one summary then one ordinary request"
+        );
+
+        let sent = script.sent();
+        assert_eq!(
+            sent[0]["tools"],
+            serde_json::json!([]),
+            "the summary request advertises no tools"
+        );
+        let summary_request = recorded_messages(&sent[0], "messages");
+        assert!(
+            retained_tail_steps(&summary_request).is_empty(),
+            "no tail step survives the selected compaction"
+        );
+
+        let ordinary = recorded_messages(&sent[1], "messages");
+        assert_eq!(ordinary.len(), 3, "prefix and summary only");
+        assert_eq!(
+            serde_json::to_value(&ordinary[..2]).unwrap(),
+            serde_json::to_value(&original[..2]).unwrap(),
+            "the pinned prefix is exactly the original"
+        );
+        assert_eq!(
+            ordinary[2].content.as_deref(),
+            Some(HANDOVER_REPLY),
+            "the accepted summary follows the prefix"
+        );
+        assert!(
+            !ordinary.iter().any(|message| message.role == Role::Tool),
+            "no tool messages survive the zero-retained replacement"
+        );
+        assert!(validate_tool_pairing(&ordinary).is_ok());
+        assert!(
+            context_bytes(&config, &ordinary, Phase::Code) <= TIER_TWO_CONTEXT_BYTES,
+            "the ordinary request is at or below Tier 2"
+        );
+    }
+
+    /// Core entry-point behavior: when the marker-sized probe fits at a retained
+    /// count but the longer accepted summary does not, the replacement shrinks
+    /// further without a second handover-summary request.
+    #[test]
+    fn when_compacting_given_longer_accepted_summary_then_shrinks_further_without_second_summary_request()
+     {
+        let long_reply = long_handover_reply(16 * 1024);
+        let script = Script::new(vec![
+            reply(Some(&long_reply), &[]),
+            reply(Some("done"), &[]),
+        ]);
+        let config = config(script.clone());
+        let original = parallel_tail_history(2, 16 * 1024);
+        let mut messages = original.clone();
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+        assert_eq!(
+            script.requests(),
+            2,
+            "one summary then one ordinary request"
+        );
+
+        let sent = script.sent();
+        let tool_free_requests = sent
+            .iter()
+            .filter(|body| body["tools"] == serde_json::json!([]))
+            .count();
+        assert_eq!(
+            tool_free_requests, 1,
+            "exactly one handover-summary request is sent"
+        );
+
+        let summary_request = recorded_messages(&sent[0], "messages");
+        let selected_steps = retained_tail_steps(&summary_request).len();
+        let ordinary = recorded_messages(&sent[1], "messages");
+        let ordinary_steps = assistant_tool_steps(&ordinary).len();
+        assert!(
+            ordinary_steps < selected_steps,
+            "the ordinary request retains {ordinary_steps} steps, fewer than the pre-summary {selected_steps}"
+        );
+        assert_eq!(
+            ordinary[2].content.as_deref(),
+            Some(long_reply.as_str()),
+            "the accepted summary follows the prefix"
+        );
+        assert!(validate_tool_pairing(&ordinary).is_ok());
+        assert!(
+            context_bytes(&config, &ordinary, Phase::Code) <= TIER_TWO_CONTEXT_BYTES,
+            "the ordinary request is at or below Tier 2"
+        );
+    }
+
+    /// Regression: a six-step retained tail too large for the post-summary
+    /// replacement used to fail the Tier 2 guard; it now recovers by shrinking
+    /// the tail around the one accepted summary.
+    #[test]
+    fn when_compacting_given_oversized_retained_tail_then_recovers_by_shrinking_tail() {
+        let script = Script::new(vec![
+            reply(Some(HANDOVER_REPLY), &[]),
+            reply(Some("done"), &[]),
+        ]);
+        let config = config(script.clone());
+        let original = history_with_oversized_retained_tail();
+        let mut messages = original.clone();
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(
+            script.requests(),
+            2,
+            "one summary then one ordinary request"
+        );
+        assert_eq!(attempt.telemetry.tier1_compactions, 1);
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+        assert!(
+            context_bytes(&config, &messages, Phase::Code) <= TIER_TWO_CONTEXT_BYTES,
+            "the recovered transcript is at or below Tier 2"
+        );
+    }
+
+    /// Edge-case boundary: an oversized pinned prefix cannot be summarized
+    /// away. The one handover summary is accepted, but the zero-retained
+    /// replacement is still over Tier 2, so the loop stops after the summary
+    /// without an ordinary send and reports the zero-retained measurement.
+    #[test]
+    fn when_compacting_given_oversized_pinned_prefix_then_fails_after_one_accepted_summary_without_ordinary_send()
+     {
+        let script = Script::new(vec![reply(Some(HANDOVER_REPLY), &[])]);
+        let loop_config = config(script.clone());
+        let mut messages = oversized_pinned_prefix_history();
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &loop_config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(
+            attempt.stop,
+            Stop::Failed(FailureKind::ContextGuard)
+        ));
+        assert_eq!(
+            script.requests(),
+            1,
+            "only the summary request is sent; no ordinary follow-up follows"
+        );
+        assert_eq!(attempt.telemetry.tier1_compactions, 1);
+        assert_eq!(
+            attempt.telemetry.tier2_summaries_accepted, 1,
+            "the summary validated before the size guard rejected its replacement"
+        );
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+
+        let detail_script = Script::new(vec![reply(Some(HANDOVER_REPLY), &[])]);
+        let detail_config = config(detail_script.clone());
+        let provider = detail_config.provider(Phase::Code);
+        let mut detail_messages = oversized_pinned_prefix_history();
+        let mut telemetry = LoopTelemetry::default();
+        let Err(detail) = prepare_for_send(
+            &mut detail_messages,
+            &detail_config,
+            Phase::Code,
+            provider.as_ref(),
+            &mut telemetry,
+        ) else {
+            panic!("an oversized pinned prefix cannot fall below Tier 2");
+        };
+        let zero_retained = vec![
+            Message::system("x".repeat(TIER_ONE_CONTEXT_BYTES + 1)),
+            Message::assistant(HANDOVER_REPLY),
+        ];
+        let zero_retained_bytes = context_bytes(&detail_config, &zero_retained, Phase::Code);
+        assert_eq!(
+            detail,
+            format!(
+                "the handover summary left the prepared context at {zero_retained_bytes} bytes, over the {TIER_TWO_CONTEXT_BYTES}-byte Tier 2 watermark"
+            ),
+            "the error reports the zero-retained measurement"
+        );
+        assert_eq!(detail_script.requests(), 1);
+        assert_eq!(telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(telemetry.tier2_summary_failures, 0);
+    }
+
+    /// Contract boundary: when the pinned prefix alone is oversized and there
+    /// are no post-prefix turns, preparation still runs the single summary
+    /// request before the post-summary watermark guard -- unlike the reactive
+    /// path, which declines when there is nothing to replace.
+    #[test]
+    fn when_sending_given_oversized_prefix_with_no_post_prefix_turns_then_summarizes_before_watermark_guard()
+     {
+        let script = Script::new(vec![reply(Some(HANDOVER_REPLY), &[])]);
+        let config = config(script.clone());
+        let provider = config.provider(Phase::Code);
+        let mut messages = vec![Message::system("x".repeat(TIER_ONE_CONTEXT_BYTES + 1))];
+        let mut telemetry = LoopTelemetry::default();
+
+        let Err(error) = prepare_for_send(
+            &mut messages,
+            &config,
+            Phase::Code,
+            provider.as_ref(),
+            &mut telemetry,
+        ) else {
+            panic!("an oversized pinned prefix cannot fall below Tier 2");
+        };
+
+        assert_eq!(
+            script.requests(),
+            1,
+            "the single summary request is sent before the watermark guard"
+        );
+        assert!(
+            error.contains("over the 204800-byte Tier 2 watermark"),
+            "the post-summary guard reports the Tier 2 watermark: {error}"
+        );
+        assert_eq!(telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(telemetry.tier2_summary_failures, 0);
+    }
+
     /// Core entry-point behavior: an accepted handover summary with the full
     /// labeled contract replaces only the compactable middle, leaving the
     /// pinned prefix and retained tail byte-for-byte intact.
@@ -7611,6 +8678,339 @@ mod tests {
         assert_complete_tool_pairing(&second);
     }
 
+    /// Core entry-point behavior: the retained tail starts at the assistant
+    /// message of the oldest of the newest `retained_steps` tool-call steps --
+    /// the first step when fewer than that exist, and the end of the transcript
+    /// when no step is retained or none exists. The step's tool result is never
+    /// the boundary, and narration is not a step.
+    #[test]
+    fn when_selecting_retained_tail_given_step_counts_then_returns_oldest_retained_step_index() {
+        // The pinned prefix is two messages, so the first step's assistant
+        // message sits at index 2 and every further step adds an assistant turn
+        // and its result.
+        let no_steps = tool_step_history(0);
+        assert_eq!(no_steps.len(), 2);
+        assert_eq!(retained_tail_start_for(&no_steps, 0), 2);
+        assert_eq!(retained_tail_start_for(&no_steps, 1), 2);
+        assert_eq!(retained_tail_start_for(&no_steps, 6), 2);
+        assert_eq!(retained_tail_start(&no_steps), 2);
+
+        let one_step = tool_step_history(1);
+        assert_eq!(one_step.len(), 4);
+        assert_eq!(retained_tail_start_for(&one_step, 1), 2);
+        assert_eq!(retained_tail_start_for(&one_step, 2), 2);
+
+        let three_steps = tool_step_history(3);
+        assert_eq!(three_steps.len(), 8);
+        assert_eq!(retained_tail_start_for(&three_steps, 4), 2);
+        assert_eq!(retained_tail_start_for(&three_steps, 6), 2);
+        assert_eq!(retained_tail_start_for(&three_steps, 100), 2);
+
+        let six_steps = tool_step_history(6);
+        assert_eq!(six_steps.len(), 14);
+        assert_eq!(retained_tail_start_for(&six_steps, 6), 2);
+        assert_eq!(retained_tail_start_for(&six_steps, 7), 2);
+
+        let nine_steps = tool_step_history(9);
+        assert_eq!(nine_steps.len(), 20);
+        assert_eq!(retained_tail_start_for(&nine_steps, 6), 8);
+        assert_eq!(retained_tail_start_for(&nine_steps, 2), 16);
+        assert_eq!(retained_tail_start_for(&nine_steps, 1), 18);
+        assert_eq!(retained_tail_start_for(&nine_steps, 0), 20);
+
+        // A transcript with narration but no tool-call step has no tail to
+        // retain, so any count lands at the end.
+        let mut narration_only = tool_step_history(0);
+        narration_only.push(assistant_narration("thinking out loud", "reasoning"));
+        assert_eq!(narration_only.len(), 3);
+        assert_eq!(retained_tail_start_for(&narration_only, 1), 3);
+        assert_eq!(retained_tail_start_for(&narration_only, 6), 3);
+
+        // The six-step default is exactly the parameterized selection at six.
+        for messages in [&no_steps, &three_steps, &six_steps, &nine_steps] {
+            assert_eq!(
+                retained_tail_start(messages),
+                retained_tail_start_for(messages, 6),
+                "the default tail selection drifted from its six-step parameter"
+            );
+        }
+        assert_eq!(retained_tail_start(&nine_steps), 8);
+    }
+
+    /// Edge-case table, zero retained steps: everything after the pinned prefix
+    /// is compacted, so every tool result is stubbed with the exact bytes it
+    /// omitted, every older reasoning is cleared, and the tail begins at the end
+    /// of the transcript -- clamped to the prefix when the prefix is all there is.
+    #[test]
+    fn when_retaining_given_zero_steps_then_stubs_every_result_after_prefix() {
+        let original = tool_step_history(3);
+        let compacted =
+            compact_history_retaining(&original, 0).expect("the fixture is a paired history");
+
+        assert_eq!(
+            compacted.prefix_end, 2,
+            "the system prompt and kickoff are pinned"
+        );
+        assert_eq!(
+            compacted.tail_start, 8,
+            "no step is retained, so the tail begins at the end of the eight-message transcript"
+        );
+        assert_eq!(compacted.tail_start, compacted.messages.len());
+        assert_eq!(
+            compacted.messages.len(),
+            original.len(),
+            "compaction changes no message count"
+        );
+        assert_eq!(
+            serde_json::to_value(&compacted.messages[..2]).unwrap(),
+            serde_json::to_value(&original[..2]).unwrap(),
+            "the pinned prefix is byte-identical"
+        );
+
+        for index in [2_usize, 4, 6] {
+            assert_eq!(
+                compacted.messages[index].reasoning_content, None,
+                "older reasoning is cleared at {index}"
+            );
+            assert_eq!(
+                serde_json::to_value(&compacted.messages[index].tool_calls).unwrap(),
+                serde_json::to_value(&original[index].tool_calls).unwrap(),
+                "the tool call and its id are untouched at {index}"
+            );
+            assert_eq!(
+                compacted.messages[index].content, original[index].content,
+                "the assistant narration is untouched at {index}"
+            );
+        }
+
+        let expected_stubs = [
+            "[tool result omitted: execute_script target `return 1;`; 100 bytes omitted]",
+            "[tool result omitted: execute_script target `return 2;`; 200 bytes omitted]",
+            "[tool result omitted: execute_script target `return 3;`; 300 bytes omitted]",
+        ];
+        for (index, expected) in [3_usize, 5, 7].into_iter().zip(expected_stubs) {
+            assert_eq!(
+                compacted.messages[index].content.as_deref(),
+                Some(expected),
+                "the result at {index} is stubbed with its exact omitted byte count"
+            );
+            assert_eq!(
+                compacted.messages[index].tool_call_id, original[index].tool_call_id,
+                "the tool result id survives at {index}"
+            );
+        }
+
+        // When the pinned prefix is the whole transcript, the end-of-transcript
+        // tail is already at the prefix and stays there.
+        let prefix_only = tool_step_history(0);
+        let compacted =
+            compact_history_retaining(&prefix_only, 0).expect("the fixture is a paired history");
+        assert_eq!(compacted.prefix_end, 2);
+        assert_eq!(compacted.tail_start, 2);
+        assert_eq!(compacted.tail_start, compacted.messages.len());
+    }
+
+    /// Edge-case table: a transcript with no tool-call step reports the end of
+    /// the transcript as its tail for any retained count, while an unpaired
+    /// history is refused with the existing pairing error instead of being
+    /// stubbed into something a provider would reject.
+    #[test]
+    fn when_retaining_given_no_tool_steps_or_unpaired_history_then_reports_end_or_refuses() {
+        let mut narration_only = tool_step_history(0);
+        narration_only.push(assistant_narration("thinking out loud", "older reasoning"));
+        for retained in [0_usize, 1, 6, 100] {
+            let compacted = compact_history_retaining(&narration_only, retained)
+                .expect("a transcript with no tool calls is paired");
+            assert_eq!(
+                compacted.tail_start, 3,
+                "no step at retained {retained} means the tail is the transcript end"
+            );
+            assert_eq!(compacted.tail_start, narration_only.len());
+            assert_eq!(compacted.prefix_end, 2);
+            assert_eq!(
+                compacted.messages[2].reasoning_content, None,
+                "with no retained step the whole transcript is compacted at retained {retained}"
+            );
+        }
+
+        // An assistant step whose result never arrived is refused before any
+        // older result is stubbed: the earlier stubbable results are untouched
+        // and the error is the existing pairing refusal.
+        let mut unpaired = tool_step_history(2);
+        unpaired.push(call_group(&["call-orphan"]));
+        let expected = "the transcript leaves 1 tool call(s) unanswered";
+        for retained in [0_usize, 6] {
+            assert_eq!(
+                compact_history_retaining(&unpaired, retained)
+                    .err()
+                    .expect("an unanswered call is refused"),
+                expected,
+                "the pairing refusal is identical at retained {retained}"
+            );
+        }
+        assert_eq!(
+            compact_history(&unpaired)
+                .err()
+                .expect("an unanswered call is refused"),
+            expected,
+            "the default compaction keeps the same pairing refusal"
+        );
+
+        // An unmatched result is refused with the orphan error as well.
+        let mut orphan = tool_step_history(1);
+        orphan.push(Message::tool("missing-call", "orphan result"));
+        assert_eq!(
+            compact_history_retaining(&orphan, 0)
+                .err()
+                .expect("an unmatched result is refused"),
+            "the transcript carries a tool result without a matching tool call: missing-call"
+        );
+    }
+
+    /// Contract and invariant: the default compaction is exactly the
+    /// parameterized compaction at six retained steps -- same pinned prefix, same
+    /// stub byte counts, same cleared reasoning, same tail boundary and the same
+    /// pairing refusal -- for transcripts with zero, fewer than six, exactly six
+    /// and more than six tool-call steps.
+    #[test]
+    fn when_retaining_given_default_count_then_matches_six_step_behavior() {
+        let histories = [
+            ("no steps", tool_step_history(0), 2_usize),
+            ("fewer than six steps", tool_step_history(3), 2),
+            ("exactly six steps", tool_step_history(6), 2),
+            ("more than six steps", tool_step_history(9), 8),
+        ];
+
+        for (label, messages, expected_tail_start) in histories {
+            let default = compact_history(&messages).expect("the fixture is a paired history");
+            let parameterized =
+                compact_history_retaining(&messages, 6).expect("the fixture is a paired history");
+
+            assert_eq!(
+                default.prefix_end, 2,
+                "{label}: the system prompt and kickoff are pinned"
+            );
+            assert_eq!(
+                default.prefix_end, parameterized.prefix_end,
+                "{label}: the pinned prefix matches"
+            );
+            assert_eq!(
+                default.tail_start, expected_tail_start,
+                "{label}: the six-step tail begins at the expected index"
+            );
+            assert_eq!(
+                default.tail_start, parameterized.tail_start,
+                "{label}: the tail boundary matches"
+            );
+            assert_eq!(
+                serde_json::to_value(&default.messages).unwrap(),
+                serde_json::to_value(&parameterized.messages).unwrap(),
+                "{label}: the compacted transcript matches byte-for-byte"
+            );
+            assert_eq!(
+                serde_json::to_value(&default.messages[..2]).unwrap(),
+                serde_json::to_value(&messages[..2]).unwrap(),
+                "{label}: the pinned prefix is byte-identical"
+            );
+        }
+
+        // Fewer than six steps: every step is retained, so nothing is compacted.
+        let three_steps = tool_step_history(3);
+        let compacted = compact_history(&three_steps).expect("the fixture is a paired history");
+        assert_eq!(
+            serde_json::to_value(&compacted.messages).unwrap(),
+            serde_json::to_value(&three_steps).unwrap(),
+            "a transcript with fewer than six steps is left untouched"
+        );
+
+        // Exactly six steps: the tail starts at the first step, so again nothing
+        // is compacted.
+        let six_steps = tool_step_history(6);
+        let compacted = compact_history(&six_steps).expect("the fixture is a paired history");
+        assert_eq!(
+            serde_json::to_value(&compacted.messages).unwrap(),
+            serde_json::to_value(&six_steps).unwrap(),
+            "a transcript with exactly six steps is left untouched"
+        );
+
+        // More than six steps: the three older results are stubbed with their
+        // exact byte counts and the three older reasoning fields are cleared.
+        let nine_steps = tool_step_history(9);
+        let compacted = compact_history(&nine_steps).expect("the fixture is a paired history");
+        let expected_stubs = [
+            (
+                3_usize,
+                "[tool result omitted: execute_script target `return 1;`; 100 bytes omitted]",
+            ),
+            (
+                5,
+                "[tool result omitted: execute_script target `return 2;`; 200 bytes omitted]",
+            ),
+            (
+                7,
+                "[tool result omitted: execute_script target `return 3;`; 300 bytes omitted]",
+            ),
+        ];
+        for (index, expected) in expected_stubs {
+            assert_eq!(
+                compacted.messages[index].content.as_deref(),
+                Some(expected),
+                "the older result at {index} is stubbed with its exact byte count"
+            );
+        }
+        for index in [2_usize, 4, 6] {
+            assert_eq!(
+                compacted.messages[index].reasoning_content, None,
+                "older reasoning is cleared at {index}"
+            );
+        }
+        let retained_reasoning = [
+            (8_usize, "reasoning 4"),
+            (10, "reasoning 5"),
+            (12, "reasoning 6"),
+            (14, "reasoning 7"),
+            (16, "reasoning 8"),
+            (18, "reasoning 9"),
+        ];
+        for (index, expected) in retained_reasoning {
+            assert_eq!(
+                compacted.messages[index].reasoning_content.as_deref(),
+                Some(expected),
+                "the retained tail keeps its reasoning at {index}"
+            );
+        }
+
+        // Pairing refusals are identical through either entry point.
+        let mut unpaired = tool_step_history(2);
+        unpaired.push(call_group(&["call-orphan"]));
+        let mut orphan = tool_step_history(1);
+        orphan.push(Message::tool("missing-call", "orphan result"));
+        assert_eq!(
+            compact_history(&unpaired)
+                .err()
+                .expect("an unanswered call is refused"),
+            compact_history_retaining(&unpaired, 6)
+                .err()
+                .expect("an unanswered call is refused"),
+            "the default and parameterized pairing refusals match"
+        );
+        assert_eq!(
+            compact_history(&unpaired)
+                .err()
+                .expect("an unanswered call is refused"),
+            "the transcript leaves 1 tool call(s) unanswered"
+        );
+        assert_eq!(
+            compact_history(&orphan)
+                .err()
+                .expect("an unmatched result is refused"),
+            compact_history_retaining(&orphan, 6)
+                .err()
+                .expect("an unmatched result is refused"),
+            "the default and parameterized orphan refusals match"
+        );
+    }
+
     /// Contract and invariant: an unmatched tool result stops the pass as a
     /// context guard before any provider sees the invalid history.
     #[test]
@@ -7729,6 +9129,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         let original = messages.clone();
 
@@ -7770,6 +9171,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         let original = messages.clone();
 
@@ -7932,6 +9334,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         });
 
         let mut unanswered = plan_transcript();
@@ -9043,7 +10446,7 @@ mod tests {
                 Some("three"),
                 &[("other_missing_tool", r#"{}"#.to_string())],
             ),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9066,7 +10469,7 @@ mod tests {
             reply_numbered(20, Some("three"), &[("no_such_tool", r#"{}"#.to_string())]),
             reply_numbered(30, Some("four"), &[("no_such_tool", r#"{}"#.to_string())]),
             reply_numbered(40, Some("five"), &[("no_such_tool", r#"{}"#.to_string())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9098,7 +10501,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("execute_script", first.clone())]),
             reply_numbered(10, Some("two"), &[("execute_script", second)]),
             reply_numbered(20, Some("three"), &[("execute_script", first)]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9124,7 +10527,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("execute_script", first.clone())]),
             reply_numbered(10, Some("two"), &[("execute_script", second.clone())]),
             reply_numbered(20, Some("three"), &[("execute_script", first)]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9145,7 +10548,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("execute_script", first.clone())]),
             reply_numbered(10, Some("two"), &[("execute_script", second)]),
             reply_numbered(20, Some("three"), &[("execute_script", first)]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9173,7 +10576,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[a.clone(), b.clone()]),
             reply_numbered(10, Some("two"), &[b.clone(), a.clone()]),
             reply_numbered(20, Some("three"), &[b.clone(), a.clone()]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9200,7 +10603,7 @@ mod tests {
             ),
             reply_numbered(10, Some("two"), &[("no_such_tool", same_arguments.clone())]),
             reply_numbered(20, Some("three"), &[("no_such_tool", same_arguments)]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9220,7 +10623,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[a.clone(), b.clone()]),
             reply_numbered(10, Some("two"), &[a.clone(), b.clone()]),
             reply_numbered(20, Some("three"), &[a.clone(), b.clone()]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9252,7 +10655,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("no_such_tool", r#"{"#.to_string())]),
             reply_numbered(10, Some("two"), &[("no_such_tool", r#"{"#.to_string())]),
             reply_numbered(20, Some("three"), &[("no_such_tool", r#"{"#.to_string())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9272,7 +10675,7 @@ mod tests {
             reply_numbered(10, Some("two"), &[("no_such_tool", r#"{ "#.to_string())]),
             reply_numbered(20, Some("three"), &[("no_such_tool", r#"{ "#.to_string())]),
             reply_numbered(30, Some("four"), &[("no_such_tool", r#"{ "#.to_string())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9298,7 +10701,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("no_such_tool", String::new())]),
             reply_numbered(10, Some("two"), &[("no_such_tool", String::new())]),
             reply_numbered(20, Some("three"), &[("no_such_tool", String::new())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9318,7 +10721,7 @@ mod tests {
             reply_numbered(10, Some("two"), &[("no_such_tool", " ".to_string())]),
             reply_numbered(20, Some("three"), &[("no_such_tool", " ".to_string())]),
             reply_numbered(30, Some("four"), &[("no_such_tool", " ".to_string())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9347,7 +10750,7 @@ mod tests {
                     serde_json::json!({ "code": "return 40 + 2;" }).to_string(),
                 )],
             ),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9375,7 +10778,7 @@ mod tests {
             reply_numbered(0, Some("one"), &[("execute_script", arguments.clone())]),
             reply_numbered(10, Some("two"), &[("execute_script", arguments.clone())]),
             reply_numbered(20, Some("three"), &[("execute_script", arguments.clone())]),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -9618,6 +11021,126 @@ mod tests {
                     && message.content.as_deref().is_some_and(is_tool_result_stub)
             }),
             "older tool results were stubbed before the retry"
+        );
+    }
+
+    /// Core entry-point behavior: a transcript below Tier 1 made of six
+    /// parallel multi-call steps overflows the provider, so the reactive path
+    /// shrinks the retained tail, summarizes once and retries successfully --
+    /// without counting an ordinary Tier 1 compaction.
+    #[test]
+    fn when_recovering_from_overflow_given_few_parallel_steps_then_shrinks_tail_and_retries_with_summary()
+     {
+        let script = Script::with_replies(vec![
+            Reply::Error(CallError::Api {
+                status: 400,
+                message: "context_length_exceeded: maximum context length is 32768 tokens"
+                    .to_string(),
+            }),
+            Reply::Body(reply(Some(HANDOVER_REPLY), &[])),
+            Reply::Body(reply(Some("done"), &[])),
+        ]);
+        let config = config(script.clone());
+        let original = parallel_tail_history(0, 16 * 1024);
+        let mut messages = original.clone();
+        assert!(
+            context_bytes(&config, &original, Phase::Code) <= TIER_ONE_CONTEXT_BYTES,
+            "the fixture starts below the Tier 1 watermark"
+        );
+        assert_eq!(
+            assistant_tool_steps(&original).len(),
+            RETAINED_TOOL_STEPS,
+            "the fixture holds six parallel multi-call steps"
+        );
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(
+            script.requests(),
+            3,
+            "the failed ordinary turn, one summary request, and one retried ordinary request"
+        );
+        assert_eq!(attempt.telemetry.overflow_compaction_recoveries, 1);
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 1);
+        assert_eq!(attempt.telemetry.tier2_summary_failures, 0);
+        assert_eq!(
+            attempt.telemetry.tier1_compactions, 0,
+            "overflow recovery stays distinct from ordinary Tier 1 compaction"
+        );
+
+        let sent = script.sent();
+        assert_eq!(
+            sent[1]["tools"],
+            serde_json::json!([]),
+            "the summary request advertises no tools"
+        );
+        let retried = recorded_messages(&sent[2], "messages");
+        let retried_steps = assistant_tool_steps(&retried);
+        assert!(
+            !retried_steps.is_empty(),
+            "the recovered request retains some tail steps"
+        );
+        assert!(
+            retried_steps.len() < RETAINED_TOOL_STEPS,
+            "the recovered request retains fewer than six steps: {}",
+            retried_steps.len()
+        );
+        assert_eq!(
+            retried[2].content.as_deref(),
+            Some(HANDOVER_REPLY),
+            "the accepted summary follows the pinned prefix"
+        );
+        assert!(validate_tool_pairing(&retried).is_ok());
+        assert!(
+            context_bytes(&config, &retried, Phase::Code) <= TIER_TWO_CONTEXT_BYTES,
+            "the recovered request is at or below Tier 2"
+        );
+    }
+
+    /// Edge-case boundary: a transcript with no post-prefix messages cannot be
+    /// compacted any further, so the reactive path declines the summary and the
+    /// loop reports the provider's original overflow rather than a context-guard
+    /// stop.
+    #[test]
+    fn when_recovering_given_no_post_prefix_messages_then_reports_original_overflow_without_summary()
+     {
+        let script = Script::with_replies(vec![Reply::Error(CallError::Api {
+            status: 400,
+            message: "context_length_exceeded: maximum context length is 32768 tokens".to_string(),
+        })]);
+        let config = config(script.clone());
+        let mut messages = plan_transcript();
+        let original = messages.clone();
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Code,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::Failed(FailureKind::Api)));
+        assert_eq!(
+            script.requests(),
+            1,
+            "the original overflow is reported without a summary request"
+        );
+        assert_eq!(attempt.telemetry.overflow_compaction_recoveries, 0);
+        assert_eq!(attempt.telemetry.tier2_summaries_accepted, 0);
+        assert_eq!(
+            serde_json::to_value(&messages).unwrap(),
+            serde_json::to_value(&original).unwrap(),
+            "an unrecoverable overflow leaves the transcript unchanged"
         );
     }
 
@@ -9950,6 +11473,377 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A fresh temp root and its .ejaj session directory for one test that
+    /// observes a saved trajectory through the public loop seam.
+    fn trajectory_session(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "ejaj-failure-detail-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let session_dir = root.join(".ejaj").join(label);
+        (root, session_dir)
+    }
+
+    /// The one trajectory this session saved, decoded as JSON exactly as a
+    /// later consumer would read it.
+    fn saved_trajectory(session_dir: &Path, file_name: &str) -> serde_json::Value {
+        let path = session_dir.join(TRAJECTORY_DIRECTORY).join(file_name);
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+        serde_json::from_slice(&bytes).expect("the saved trajectory is valid JSON")
+    }
+
+    /// Core entry-point behavior: a provider-call failure saves the exact
+    /// diagnostic text after its [ERROR] marker, and a rejected credential
+    /// marks the attempt permanent.
+    #[test]
+    fn when_running_loop_given_api_failure_then_saves_failure_detail_in_trajectory() {
+        let (root, session_dir) = trajectory_session("api-failure");
+        let script = Script::with_errors(vec![CallError::Api {
+            status: 401,
+            message: "unauthorized".to_string(),
+        }]);
+        let settings = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &settings,
+            Phase::Code,
+            Source::None,
+            InvocationContext::new(&root, &session_dir),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::Failed(FailureKind::Api)));
+        assert_eq!(attempt.failure_detail.as_deref(), Some("401 unauthorized"));
+        assert!(
+            attempt.permanent_failure,
+            "a 401 rejection cannot be fixed by another attempt"
+        );
+
+        let trajectory = saved_trajectory(&session_dir, "code.traj.json");
+        assert_eq!(trajectory["failure_detail"], "401 unauthorized");
+        assert_eq!(trajectory["phase"], "code");
+        assert_eq!(trajectory["exit_status"], "API error");
+        assert!(trajectory["messages"].is_array());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: a transport failure saves the provider's raw message,
+    /// a malformed response saves its prefixed detail form, and neither is a
+    /// permanent failure.
+    #[test]
+    fn when_running_loop_given_transport_and_malformed_failures_then_saves_each_detail_form() {
+        let cases = vec![
+            (
+                "transport",
+                Script::with_errors(vec![
+                    CallError::Transport("connection reset".to_string()),
+                    CallError::Transport("connection reset".to_string()),
+                    CallError::Transport("connection reset".to_string()),
+                ]),
+                FailureKind::Transport,
+                "transport error",
+                "connection reset",
+            ),
+            (
+                "malformed",
+                Script::with_errors(vec![CallError::Malformed("invalid JSON".to_string())]),
+                FailureKind::Malformed,
+                "malformed response",
+                "Malformed response: invalid JSON",
+            ),
+        ];
+
+        for (label, script, kind, exit_status, expected_detail) in cases {
+            let (root, session_dir) = trajectory_session(label);
+            let settings = config(script.clone());
+            let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
+
+            let attempt = run_agent_loop_attempt_in(
+                &mut messages,
+                &settings,
+                Phase::Code,
+                Source::None,
+                InvocationContext::new(&root, &session_dir),
+                None,
+            );
+
+            assert!(
+                matches!(attempt.stop, Stop::Failed(actual) if actual == kind),
+                "{label}: the stop keeps its failure kind"
+            );
+            assert_eq!(
+                attempt.failure_detail.as_deref(),
+                Some(expected_detail),
+                "{label}: the attempt carries the saved detail"
+            );
+            assert!(
+                !attempt.permanent_failure,
+                "{label}: neither failure is permanent"
+            );
+
+            let trajectory = saved_trajectory(&session_dir, "code.traj.json");
+            assert_eq!(
+                trajectory["failure_detail"], expected_detail,
+                "{label}: the trajectory saves the exact detail"
+            );
+            assert_eq!(trajectory["exit_status"], exit_status);
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Core entry-point behavior: a context-guard stop saves the guard's own
+    /// detail without the stderr diagnostic's context-guard prefix, and the
+    /// stop is not permanent.
+    #[test]
+    fn when_running_loop_given_guard_stopped_pass_then_saves_guard_detail_without_prefix() {
+        let (root, session_dir) = trajectory_session("context-guard");
+        let script = Script::new(Vec::new());
+        let settings = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
+        messages.push(call_group(&["call-dup", "call-dup"]));
+        messages.push(Message::tool("call-dup", "first result"));
+        messages.push(Message::tool("call-dup", "second result"));
+
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &settings,
+            Phase::Code,
+            Source::None,
+            InvocationContext::new(&root, &session_dir),
+            None,
+        );
+
+        assert!(matches!(
+            attempt.stop,
+            Stop::Failed(FailureKind::ContextGuard)
+        ));
+        assert_eq!(
+            attempt.failure_detail.as_deref(),
+            Some("the transcript carries a duplicate tool call id: call-dup")
+        );
+        assert!(
+            !attempt.permanent_failure,
+            "a refused transcript is not a permanent provider failure"
+        );
+
+        let trajectory = saved_trajectory(&session_dir, "code.traj.json");
+        assert_eq!(
+            trajectory["failure_detail"],
+            "the transcript carries a duplicate tool call id: call-dup"
+        );
+        assert_eq!(trajectory["exit_status"], "context guard reached");
+        assert_eq!(
+            script.requests(),
+            0,
+            "the guard stops before any request is sent"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: a completed pass, an ordinary turn end and a step-limit
+    /// stop all lack the failure_detail key entirely -- never a null -- while
+    /// every pre-existing trajectory field keeps its value.
+    #[test]
+    fn when_running_loop_given_complete_turn_end_or_step_limit_then_omits_failure_detail_key() {
+        let mut step_bodies = Vec::new();
+        for turn in 0..MAX_STEPS {
+            step_bodies.push(reply_numbered(
+                turn * 10,
+                Some("working"),
+                &[("execute_script", format!(r#"{{"code":"return {turn};"}}"#))],
+            ));
+        }
+        let cases = vec![
+            (
+                "complete",
+                vec![reply(None, &[("task_complete", "{}".to_string())])],
+                "complete",
+                1usize,
+            ),
+            (
+                "turn-end",
+                vec![reply(Some("done"), &[])],
+                "turn_end",
+                1usize,
+            ),
+            ("step-limit", step_bodies, "step limit reached", MAX_STEPS),
+        ];
+
+        for (label, bodies, expected_exit, expected_steps) in cases {
+            let (root, session_dir) = trajectory_session(label);
+            let script = Script::new(bodies);
+            let settings = config(script.clone());
+            let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
+
+            let attempt = run_agent_loop_attempt_in(
+                &mut messages,
+                &settings,
+                Phase::Code,
+                Source::None,
+                InvocationContext::new(&root, &session_dir),
+                None,
+            );
+
+            assert!(
+                attempt.failure_detail.is_none(),
+                "{label}: a non-failure stop carries no detail"
+            );
+            assert!(
+                !attempt.permanent_failure,
+                "{label}: a non-failure stop is never permanent"
+            );
+
+            let trajectory = saved_trajectory(&session_dir, "code.traj.json");
+            assert!(
+                trajectory.get("failure_detail").is_none(),
+                "{label}: the key is absent, not null: {trajectory}"
+            );
+            assert_ne!(
+                trajectory.get("failure_detail"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(trajectory["phase"], "code");
+            assert_eq!(trajectory["role"], "mid");
+            assert_eq!(trajectory["model"], "test-model");
+            assert_eq!(trajectory["steps_taken"], expected_steps);
+            assert_eq!(trajectory["exit_status"], expected_exit);
+            assert!(trajectory["messages"].is_array());
+            assert!(trajectory["telemetry"].is_object());
+            assert!(trajectory.get("ticket_id").is_none());
+            assert!(trajectory.get("attempt").is_none());
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Contract and invariant table: only a rejected credential or an
+    /// exhausted account is permanent; every transient, transport, malformed,
+    /// step-limit, guard and ordinary stop stays non-permanent.
+    #[test]
+    fn when_running_loop_given_api_failure_variants_then_marks_attempt_permanent() {
+        let api = |status: i32, message: &str| CallError::Api {
+            status,
+            message: message.to_string(),
+        };
+        let transport = |message: &str| CallError::Transport(message.to_string());
+        let ordinary = || vec![Message::system("sys"), Message::user("work the ticket")];
+
+        let mut step_bodies = Vec::new();
+        for turn in 0..MAX_STEPS {
+            step_bodies.push(reply_numbered(
+                turn * 10,
+                Some("working"),
+                &[("execute_script", format!(r#"{{"code":"return {turn};"}}"#))],
+            ));
+        }
+        let mut guard_messages = ordinary();
+        guard_messages.push(call_group(&["call-dup", "call-dup"]));
+        guard_messages.push(Message::tool("call-dup", "first result"));
+        guard_messages.push(Message::tool("call-dup", "second result"));
+
+        let cases: Vec<(&str, Arc<Script>, Vec<Message>, bool)> = vec![
+            (
+                "401 unauthorized",
+                Script::with_errors(vec![api(401, "unauthorized")]),
+                ordinary(),
+                true,
+            ),
+            (
+                "403 forbidden",
+                Script::with_errors(vec![api(403, "forbidden")]),
+                ordinary(),
+                true,
+            ),
+            (
+                "insufficient quota",
+                Script::with_errors(vec![api(429, "insufficient_quota")]),
+                ordinary(),
+                true,
+            ),
+            (
+                "per-minute token quota",
+                Script::with_errors(vec![
+                    api(429, "token_quota_exceeded"),
+                    api(429, "token_quota_exceeded"),
+                    api(429, "token_quota_exceeded"),
+                ]),
+                ordinary(),
+                false,
+            ),
+            (
+                "transient budget exhausted",
+                Script::with_errors(vec![
+                    api(503, "overloaded"),
+                    api(503, "overloaded"),
+                    api(503, "overloaded"),
+                ]),
+                ordinary(),
+                false,
+            ),
+            (
+                "transport budget exhausted",
+                Script::with_errors(vec![
+                    transport("connection reset"),
+                    transport("connection reset"),
+                    transport("connection reset"),
+                ]),
+                ordinary(),
+                false,
+            ),
+            (
+                "malformed response",
+                Script::with_errors(vec![CallError::Malformed("invalid JSON".to_string())]),
+                ordinary(),
+                false,
+            ),
+            ("step limit", Script::new(step_bodies), ordinary(), false),
+            (
+                "context guard",
+                Script::new(Vec::new()),
+                guard_messages,
+                false,
+            ),
+            (
+                "complete",
+                Script::new(vec![reply(None, &[("task_complete", "{}".to_string())])]),
+                ordinary(),
+                false,
+            ),
+            (
+                "turn end",
+                Script::new(vec![reply(Some("done"), &[])]),
+                ordinary(),
+                false,
+            ),
+        ];
+
+        for (label, script, mut messages, expected) in cases {
+            let settings = config(script.clone());
+            let attempt = run_agent_loop_attempt_in(
+                &mut messages,
+                &settings,
+                Phase::Code,
+                Source::None,
+                InvocationContext::default(),
+                None,
+            );
+            assert_eq!(
+                attempt.permanent_failure, expected,
+                "{label}: permanent_failure must be {expected}"
+            );
+        }
+    }
+
     /// One assistant tool call for the activity-trail tests.
     fn activity_call(id: &str, name: &str, arguments: &str) -> ToolCall {
         ToolCall {
@@ -9973,6 +11867,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }
     }
 
@@ -9988,6 +11883,7 @@ mod tests {
             extra: serde_json::Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }
     }
 
@@ -10131,6 +12027,7 @@ mod tests {
         let script = Script::new(vec![
             reply(None, &[("execute_script", arguments)]),
             reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = vec![Message::system("sys"), Message::user("work")];
@@ -10147,6 +12044,7 @@ mod tests {
         let script = Script::new(vec![
             reply(None, &[("execute_script", arguments)]),
             reply(Some("finished"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let session = crate::loops::code::Session::new(&settings, "scope");
@@ -10549,7 +12447,7 @@ mod tests {
 
         let script = Script::new(vec![reply(Some(HANDOVER_REPLY), &[])]);
         let guarded_config = config(script.clone());
-        let mut messages = history_with_oversized_retained_tail();
+        let mut messages = oversized_pinned_prefix_history();
         let guarded = run_agent_loop_attempt_in(
             &mut messages,
             &guarded_config,
@@ -11083,7 +12981,7 @@ mod tests {
                     ),
                 ],
             ),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
@@ -11161,7 +13059,7 @@ mod tests {
                     ("no_such_tool", "{}".to_string()),
                 ],
             ),
-            reply(Some("done"), &[]),
+            reply(None, &[]),
         ]);
         let settings = config(script.clone());
         let mut messages = vec![Message::system("sys"), Message::user("work the ticket")];
@@ -11234,7 +13132,7 @@ mod tests {
                 ),
             ],
         ));
-        bodies.push(reply(Some("done"), &[]));
+        bodies.push(reply(None, &[]));
         let script = Script::new(bodies);
         let settings = config(script.clone());
         let mut messages = plan_transcript();
@@ -11516,7 +13414,7 @@ mod tests {
             let mut narration = None;
             let mut telemetry = LoopTelemetry::default();
             let clock = FixedClock::new(times);
-            let stop = run_agent_loop_capturing(
+            let (stop, _failure) = run_agent_loop_capturing(
                 &mut messages,
                 &config,
                 Phase::Code,
@@ -11526,6 +13424,7 @@ mod tests {
                 &mut narration,
                 &mut telemetry,
                 &clock,
+                PlanTurnMode::Standard,
             );
             assert!(matches!(stop, Stop::TurnEnd));
             telemetry.elapsed_ms
@@ -11549,5 +13448,1189 @@ mod tests {
             u64::MAX,
             "a duration beyond the u64 millisecond range saturates instead of wrapping"
         );
+    }
+
+    fn responses_call(call_id: &str, name: &str, arguments: String, text: Option<&str>) -> String {
+        let mut output = Vec::new();
+        if let Some(narration) = text {
+            output.push(serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": narration }],
+            }));
+        }
+        output.push(serde_json::json!({
+            "type": "function_call",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+        }));
+        serde_json::json!({ "output": output }).to_string()
+    }
+
+    fn responses_commentary(text: &str) -> String {
+        serde_json::json!({
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "phase": "commentary",
+                "content": [{ "type": "output_text", "text": text }],
+            }]
+        })
+        .to_string()
+    }
+
+    /// Regression for the plan interview reconnaissance bug: when the plan
+    /// agent runs read-only inspection and then emits a tool-free status line
+    /// ("Recon complete...") without asking a question or calling
+    /// `finish_plan`, the loop appends a continuation prompt in the same
+    /// transcript instead of silently dropping back to `plan>>`.
+    #[test]
+    fn when_planning_given_post_reconnaissance_status_narration_then_continues_until_handoff() {
+        let script = Script::new(vec![
+            responses_call(
+                "call-recon-1",
+                "execute_script",
+                serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                Some("Checking TODO and proposal state."),
+            ),
+            responses_text(
+                "Recon complete — the proposal's design is consistent with the live code.",
+            ),
+            responses_call("call-finish", "finish_plan", finish_plan_arguments(), None),
+        ]);
+        let config = hybrid_config(script.clone());
+        let mut messages = plan_transcript();
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Plan,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(
+            matches!(attempt.stop, Stop::Handoff(ref plan) if plan.goal == "Typed plan handoff")
+        );
+        assert_eq!(script.requests(), 3);
+        assert_eq!(attempt.telemetry.truncation_recoveries, 0);
+        assert_eq!(attempt.telemetry.plan_turns_suspended_for_user_answers, 0);
+
+        let sent = script.sent();
+        let third_input = sent[2]["input"]
+            .as_array()
+            .expect("responses request carries input array");
+        let last_item = third_input.last().expect("continuation prompt is last");
+        assert_eq!(last_item["role"], serde_json::json!("user"));
+        assert!(
+            last_item["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("finish_plan")),
+            "continuation prompt must name finish_plan: {last_item}"
+        );
+    }
+
+    /// Boundary: when the plan agent runs read-only reconnaissance and then
+    /// asks the user a real blocking question, the turn suspends immediately
+    /// without appending a continuation prompt.
+    #[test]
+    fn when_planning_given_post_reconnaissance_question_then_suspends_for_user_answer() {
+        let script = Script::new(vec![
+            responses_call(
+                "call-recon-q",
+                "execute_script",
+                serde_json::json!({ "code": "return 42;" }).to_string(),
+                Some("Inspecting current routing."),
+            ),
+            responses_text("### Q1 - Which route should own diagnostics?\n\nA) Mid\nB) Giga"),
+        ]);
+        let config = hybrid_config(script.clone());
+        let mut messages = plan_transcript();
+        let attempt = run_agent_loop_attempt_in(
+            &mut messages,
+            &config,
+            Phase::Plan,
+            Source::None,
+            InvocationContext::default(),
+            None,
+        );
+
+        assert!(matches!(attempt.stop, Stop::TurnEnd));
+        assert_eq!(script.requests(), 2);
+        assert_eq!(attempt.telemetry.plan_turns_suspended_for_user_answers, 1);
+    }
+
+    /// In clarification mode, commentary-only prose continues with an
+    /// instruction to ask the clarifying question explicitly and wait, with no
+    /// finish_plan direction.
+    #[test]
+    fn when_commentary_turn_given_clarification_mode_then_continuation_asks_explicitly_and_waits() {
+        let script = Script::new(vec![
+            responses_call(
+                "call-clarify-recon",
+                "execute_script",
+                serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                None,
+            ),
+            responses_text("Recon complete — I have enough context to ask."),
+            responses_text("### Q1 - Which option?\n\nA) One\nB) Two"),
+        ]);
+        let config = hybrid_config(script.clone());
+        let mut messages = plan_transcript();
+
+        let stop = run_agent_loop_clarification_in(
+            &mut messages,
+            &config,
+            Phase::Plan,
+            Source::None,
+            InvocationContext::default(),
+        );
+
+        assert!(matches!(stop, Stop::TurnEnd));
+        assert_eq!(script.requests(), 3);
+        let sent = script.sent();
+        let third_input = sent[2]["input"]
+            .as_array()
+            .expect("the third request carries an input array");
+        let last_item = third_input.last().expect("the continuation prompt is last");
+        assert_eq!(last_item["role"], serde_json::json!("user"));
+        let continuation = last_item["content"]
+            .as_str()
+            .expect("the continuation prompt carries text");
+        assert_eq!(
+            continuation,
+            "The assistant reply above ended with status commentary without asking the user your clarifying question. Do not reply with status commentary alone: ask the user your clarifying question explicitly, with concrete options and a recommendation, and wait for the user's answer."
+        );
+        assert!(!continuation.contains("finish_plan"));
+    }
+
+    /// Standard mode keeps the exact existing continuation wording and lets a
+    /// premature finish_plan hand off as before.
+    #[test]
+    fn when_commentary_turn_given_standard_mode_then_continuation_wording_is_unchanged() {
+        let script = Script::new(vec![
+            responses_call(
+                "call-standard-recon",
+                "execute_script",
+                serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                None,
+            ),
+            responses_text("Recon complete — the design is consistent."),
+            responses_call(
+                "call-standard-finish",
+                "finish_plan",
+                finish_plan_arguments(),
+                None,
+            ),
+        ]);
+        let config = hybrid_config(script.clone());
+        let mut messages = plan_transcript();
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Plan, Source::None);
+
+        assert!(
+            matches!(stop, Stop::Handoff(ref plan) if plan.goal == "Typed plan handoff"),
+            "a standard plan handoff still ends the turn"
+        );
+        assert_eq!(script.requests(), 3);
+        let sent = script.sent();
+        let third_input = sent[2]["input"]
+            .as_array()
+            .expect("the third request carries an input array");
+        let last_item = third_input.last().expect("the continuation prompt is last");
+        assert_eq!(last_item["role"], serde_json::json!("user"));
+        assert_eq!(
+            last_item["content"],
+            serde_json::json!(
+                "The assistant reply above ended with status commentary without calling `finish_plan` or asking the user a question. Do not reply with status commentary alone: if no blocking decision remains, call `finish_plan` now with the complete plan; otherwise ask the user your blocking question explicitly and wait."
+            )
+        );
+    }
+
+    /// Explicit wire `"phase": "commentary"` recovers even on the first step
+    /// across control-tool phases, while consecutive commentary-only replies
+    /// stop after at most two continuation prompts.
+    #[test]
+    fn when_running_control_phase_given_explicit_commentary_turns_then_recovers_up_to_two_prompts()
+    {
+        let plan = coverage_plan();
+        let spec_script = Script::new(vec![
+            responses_commentary("Synthesizing specification from the agreed plan."),
+            responses_call("call-spec", "finish_spec", spec_call(true), None),
+        ]);
+        let spec_config = hybrid_config(spec_script.clone());
+        let mut spec_messages = vec![Message::system("sys"), Message::user("specify")];
+        let spec_stop = run_agent_loop(
+            &mut spec_messages,
+            &spec_config,
+            Phase::Spec,
+            Source::Plan(&plan),
+        );
+        assert!(matches!(spec_stop, Stop::Spec(_)));
+        assert_eq!(spec_script.requests(), 2);
+
+        let exhausted_script = Script::new(vec![
+            responses_commentary("Still thinking step 1."),
+            responses_commentary("Still thinking step 2."),
+            responses_commentary("Still thinking step 3."),
+        ]);
+        let exhausted_config = hybrid_config(exhausted_script.clone());
+        let mut exhausted_messages = plan_transcript();
+        let exhausted_stop = run_agent_loop(
+            &mut exhausted_messages,
+            &exhausted_config,
+            Phase::Plan,
+            Source::None,
+        );
+        assert!(matches!(exhausted_stop, Stop::TurnEnd));
+        assert_eq!(exhausted_script.requests(), 3);
+    }
+
+    /// Regression: in Giga and Hybrid modes `Phase::Diagnose` runs on the
+    /// Responses provider, where an explicit `"phase": "commentary"` output
+    /// item must nudge continuation instead of panicking, while an ordinary
+    /// post-tool Markdown diagnosis still ends the turn immediately.
+    #[test]
+    fn when_running_diagnose_phase_given_explicit_commentary_or_final_answer_then_recovers_commentary_and_stops_on_answer()
+     {
+        let script = Script::new(vec![
+            responses_commentary("Inspecting the corpus records."),
+            responses_call(
+                "call-diag",
+                "execute_script",
+                serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                None,
+            ),
+            responses_text("# Diagnosis\n\nCorpus is healthy."),
+        ]);
+        let config = hybrid_config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("diagnose")];
+        let stop = run_agent_loop(&mut messages, &config, Phase::Diagnose, Source::None);
+        assert!(matches!(stop, Stop::TurnEnd));
+        assert_eq!(script.requests(), 3);
+
+        let exhausted = Script::new(vec![
+            responses_commentary("Commentary 1."),
+            responses_commentary("Commentary 2."),
+            responses_commentary("Commentary 3."),
+        ]);
+        let exhausted_config = hybrid_config(exhausted.clone());
+        let mut exhausted_messages = vec![Message::system("sys"), Message::user("diagnose")];
+        let exhausted_stop = run_agent_loop(
+            &mut exhausted_messages,
+            &exhausted_config,
+            Phase::Diagnose,
+            Source::None,
+        );
+        assert!(matches!(exhausted_stop, Stop::TurnEnd));
+        assert_eq!(exhausted.requests(), 3);
+    }
+
+    /// The Code continuation prompt, spelled out literally so the tests pin
+    /// the exact wording the model receives after post-tool status prose.
+    const CODE_CONTINUATION_PROMPT: &str = "The assistant reply above ended with status commentary without calling a tool. Do not reply with status commentary alone: continue working with `bash` or `execute_script`, or call `task_complete` once the verification gate exits 0.";
+
+    /// The chat-completions script for a Code pass that performs one real
+    /// `execute_script` dispatch, emits tool-free status prose, then finishes
+    /// with `task_complete` in the same transcript.
+    fn code_status_recovery_script(status: &str) -> Arc<Script> {
+        Script::new(vec![
+            reply(
+                None,
+                &[(
+                    "execute_script",
+                    serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                )],
+            ),
+            reply(Some(status), &[]),
+            reply(None, &[("task_complete", "{}".to_string())]),
+        ])
+    }
+
+    /// Every transcript position of a Code continuation prompt appended after
+    /// a post-tool status reply.
+    fn code_continuation_indices(messages: &[Message]) -> Vec<usize> {
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                message.role == Role::User
+                    && message.content.as_deref() == Some(CODE_CONTINUATION_PROMPT)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The transcript position of the one Code continuation prompt appended
+    /// after a post-tool status reply.
+    fn code_continuation_index(messages: &[Message]) -> usize {
+        let indices = code_continuation_indices(messages);
+        assert_eq!(
+            indices.len(),
+            1,
+            "exactly one Code continuation prompt is appended"
+        );
+        indices[0]
+    }
+
+    /// The transcript position of the assistant message carrying `task_complete`.
+    fn task_complete_index(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant
+                    && message.tool_calls.as_ref().is_some_and(|calls| {
+                        calls
+                            .iter()
+                            .any(|call| call.function.name == "task_complete")
+                    })
+            })
+            .expect("the completion call stays in the transcript")
+    }
+
+    /// Core entry-point behavior: after a real `execute_script` dispatch in
+    /// Code, ordinary non-commentary status prose is recovered in the same
+    /// transcript with the Code continuation prompt, and the following
+    /// `task_complete` resolves the pass.
+    #[test]
+    fn when_running_code_phase_given_post_tool_status_prose_then_continues_and_completes_in_same_transcript()
+     {
+        let status = "The verification gate is still running; I will read its output next.";
+        let script = code_status_recovery_script(status);
+        let config = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        assert_eq!(
+            script.requests(),
+            3,
+            "the recovered pass takes exactly three requests"
+        );
+
+        let status_index = messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant && message.content.as_deref() == Some(status)
+            })
+            .expect("the status reply stays in the transcript");
+        let continuation_index = code_continuation_index(&messages);
+        let completion_index = task_complete_index(&messages);
+        assert!(
+            status_index < continuation_index,
+            "the continuation prompt follows the status reply"
+        );
+        assert!(
+            continuation_index < completion_index,
+            "the completion follows the continuation prompt"
+        );
+
+        let script_result = messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("the execute_script result stays in the transcript");
+        assert_eq!(script_result.tool_call_id.as_deref(), Some("call-0"));
+        assert_eq!(script_result.content.as_deref(), Some("2"));
+    }
+
+    /// Minimum valid boundary: one post-tool status reply earns exactly one
+    /// continuation prompt -- not zero, and not a second one before the
+    /// completion.
+    #[test]
+    fn when_running_code_phase_given_single_post_tool_status_reply_then_appends_exactly_one_continuation_prompt()
+     {
+        let status = "Recon complete; the next step is the gate.";
+        let script = code_status_recovery_script(status);
+        let config = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        assert_eq!(script.requests(), 3);
+        let user_messages: Vec<&str> = messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .filter_map(|message| message.content.as_deref())
+            .collect();
+        assert_eq!(user_messages, vec!["do the work", CODE_CONTINUATION_PROMPT]);
+        assert_eq!(code_continuation_index(&messages), 5);
+    }
+
+    /// Contract: the same post-tool status prose driven through the code
+    /// session entry point resolves as `Complete` instead of `TurnEnd`, in
+    /// one transcript with no retry and no handover seed.
+    #[test]
+    fn when_running_ticket_given_post_tool_status_prose_then_resolves_as_complete() {
+        use crate::loops::code::{Outcome, Session};
+
+        let status = "Verification passed; I will finish the ticket next.";
+        let script = code_status_recovery_script(status);
+        let config = config(script.clone());
+        let session = Session::new(&config, "scope");
+
+        let outcome = session.run_ticket("do the work");
+
+        assert_eq!(outcome, Outcome::Complete);
+        assert_eq!(
+            script.requests(),
+            3,
+            "one transcript takes three requests: no retry"
+        );
+        let final_request = &script.sent()[2];
+        let user_messages: Vec<&str> = final_request["messages"]
+            .as_array()
+            .expect("the chat-completions request carries messages")
+            .iter()
+            .filter(|message| message["role"] == serde_json::json!("user"))
+            .filter_map(|message| message["content"].as_str())
+            .collect();
+        assert_eq!(
+            user_messages.len(),
+            2,
+            "the transcript holds the ticket kickoff and the one continuation: no handover"
+        );
+        assert_eq!(user_messages[1], CODE_CONTINUATION_PROMPT);
+    }
+
+    // -----------------------------------------------------------------------
+    // Post-tool status prose on the responses wire
+    //
+    // Code runs on the chat-completions wire in hybrid mode but on the
+    // responses wire in giga mode. The same caller intent -- an ordinary
+    // status reply after a real dispatch, and wire commentary even before one
+    // -- must recover in the same transcript on either wire, with the same
+    // Code continuation prompt.
+    // -----------------------------------------------------------------------
+
+    /// The scripted configuration that sends Code through the giga responses
+    /// wire: the hybrid blocks with the mode that routes every ordinary phase
+    /// to giga.
+    fn responses_wire_config(script: Arc<Script>) -> Config {
+        hybrid_config(script).with_mode(crate::llm::Mode::Giga)
+    }
+
+    /// The responses-wire script for a Code pass that performs one real
+    /// `execute_script` dispatch, emits tool-free status prose as an ordinary
+    /// (non-commentary) message, then finishes with `task_complete`.
+    fn responses_code_status_recovery_script(status: &str) -> Arc<Script> {
+        Script::new(vec![
+            responses_call(
+                "call-script-1",
+                "execute_script",
+                serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                None,
+            ),
+            responses_text(status),
+            responses_call("call-complete", "task_complete", "{}".to_string(), None),
+        ])
+    }
+
+    /// Core entry-point behavior: after a real `execute_script` dispatch in
+    /// Code on the responses wire, ordinary status prose with no commentary
+    /// phase metadata is recovered in the same transcript with the Code
+    /// continuation prompt, and the following `task_complete` resolves the
+    /// pass.
+    #[test]
+    fn when_running_code_phase_given_post_tool_status_prose_on_responses_wire_then_continues_and_completes()
+     {
+        let status = "The verification gate is still running; I will read its output next.";
+        let script = responses_code_status_recovery_script(status);
+        let config = responses_wire_config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        assert_eq!(
+            script.requests(),
+            3,
+            "the recovered pass takes exactly three requests"
+        );
+        assert_eq!(
+            script.urls(),
+            vec![
+                "http://script.test/v1/responses".to_string(),
+                "http://script.test/v1/responses".to_string(),
+                "http://script.test/v1/responses".to_string(),
+            ],
+            "every request of the pass speaks the responses wire"
+        );
+
+        let status_index = messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant
+                    && message.content.as_deref() == Some(status)
+                    && !message.commentary
+            })
+            .expect("the ordinary status reply stays in the transcript");
+        let continuation_index = code_continuation_index(&messages);
+        let completion_index = task_complete_index(&messages);
+        assert!(
+            status_index < continuation_index,
+            "the continuation prompt follows the status reply"
+        );
+        assert!(
+            continuation_index < completion_index,
+            "the completion follows the continuation prompt"
+        );
+
+        let script_result = messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("the execute_script result stays in the transcript");
+        assert_eq!(script_result.tool_call_id.as_deref(), Some("call-script-1"));
+        assert_eq!(script_result.content.as_deref(), Some("2"));
+    }
+
+    /// Minimum valid boundary and wire-commentary regression: an explicit
+    /// commentary reply on the responses wire earns one Code continuation
+    /// prompt even before any tool call in the invocation.
+    #[test]
+    fn when_running_code_phase_given_wire_commentary_before_any_tool_call_then_still_recovers() {
+        let script = Script::new(vec![
+            responses_commentary("Reviewing the failing gate output."),
+            responses_call("call-complete", "task_complete", "{}".to_string(), None),
+        ]);
+        let config = responses_wire_config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        assert_eq!(
+            script.requests(),
+            2,
+            "the commentary earns exactly one continuation"
+        );
+        assert_eq!(
+            code_continuation_index(&messages),
+            3,
+            "the prompt follows the commentary reply"
+        );
+
+        let sent = script.sent();
+        let second_input = sent[1]["input"]
+            .as_array()
+            .expect("responses request carries input array");
+        let last_item = second_input.last().expect("continuation prompt is last");
+        assert_eq!(last_item["role"], serde_json::json!("user"));
+        assert_eq!(
+            last_item["content"],
+            serde_json::json!(CODE_CONTINUATION_PROMPT)
+        );
+    }
+
+    /// Contract: on the responses wire the completion request is offered the
+    /// Code continuation prompt as its last input item, right after the tool
+    /// result of the dispatch that preceded the status prose.
+    #[test]
+    fn when_running_code_phase_given_responses_status_prose_then_last_input_before_completion_is_continuation_prompt()
+     {
+        let status = "Recon complete; running the verification gate next.";
+        let script = responses_code_status_recovery_script(status);
+        let config = responses_wire_config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        let sent = script.sent();
+        assert_eq!(sent.len(), 3, "one request per turn of the transcript");
+        let third_input = sent[2]["input"]
+            .as_array()
+            .expect("responses request carries input array");
+        let last_item = third_input.last().expect("continuation prompt is last");
+        assert_eq!(last_item["role"], serde_json::json!("user"));
+        assert_eq!(
+            last_item["content"],
+            serde_json::json!(CODE_CONTINUATION_PROMPT)
+        );
+        assert!(
+            third_input.iter().any(|item| {
+                item["type"] == serde_json::json!("function_call_output")
+                    && item["call_id"] == serde_json::json!("call-script-1")
+            }),
+            "the completion request still carries the dispatch result: {third_input:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Bounded Code recovery and immediate ends
+    //
+    // Recovery in Code is deliberately finite: a status reply after real work
+    // earns a continuation, but only two in a row before the turn ends, and an
+    // intervening tool-call turn starts the streak over. Pre-work prose and an
+    // empty reply always end immediately, and Summary/Diagnose keep the
+    // endings they had before Code joined the recovery predicate.
+    // -----------------------------------------------------------------------
+
+    /// Upper boundary: after one real dispatch, three consecutive tool-free
+    /// status replies earn exactly two continuation prompts; the third status
+    /// reply ends the turn on the fourth request.
+    #[test]
+    fn when_running_code_phase_given_three_consecutive_status_replies_then_stops_after_two_continuations()
+     {
+        let statuses = [
+            "First status: the gate is still running.",
+            "Second status: I will read the gate output next.",
+            "Third status: still waiting on the gate.",
+        ];
+        let script = Script::new(vec![
+            reply(
+                None,
+                &[(
+                    "execute_script",
+                    serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                )],
+            ),
+            reply(Some(statuses[0]), &[]),
+            reply(Some(statuses[1]), &[]),
+            reply(Some(statuses[2]), &[]),
+        ]);
+        let config = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::TurnEnd));
+        assert_eq!(
+            script.requests(),
+            4,
+            "one dispatch plus three status replies take exactly four requests"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .filter_map(|message| message.content.as_deref())
+                .collect::<Vec<_>>(),
+            vec![
+                "do the work",
+                CODE_CONTINUATION_PROMPT,
+                CODE_CONTINUATION_PROMPT
+            ],
+            "only the first two status replies receive a continuation prompt"
+        );
+
+        let prompts = code_continuation_indices(&messages);
+        assert_eq!(prompts.len(), 2);
+        let status_indices: Vec<usize> = statuses
+            .iter()
+            .map(|status| {
+                messages
+                    .iter()
+                    .position(|message| {
+                        message.role == Role::Assistant
+                            && message.content.as_deref() == Some(*status)
+                    })
+                    .unwrap_or_else(|| panic!("status reply {status:?} stays in the transcript"))
+            })
+            .collect();
+        assert!(status_indices[0] < prompts[0]);
+        assert!(prompts[0] < status_indices[1]);
+        assert!(status_indices[1] < prompts[1]);
+        assert!(
+            prompts[1] < status_indices[2],
+            "the third status reply follows the second and final continuation prompt"
+        );
+    }
+
+    /// Upper boundary with reset: an intervening tool-call turn clears the
+    /// continuation streak, so the second status reply earns its own prompt and
+    /// the following `task_complete` resolves the pass in five requests.
+    #[test]
+    fn when_running_code_phase_given_tool_call_between_status_replies_then_resets_continuation_streak()
+     {
+        let first_status = "First status: initial recon is done.";
+        let second_status = "Second status: the next check is queued.";
+        let script = Script::new(vec![
+            reply_numbered(
+                0,
+                None,
+                &[(
+                    "execute_script",
+                    serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                )],
+            ),
+            reply(Some(first_status), &[]),
+            reply_numbered(
+                10,
+                None,
+                &[(
+                    "execute_script",
+                    serde_json::json!({ "code": "return 2 + 2;" }).to_string(),
+                )],
+            ),
+            reply(Some(second_status), &[]),
+            reply_numbered(20, None, &[("task_complete", "{}".to_string())]),
+        ]);
+        let config = config(script.clone());
+        let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+        let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+        assert!(matches!(stop, Stop::Complete));
+        assert_eq!(
+            script.requests(),
+            5,
+            "two dispatches, two status replies and one completion take five requests"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == Role::Tool)
+                .filter_map(|message| message.content.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["2", "4"],
+            "both dispatches deliver their literal results"
+        );
+
+        let prompts = code_continuation_indices(&messages);
+        assert_eq!(
+            prompts.len(),
+            2,
+            "the second status reply receives its own continuation after the tool-call reset"
+        );
+        let first_status_index = messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant && message.content.as_deref() == Some(first_status)
+            })
+            .expect("the first status reply stays in the transcript");
+        let second_dispatch_index = messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant
+                    && message
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| calls.iter().any(|call| call.id == "call-10"))
+            })
+            .expect("the second dispatch stays in the transcript");
+        let second_status_index = messages
+            .iter()
+            .position(|message| {
+                message.role == Role::Assistant && message.content.as_deref() == Some(second_status)
+            })
+            .expect("the second status reply stays in the transcript");
+        assert!(first_status_index < prompts[0]);
+        assert!(prompts[0] < second_dispatch_index);
+        assert!(second_dispatch_index < second_status_index);
+        assert!(
+            second_status_index < prompts[1],
+            "the second status reply earns a fresh continuation after the intervening dispatch"
+        );
+    }
+
+    /// Empty/zero and minimum-valid boundaries: a first-step ordinary reply
+    /// before any work, and an empty (absent or whitespace-only) reply after one
+    /// dispatch, all end immediately without appending a continuation prompt.
+    #[test]
+    fn when_running_code_phase_given_tool_free_reply_without_prior_work_or_with_empty_text_then_ends_immediately()
+     {
+        let cases: Vec<(&str, Vec<String>, usize)> = vec![
+            (
+                "first-step ordinary text before any tool call",
+                vec![reply(Some("No work is needed yet."), &[])],
+                1,
+            ),
+            (
+                "absent content after one dispatch",
+                vec![
+                    reply(
+                        None,
+                        &[(
+                            "execute_script",
+                            serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                        )],
+                    ),
+                    reply(None, &[]),
+                ],
+                2,
+            ),
+            (
+                "whitespace-only content after one dispatch",
+                vec![
+                    reply(
+                        None,
+                        &[(
+                            "execute_script",
+                            serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                        )],
+                    ),
+                    reply(Some("  \n\t "), &[]),
+                ],
+                2,
+            ),
+        ];
+
+        for (case, bodies, expected_requests) in cases {
+            let script = Script::new(bodies);
+            let config = config(script.clone());
+            let mut messages = vec![Message::system("sys"), Message::user("do the work")];
+
+            let stop = run_agent_loop(&mut messages, &config, Phase::Code, Source::None);
+
+            assert!(matches!(stop, Stop::TurnEnd), "{case} must end the turn");
+            assert_eq!(
+                script.requests(),
+                expected_requests,
+                "{case} must take exactly {expected_requests} request(s)"
+            );
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message.role == Role::User)
+                    .filter_map(|message| message.content.as_deref())
+                    .collect::<Vec<_>>(),
+                vec!["do the work"],
+                "{case} must not append a continuation prompt"
+            );
+        }
+    }
+
+    /// Regression: Summary still returns the reply text as `Stop::Summary`,
+    /// and an ordinary post-tool Diagnose answer still ends as `Stop::TurnEnd`
+    /// without a continuation prompt.
+    #[test]
+    fn when_running_summary_or_diagnose_given_ordinary_text_then_keeps_existing_ending() {
+        const SUMMARY_TEXT: &str =
+            "feat(code): bound the recovery streak\n\nThe recovery is bounded.\n";
+        const DIAGNOSIS_TEXT: &str = "# Diagnosis\n\nCorpus is healthy.";
+
+        struct Case {
+            name: &'static str,
+            phase: Phase,
+            bodies: Vec<String>,
+            start: Vec<Message>,
+            expected_requests: usize,
+            expected_summary: Option<&'static str>,
+            first_user: &'static str,
+        }
+
+        let cases = vec![
+            Case {
+                name: "Summary ordinary text",
+                phase: Phase::Summary,
+                bodies: vec![native_text(SUMMARY_TEXT)],
+                start: summary_transcript(),
+                expected_requests: 1,
+                expected_summary: Some(SUMMARY_TEXT),
+                first_user: "summarise the run",
+            },
+            Case {
+                name: "Diagnose ordinary post-tool Markdown",
+                phase: Phase::Diagnose,
+                bodies: vec![
+                    responses_call(
+                        "call-diag",
+                        "execute_script",
+                        serde_json::json!({ "code": "return 1 + 1;" }).to_string(),
+                        None,
+                    ),
+                    responses_text(DIAGNOSIS_TEXT),
+                ],
+                start: vec![Message::system("sys"), Message::user("diagnose")],
+                expected_requests: 2,
+                expected_summary: None,
+                first_user: "diagnose",
+            },
+        ];
+
+        for case in cases {
+            let script = Script::new(case.bodies);
+            let config = if case.phase == Phase::Summary {
+                config(script.clone())
+            } else {
+                hybrid_config(script.clone())
+            };
+            let mut messages = case.start;
+
+            let stop = run_agent_loop(&mut messages, &config, case.phase, Source::None);
+
+            match case.expected_summary {
+                Some(expected) => match stop {
+                    Stop::Summary(Some(text)) => assert_eq!(
+                        text, expected,
+                        "{} must return the ordinary reply text unchanged",
+                        case.name
+                    ),
+                    Stop::Summary(None) => {
+                        panic!("{} must carry the reply text", case.name)
+                    }
+                    _ => panic!("{} must still stop as Summary", case.name),
+                },
+                None => assert!(
+                    matches!(stop, Stop::TurnEnd),
+                    "{} must still end the turn",
+                    case.name
+                ),
+            }
+            assert_eq!(
+                script.requests(),
+                case.expected_requests,
+                "{} must take exactly {} request(s)",
+                case.name,
+                case.expected_requests
+            );
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message.role == Role::User)
+                    .filter_map(|message| message.content.as_deref())
+                    .collect::<Vec<_>>(),
+                vec![case.first_user],
+                "{} must not append a continuation prompt",
+                case.name
+            );
+            if case.expected_summary.is_none() {
+                assert!(
+                    messages.iter().any(|message| {
+                        message.role == Role::Assistant
+                            && message.content.as_deref() == Some(DIAGNOSIS_TEXT)
+                    }),
+                    "{} must keep the ordinary diagnosis in the transcript",
+                    case.name
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Decision handles through the loop
+    //
+    // One loop invocation resolves the optional Jeff handle once and hands a
+    // clone to each dispatch, so a script can ask for decisions exactly where
+    // the configuration allows it -- and never in Summary.
+    // -----------------------------------------------------------------------
+
+    /// The decision-presence probe: `function` when the dispatch granted the
+    /// script a decision handle, `undefined` when it did not. It only inspects
+    /// the binding; it never calls it.
+    const DECIDE_PRESENCE_PROBE: &str = "return typeof tools.decide;";
+
+    /// One `execute_script` call carrying `code`.
+    fn script_call(code: &str) -> (&'static str, String) {
+        (
+            "execute_script",
+            serde_json::json!({ "code": code }).to_string(),
+        )
+    }
+
+    /// The reply shape the phase's provider decodes: the summary pass speaks the
+    /// native Messages wire, every other pass the chat-completions wire.
+    fn probe_reply(phase: Phase, content: Option<&str>, calls: &[(&str, String)]) -> String {
+        if phase == Phase::Summary {
+            native_reply(content, calls)
+        } else {
+            reply(content, calls)
+        }
+    }
+
+    /// The tool-call id a scripted reply gives its `index`-th call in `phase`:
+    /// the native Messages wire names them `toolu_<n>`, the chat-completions
+    /// wire `call-<n>`.
+    fn probe_call_id(phase: Phase, index: usize) -> String {
+        if phase == Phase::Summary {
+            format!("toolu_{index}")
+        } else {
+            format!("call-{index}")
+        }
+    }
+
+    /// A scripted configuration with the optional Jeff block attached or left
+    /// out, both routed through the one scripted transport.
+    fn jeff_config(script: Arc<Script>, configured: bool) -> Config {
+        let configuration = config(script);
+        if configured {
+            configuration.with_jeff(
+                "http://script.test/v1/decisions",
+                "jeff-model",
+                Some("jeff-key".to_string()),
+            )
+        } else {
+            configuration
+        }
+    }
+
+    /// One scripted turn: its optional narration and its `(name, arguments)`
+    /// tool calls.
+    type ProbeTurn<'a> = (Option<&'a str>, Vec<(&'static str, String)>);
+
+    /// Run one loop invocation over the given tool-call turns and then a
+    /// tool-free turn that ends the pass, returning the transcript and the
+    /// script it drove.
+    fn run_probe_loop(
+        phase: Phase,
+        jeff: bool,
+        turns: &[ProbeTurn<'_>],
+    ) -> (Vec<Message>, Arc<Script>) {
+        let mut replies: Vec<String> = turns
+            .iter()
+            .map(|(content, calls)| probe_reply(phase, *content, calls))
+            .collect();
+        // Summary's provider rejects a reply without usable content, and every
+        // other phase ends the pass on a tool-free reply that says nothing:
+        // text there would be premature commentary and cost another turn.
+        let closing = if phase == Phase::Summary {
+            Some("the pass is finished")
+        } else {
+            None
+        };
+        replies.push(probe_reply(phase, closing, &[]));
+        let script = Script::new(replies);
+        let configuration = jeff_config(script.clone(), jeff);
+        let mut messages = plan_transcript();
+
+        let stop = run_agent_loop(&mut messages, &configuration, phase, Source::None);
+
+        assert!(
+            matches!(stop, Stop::TurnEnd | Stop::Summary(_)),
+            "phase {phase:?} must end on its tool-free turn"
+        );
+        (messages, script)
+    }
+
+    /// Core entry-point behavior: every non-summary phase a configured Jeff
+    /// handle reaches -- Tickets included -- exposes `tools.decide` inside
+    /// `execute_script`.
+    #[test]
+    fn when_loop_runs_script_probe_given_jeff_configured_in_non_summary_phase_then_decide_is_a_function()
+     {
+        for phase in [
+            Phase::Plan,
+            Phase::Spec,
+            Phase::Tickets,
+            Phase::Triage,
+            Phase::Code,
+            Phase::Review,
+            Phase::Diagnose,
+        ] {
+            let (messages, script) = run_probe_loop(
+                phase,
+                true,
+                &[(None, vec![script_call(DECIDE_PRESENCE_PROBE)])],
+            );
+
+            assert_eq!(
+                script.requests(),
+                2,
+                "phase {phase:?} sends the probe turn and one tool-free turn"
+            );
+            assert_eq!(
+                tool_result_for(&messages, &probe_call_id(phase, 0))
+                    .expect("the probe dispatch must deliver a result"),
+                "function",
+                "phase {phase:?} must expose tools.decide"
+            );
+        }
+    }
+
+    /// Edge-case table: across all eight phases and both configurations, only a
+    /// configured non-summary phase grants the script a handle. Summary stays
+    /// closed even with Jeff configured, and every unconfigured row is absent.
+    #[test]
+    fn when_loop_runs_script_probe_given_phase_and_configuration_table_then_presence_matches_rules()
+    {
+        for phase in [
+            Phase::Plan,
+            Phase::Spec,
+            Phase::Tickets,
+            Phase::Triage,
+            Phase::Code,
+            Phase::Review,
+            Phase::Summary,
+            Phase::Diagnose,
+        ] {
+            for jeff in [true, false] {
+                let (messages, _) = run_probe_loop(
+                    phase,
+                    jeff,
+                    &[(None, vec![script_call(DECIDE_PRESENCE_PROBE)])],
+                );
+                let expected = if jeff && phase != Phase::Summary {
+                    "function"
+                } else {
+                    "undefined"
+                };
+
+                assert_eq!(
+                    tool_result_for(&messages, &probe_call_id(phase, 0))
+                        .expect("the probe dispatch must deliver a result"),
+                    expected,
+                    "phase {phase:?} with jeff configured: {jeff}"
+                );
+            }
+        }
+    }
+
+    /// Regression: an unconfigured loop keeps `tools.decide` out of every
+    /// phase, pinning the behavior the loop had before decisions existed.
+    #[test]
+    fn when_loop_runs_script_probe_given_jeff_not_configured_then_decide_stays_absent_in_every_phase()
+     {
+        for phase in [
+            Phase::Plan,
+            Phase::Spec,
+            Phase::Tickets,
+            Phase::Triage,
+            Phase::Code,
+            Phase::Review,
+            Phase::Summary,
+            Phase::Diagnose,
+        ] {
+            let (messages, script) = run_probe_loop(
+                phase,
+                false,
+                &[(None, vec![script_call(DECIDE_PRESENCE_PROBE)])],
+            );
+
+            assert_eq!(
+                script.requests(),
+                2,
+                "phase {phase:?} sends the probe turn and one tool-free turn"
+            );
+            assert_eq!(
+                tool_result_for(&messages, &probe_call_id(phase, 0))
+                    .expect("the probe dispatch must deliver a result"),
+                "undefined",
+                "phase {phase:?} without Jeff must not expose tools.decide"
+            );
+        }
+    }
+
+    /// Contract: one invocation resolves the handle once and every dispatch in
+    /// it receives a clone, so several scripts in the same turn all see
+    /// `tools.decide` and none of them calls it.
+    #[test]
+    fn when_loop_invocation_runs_given_jeff_configured_then_one_handle_is_cloned_per_dispatch_without_reconstruction()
+     {
+        let calls = vec![
+            script_call(DECIDE_PRESENCE_PROBE),
+            script_call("const handle = tools.decide; return typeof handle;"),
+            script_call("return [typeof tools.decide, typeof tools.read].join(',');"),
+        ];
+        let (messages, script) = run_probe_loop(Phase::Code, true, &[(None, calls)]);
+
+        assert_eq!(
+            script.requests(),
+            2,
+            "the probes inspect the binding only: one probe turn plus the tool-free turn"
+        );
+        for (index, expected) in ["function", "function", "function,function"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                tool_result_for(&messages, &probe_call_id(Phase::Code, index))
+                    .expect("every probe dispatch must deliver a result"),
+                expected,
+                "dispatch {index} in the one invocation"
+            );
+        }
     }
 }

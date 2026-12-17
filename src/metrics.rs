@@ -16,14 +16,20 @@
 
 use crate::api::TokenUsage;
 use crate::config::Config;
+use crate::llm::decisions::{
+    DecisionAnswer, DecisionQuestion, DecisionResponse, MAX_DECIDE_BATCH_ITEMS,
+    MIN_DECIDE_BATCH_ITEMS,
+};
+use crate::loops::plan::DOWNSTREAM_RETRY_MARKER;
 use crate::orchestrator::{AttemptOutcomeTag, QueueRoundMetrics, TicketStatusTag};
 use crate::tools::Phase;
 
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The version of the serialized metrics contract this crate writes.
@@ -259,6 +265,12 @@ pub struct TriageMetrics {
     /// The exact queue-authorization answer, when a report exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_authorized: Option<bool>,
+    /// Whether a ticket-repair attempt ran, when the repair flow ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_attempted: Option<bool>,
+    /// Whether the ticket-repair attempt succeeded, when one ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_succeeded: Option<bool>,
 }
 
 /// One review round's measurements and stable convergence outcome.
@@ -666,6 +678,72 @@ pub fn persist_run_metrics(root: &Path, dir: &Path, metrics: &RunMetrics) -> io:
     Ok(true)
 }
 
+/// The directory a caller with no explicit diagnostic path gets: the .ejaj
+/// corpus beneath the working directory.
+const DEFAULT_CORPUS_DIR: &str = ".ejaj";
+
+/// What one diagnosis was asked to summarize.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnoseTarget {
+    /// A corpus root whose direct children are session directories.
+    Corpus(PathBuf),
+    /// One session directory holding a run's artifacts.
+    Session(PathBuf),
+}
+
+impl DiagnoseTarget {
+    /// The directory this target holds, exactly as it was resolved.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Corpus(path) | Self::Session(path) => path,
+        }
+    }
+}
+
+/// The entry names, in fixed order, that mark a directory as one session.
+///
+/// Presence alone decides, so a marker is recognized whatever kind of entry
+/// carries its name.
+const SESSION_MARKERS: [&str; 10] = [
+    METRICS_FILE_NAME,
+    "plan.md",
+    "spec.md",
+    "ticket-triage.md",
+    "queue-report.md",
+    "review.md",
+    "change-summary.md",
+    "trajectories",
+    "tickets",
+    "tools-output",
+];
+
+/// Whether the directory holds any session marker.
+fn has_session_marker(dir: &Path) -> bool {
+    SESSION_MARKERS
+        .iter()
+        .any(|marker| fs::symlink_metadata(dir.join(marker)).is_ok())
+}
+
+/// Resolve the directory one diagnosis reads.
+///
+/// No path means the working directory's .ejaj corpus, which resolves the same
+/// whether or not an uninitialized repository has created it yet. An explicit
+/// path must be a readable directory -- the read attempt itself is the check,
+/// so a missing path, a regular file and a directory the caller may not list
+/// each return their own error unchanged -- and is then classified by its
+/// session markers.
+pub fn resolve_diagnose_target(path: Option<&Path>) -> io::Result<DiagnoseTarget> {
+    let Some(path) = path else {
+        return Ok(DiagnoseTarget::Corpus(PathBuf::from(DEFAULT_CORPUS_DIR)));
+    };
+    fs::read_dir(path)?;
+    Ok(if has_session_marker(path) {
+        DiagnoseTarget::Session(path.to_path_buf())
+    } else {
+        DiagnoseTarget::Corpus(path.to_path_buf())
+    })
+}
+
 /// Render a deterministic offline Markdown scorecard over the direct child
 /// session directories of one corpus.
 ///
@@ -748,6 +826,1365 @@ fn read_session_metrics(session: &Path) -> SessionMetrics {
         return SessionMetrics::Unusable;
     }
     SessionMetrics::Usable(Box::new(metrics))
+}
+
+/// The handoff files a session may carry, in the digest's fixed order.
+const HANDOFF_ARTIFACTS: [&str; 6] = [
+    "plan.md",
+    "spec.md",
+    "ticket-triage.md",
+    "queue-report.md",
+    "review.md",
+    "change-summary.md",
+];
+
+/// One session digest's accumulated Markdown lines.
+#[derive(Default)]
+struct SessionDigestAccumulator {
+    /// The digest lines, joined with newlines when rendering completes.
+    lines: Vec<String>,
+}
+
+impl SessionDigestAccumulator {
+    /// The fixed digest document with exactly one trailing newline.
+    fn render(mut self, dir: &Path) -> String {
+        self.lines.push("# Session Digest".to_string());
+        push_artifact_inventory(&mut self.lines, dir);
+        push_terminal_state(&mut self.lines, dir);
+        push_queue_status(&mut self.lines, dir);
+        let trajectories = scan_digest_trajectories(dir);
+        push_trajectories(&mut self.lines, &trajectories);
+        push_error_samples(&mut self.lines, &trajectories.samples);
+        push_spill_inventory(&mut self.lines, dir);
+        let mut digest = self.lines.join("\n");
+        digest.push('\n');
+        digest
+    }
+}
+
+/// Render a bounded, deterministic Markdown digest of one session directory.
+///
+/// Only the initial directory read can fail: a path that is not a directory or
+/// that the caller may not list returns its own read error unchanged. Every
+/// optional artifact inside a readable session is tolerated -- absent,
+/// malformed, unsupported and non-regular documents are noted rather than
+/// aborting the digest, so the fixed section order always renders with exactly
+/// one trailing newline.
+pub fn render_session_digest(dir: &Path) -> io::Result<String> {
+    fs::read_dir(dir)?;
+    Ok(SessionDigestAccumulator::default().render(dir))
+}
+
+/// Render the offline diagnostic document one resolved target calls for.
+///
+/// A session target renders exactly that session's digest, so a path that is
+/// not a readable directory returns the session digest's own read error
+/// unchanged rather than any fallback document. A corpus target renders the
+/// corpus report followed by its recent-sessions section.
+pub fn render_diagnostic_digest(target: &DiagnoseTarget) -> io::Result<String> {
+    match target {
+        DiagnoseTarget::Session(path) => render_session_digest(path),
+        DiagnoseTarget::Corpus(path) => render_corpus_diagnostic_digest(path),
+    }
+}
+
+/// Render the diagnostic document one corpus diagnosis should read, enriching
+/// the deterministic digest with semantic triage only when it can pay off.
+///
+/// The classifier is consulted only for a corpus target when one is configured
+/// and the corpus holds at least the batch floor of direct child session
+/// directories. Every other case -- a single-session target, no configured
+/// classifier, or fewer than [`MIN_DECIDE_BATCH_ITEMS`] child sessions,
+/// including a missing corpus root -- renders the plain digest directly and
+/// sends no request at all, and neither does a corpus whose every session
+/// state cannot be built. A batch with at least one interpreted success renders
+/// the deterministic prefix plus the three semantic sections over that
+/// successful subset only. A batch whose every item fails -- a transport error,
+/// an API error status, or an unusable answer set -- degrades to the
+/// deterministic digest with exactly one warning through the process-wide
+/// status coordinator, and still returns Ok. A deterministic render that fails,
+/// and a corpus root that cannot be listed, return that own error unchanged
+/// instead of a fallback document.
+pub fn render_enriched_diagnostic_digest(
+    target: &DiagnoseTarget,
+    config: &Config,
+) -> io::Result<String> {
+    let Some(handle) = config.jeff_decision_handle() else {
+        return render_diagnostic_digest(target);
+    };
+    let DiagnoseTarget::Corpus(dir) = target else {
+        return render_diagnostic_digest(target);
+    };
+    let sessions = collect_child_sessions(dir)?;
+    if sessions.len() < MIN_DECIDE_BATCH_ITEMS {
+        return render_diagnostic_digest(target);
+    }
+    let states = build_triage_states(&sessions);
+    if states.is_empty() {
+        return render_diagnostic_digest(target);
+    }
+    let values: Vec<serde_json::Value> = states.iter().map(|(_, _, state)| state.clone()).collect();
+    let results = handle.decide_batch(&values, &triage_questions());
+    let classified = interpret_answers(&states, results);
+    let plain = render_diagnostic_digest(target)?;
+    if classified.is_empty() {
+        let _ = crate::status::shared().stderr_log(
+            "[WARN] the Jeff triage batch produced no usable classifications; rendering the deterministic digest without semantic triage",
+        );
+        return Ok(plain);
+    }
+    let mut lines: Vec<String> = plain.lines().map(str::to_string).collect();
+    push_semantic_sections(&mut lines, &classified, config.jeff_input_price())?;
+    let mut digest = lines.join("\n");
+    digest.push('\n');
+    Ok(digest)
+}
+
+/// One successfully interpreted session classification.
+struct ClassifiedSession {
+    /// The session directory's entry name.
+    name: String,
+    /// The session directory's full path, for reading its exemplar digest.
+    path: PathBuf,
+    /// The classifier's silent-defect probability.
+    silent_defect: f64,
+    /// The classifier's validated failure locus.
+    failure_locus: String,
+    /// The classifier's diagnostic-value score.
+    diagnostic_value: f64,
+    /// The Jeff input tokens this response reported.
+    input_tokens: u64,
+    /// Whether the session's terminal outcome is nominally complete.
+    nominally_complete: bool,
+}
+
+/// The six failure-locus ids and their choice descriptions, in their fixed
+/// vocabulary order.
+const FAILURE_LOCI: [(&str, &str); 6] = [
+    (
+        "healthy",
+        "The session shows no defect or actionable friction.",
+    ),
+    (
+        "plan_scope",
+        "The plan's scope, decomposition, or acceptance criteria were wrong.",
+    ),
+    (
+        "ticket_slicing",
+        "The ticket breakdown or ordering made the work unexecutable.",
+    ),
+    (
+        "code_gate",
+        "The code or its verification gate rejected otherwise sound work.",
+    ),
+    (
+        "context_compaction",
+        "Compaction or context loss dropped required information.",
+    ),
+    (
+        "provider_tool",
+        "The provider or a tool failed independently of the work.",
+    ),
+];
+
+/// Interpret each successful answer into a classified session.
+///
+/// A failed result, or one missing any of the three answers or carrying one of
+/// the wrong kind, contributes no classification. The failure locus must be one
+/// of the six known ids. Nominally complete means the session's own metrics
+/// document reports [`TerminalOutcome::Complete`].
+fn interpret_answers(
+    sessions: &[(String, PathBuf, serde_json::Value)],
+    results: Vec<Result<DecisionResponse, String>>,
+) -> Vec<ClassifiedSession> {
+    let mut classified = Vec::new();
+    for ((name, path, _), result) in sessions.iter().zip(results) {
+        let Ok(response) = result else {
+            continue;
+        };
+        let Some((silent_defect, failure_locus, diagnostic_value)) = interpret_response(&response)
+        else {
+            continue;
+        };
+        let nominally_complete = matches!(
+            read_session_metrics(path),
+            SessionMetrics::Usable(metrics)
+                if metrics.terminal_outcome == TerminalOutcome::Complete
+        );
+        classified.push(ClassifiedSession {
+            name: name.clone(),
+            path: path.clone(),
+            silent_defect,
+            failure_locus,
+            diagnostic_value,
+            input_tokens: response.usage.input_tokens,
+            nominally_complete,
+        });
+    }
+    classified
+}
+
+/// Read the three demanded answers, validating each kind and the locus value.
+fn interpret_response(response: &DecisionResponse) -> Option<(f64, String, f64)> {
+    let silent_defect = match response.answers.get("silent_defect") {
+        Some(DecisionAnswer::Bool { probability }) => *probability,
+        _ => return None,
+    };
+    let failure_locus = match response.answers.get("failure_locus") {
+        Some(DecisionAnswer::Choice { choice, .. })
+            if FAILURE_LOCI.iter().any(|(id, _)| id == choice) =>
+        {
+            choice.clone()
+        }
+        _ => return None,
+    };
+    let diagnostic_value = match response.answers.get("diagnostic_value") {
+        Some(DecisionAnswer::Score { score, .. }) => *score,
+        _ => return None,
+    };
+    Some((silent_defect, failure_locus, diagnostic_value))
+}
+
+/// The silent-defect probability at which a nominally complete session is
+/// flagged false-green.
+const SILENT_DEFECT_FLAG_THRESHOLD: f64 = 0.70;
+
+/// The most cluster-diverse exemplars the semantic sections expand, before the
+/// separately appended top flagged false-green session.
+const EXEMPLAR_BUDGET: usize = 3;
+
+/// Whether one classification is a flagged false-green: nominally complete
+/// with a silent-defect probability at or above the threshold.
+fn is_flagged_false_green(session: &ClassifiedSession) -> bool {
+    session.nominally_complete && session.silent_defect >= SILENT_DEFECT_FLAG_THRESHOLD
+}
+
+/// Append the semantic sections in their fixed order.
+fn push_semantic_sections(
+    lines: &mut Vec<String>,
+    sessions: &[ClassifiedSession],
+    input_price: Option<f64>,
+) -> io::Result<()> {
+    push_semantic_triage(lines, sessions, input_price);
+    push_flagged_false_greens(lines, sessions);
+    push_semantic_exemplars(lines, sessions)
+}
+
+/// Append the per-locus counts, summed input tokens and, only when the
+/// classifier is priced, the estimated input cost.
+fn push_semantic_triage(
+    lines: &mut Vec<String>,
+    sessions: &[ClassifiedSession],
+    input_price: Option<f64>,
+) {
+    push_heading(lines, "## Semantic Corpus Triage");
+    lines.push(format!("- Classified sessions: {}", sessions.len()));
+    let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+    for session in sessions {
+        let count = counts.entry(session.failure_locus.as_str()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    for (locus, _) in FAILURE_LOCI {
+        if let Some(count) = counts.get(locus).copied().filter(|count| *count > 0) {
+            lines.push(format!("- {locus}: {count}"));
+        }
+    }
+    let input_tokens = sessions.iter().fold(0u64, |total, session| {
+        total.saturating_add(session.input_tokens)
+    });
+    lines.push(format!("- Jeff input tokens: {input_tokens}"));
+    if let Some(rate) = input_price {
+        let cost = input_tokens as f64 * rate / 1_000_000.0;
+        lines.push(format!("- Estimated cost: {}", cost_total(cost, true)));
+    }
+}
+
+/// Append the flagged false-green sessions, highest probability first and then
+/// by ascending name.
+fn push_flagged_false_greens(lines: &mut Vec<String>, sessions: &[ClassifiedSession]) {
+    push_heading(lines, "## Flagged False-Green Sessions");
+    let mut flagged: Vec<&ClassifiedSession> = sessions
+        .iter()
+        .filter(|session| is_flagged_false_green(session))
+        .collect();
+    if flagged.is_empty() {
+        lines.push("- None flagged.".to_string());
+        return;
+    }
+    flagged.sort_by(|left, right| {
+        right
+            .silent_defect
+            .total_cmp(&left.silent_defect)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    for session in flagged {
+        lines.push(format!(
+            "- {}: silent-defect probability {:.2}",
+            session.name, session.silent_defect
+        ));
+    }
+}
+
+/// Append each chosen exemplar's heading and full session digest.
+fn push_semantic_exemplars(
+    lines: &mut Vec<String>,
+    sessions: &[ClassifiedSession],
+) -> io::Result<()> {
+    push_heading(lines, "## Semantic Exemplars");
+    let selected = select_exemplars(sessions);
+    if selected.is_empty() {
+        lines.push("- None selected.".to_string());
+        return Ok(());
+    }
+    lines.push(
+        "The following sessions carry the highest diagnostic value across distinct failure loci and are expanded verbatim below."
+            .to_string(),
+    );
+    for index in selected {
+        let session = &sessions[index];
+        push_heading(
+            lines,
+            &format!(
+                "### {} ({}, diagnostic_value {:.2})",
+                session.name, session.failure_locus, session.diagnostic_value
+            ),
+        );
+        let expansion = render_session_digest(&session.path)?;
+        lines.extend(expansion.lines().map(str::to_string));
+    }
+    Ok(())
+}
+
+/// Select the exemplar indexes: the best non-healthy session in each locus
+/// cluster, ordered by descending diagnostic value and then ascending name,
+/// capped at [`EXEMPLAR_BUDGET`], plus the best flagged false-green session
+/// when it is not already selected.
+fn select_exemplars(sessions: &[ClassifiedSession]) -> Vec<usize> {
+    let mut best_by_locus: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, session) in sessions.iter().enumerate() {
+        if session.failure_locus == "healthy" {
+            continue;
+        }
+        let locus = session.failure_locus.as_str();
+        let replace = match best_by_locus.get(locus) {
+            Some(&best) => exemplar_is_better(session, &sessions[best]),
+            None => true,
+        };
+        if replace {
+            best_by_locus.insert(locus, index);
+        }
+    }
+    let mut selected: Vec<usize> = best_by_locus.into_values().collect();
+    selected.sort_by(|&left, &right| {
+        sessions[right]
+            .diagnostic_value
+            .total_cmp(&sessions[left].diagnostic_value)
+            .then_with(|| sessions[left].name.cmp(&sessions[right].name))
+    });
+    selected.truncate(EXEMPLAR_BUDGET);
+    let top_flagged = sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, session)| is_flagged_false_green(session))
+        .min_by(|(_, left), (_, right)| {
+            right
+                .silent_defect
+                .total_cmp(&left.silent_defect)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+    if let Some((flagged, _)) = top_flagged
+        && !selected.contains(&flagged)
+    {
+        selected.push(flagged);
+    }
+    selected
+}
+
+/// Whether one candidate outranks the current cluster best: a greater
+/// diagnostic value, or an equal one and a lexicographically smaller name.
+fn exemplar_is_better(candidate: &ClassifiedSession, current: &ClassifiedSession) -> bool {
+    match candidate
+        .diagnostic_value
+        .total_cmp(&current.diagnostic_value)
+    {
+        Ordering::Greater => true,
+        Ordering::Equal => candidate.name < current.name,
+        Ordering::Less => false,
+    }
+}
+
+/// The largest serialized compact triage state one session may contribute.
+const TRIAGE_STATE_MAX_BYTES: usize = 4096;
+
+/// The state fields a builder may shorten to keep the whole state under the
+/// byte cap.
+const TRIAGE_SHRINKABLE_FIELDS: [&str; 3] = ["terminal", "plan_heading", "change_summary_heading"];
+
+/// Build one compact state per usable session, newest-first and capped.
+///
+/// The candidate slice is sorted by descending lexical session name before the
+/// batch cap is applied, so the newest sessions always win. A session whose
+/// metrics are absent or unusable, or whose state cannot fit the byte cap,
+/// contributes no state rather than aborting the batch.
+fn build_triage_states(sessions: &[ChildSession]) -> Vec<(String, PathBuf, serde_json::Value)> {
+    let mut newest: Vec<&ChildSession> = sessions.iter().collect();
+    newest.sort_by(|left, right| right.name.cmp(&left.name));
+    newest
+        .into_iter()
+        .take(MAX_DECIDE_BATCH_ITEMS)
+        .filter_map(|session| {
+            build_session_state(&session.name, &session.path)
+                .map(|state| (session.name.clone(), session.path.clone(), state))
+        })
+        .collect()
+}
+
+/// Build one session's compact, size-capped classifier state.
+///
+/// A session with no usable metrics document has no state. The object always
+/// carries the session name and the stable terminal label, then adds the
+/// phase/pass outcomes and queue/review round counts that explain the run, the
+/// saturating trajectory aggregates, whether a downstream retry marker appears
+/// in any transcript, and the first plan and change-summary headings when the
+/// session carries them.
+fn build_session_state(name: &str, dir: &Path) -> Option<serde_json::Value> {
+    let SessionMetrics::Usable(metrics) = read_session_metrics(dir) else {
+        return None;
+    };
+    let aggregates = aggregate_session_trajectories(dir);
+    let mut state = serde_json::Map::new();
+    insert_state_string(&mut state, "session", name);
+    insert_state_string(&mut state, "terminal", &terminal_label(&metrics));
+    if let Some(phases) = phase_outcomes(&metrics) {
+        state.insert("phase_outcomes".to_string(), phases);
+    }
+    state.insert(
+        "queue_rounds".to_string(),
+        serde_json::Value::from(metrics.queue_rounds.len()),
+    );
+    state.insert(
+        "review_rounds".to_string(),
+        serde_json::Value::from(metrics.review_rounds.len()),
+    );
+    state.insert(
+        "steps".to_string(),
+        serde_json::Value::from(aggregates.steps),
+    );
+    state.insert(
+        "tool_failures".to_string(),
+        serde_json::Value::from(aggregates.tool_failures),
+    );
+    state.insert(
+        "compactions".to_string(),
+        serde_json::Value::from(aggregates.compactions),
+    );
+    state.insert(
+        "downstream_retry".to_string(),
+        serde_json::Value::Bool(session_has_downstream_retry(dir)),
+    );
+    if let Some(heading) = read_heading(&dir.join("plan.md")) {
+        insert_state_string(&mut state, "plan_heading", &heading);
+    }
+    if let Some(heading) = read_heading(&dir.join("change-summary.md")) {
+        insert_state_string(&mut state, "change_summary_heading", &heading);
+    }
+    fit_state_to_limit(&mut state).then_some(serde_json::Value::Object(state))
+}
+
+/// The three triage questions, in their fixed order.
+fn triage_questions() -> Vec<DecisionQuestion> {
+    vec![
+        DecisionQuestion::Bool {
+            name: "silent_defect".to_string(),
+            instructions: "Decide whether this session silently dropped planned scope or masked a defect while reporting completion.".to_string(),
+            true_criteria: "A completed-looking run lost planned scope, skipped promised work, or hid a failure.".to_string(),
+            false_criteria: "The run's outcome and reported work are consistent with its plan and evidence.".to_string(),
+        },
+        DecisionQuestion::Choice {
+            name: "failure_locus".to_string(),
+            instructions: "Choose the earliest locus that best explains this session's friction or failure.".to_string(),
+            choices: FAILURE_LOCI
+                .iter()
+                .map(|(id, description)| ((*id).to_string(), (*description).to_string()))
+                .collect(),
+        },
+        DecisionQuestion::Score {
+            name: "diagnostic_value".to_string(),
+            instructions: "Rate the forensic value of inspecting this session in full, from one to five.".to_string(),
+            criteria: vec![
+                "Level 1: no useful diagnostic signal".to_string(),
+                "Level 2: minor diagnostic signal".to_string(),
+                "Level 3: moderate diagnostic signal".to_string(),
+                "Level 4: strong diagnostic signal".to_string(),
+                "Level 5: essential forensic evidence".to_string(),
+            ],
+        },
+    ]
+}
+
+/// Insert one string field into a state object.
+fn insert_state_string(
+    state: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: &str,
+) {
+    state.insert(
+        key.to_string(),
+        serde_json::Value::String(value.to_string()),
+    );
+}
+
+/// The reached phases and passes, keyed by their stable role label, or None
+/// when the run reached none of them.
+fn phase_outcomes(metrics: &RunMetrics) -> Option<serde_json::Value> {
+    let mut phases = serde_json::Map::new();
+    if let Some(pass) = &metrics.spec_pass {
+        insert_state_string(&mut phases, "spec", pass_outcome_label(pass.outcome));
+    }
+    if let Some(pass) = &metrics.tickets_pass {
+        insert_state_string(&mut phases, "tickets", pass_outcome_label(pass.outcome));
+    }
+    if let Some(triage) = &metrics.triage {
+        insert_state_string(
+            &mut phases,
+            "triage",
+            pass_outcome_label(triage.pass.outcome),
+        );
+    }
+    if let Some(summary) = &metrics.summary {
+        insert_state_string(
+            &mut phases,
+            "summary",
+            summary_outcome_label(summary.outcome),
+        );
+    }
+    (!phases.is_empty()).then_some(serde_json::Value::Object(phases))
+}
+
+/// Read the first Markdown heading line a handoff document carries, or None
+/// when the document is absent, unreadable, or has no non-empty heading.
+fn read_heading(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    text.lines()
+        .map(str::trim)
+        .find(|line| {
+            line.starts_with('#')
+                && line
+                    .chars()
+                    .any(|character| !character.is_whitespace() && character != '#')
+        })
+        .map(str::to_string)
+}
+
+/// Whether any readable trajectory transcript carries the downstream retry
+/// marker.
+fn session_has_downstream_retry(dir: &Path) -> bool {
+    let trajectories = dir.join("trajectories");
+    let Ok(entries) = fs::read_dir(&trajectories) else {
+        return false;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(TRAJECTORY_SUFFIX) {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    files.iter().any(|path| {
+        read_digest_trajectory(path).is_some_and(|record| {
+            record.messages.iter().any(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.contains(DOWNSTREAM_RETRY_MARKER))
+            })
+        })
+    })
+}
+
+/// Shorten the state's longest shrinkable field until the serialized object
+/// fits the cap, reporting whether it fits.
+fn fit_state_to_limit(state: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+    loop {
+        let Ok(encoded) = serde_json::to_vec(state) else {
+            return false;
+        };
+        if encoded.len() <= TRIAGE_STATE_MAX_BYTES {
+            return true;
+        }
+        let Some(field) = longest_shrinkable_field(state) else {
+            return false;
+        };
+        if !shrink_state_field(state, field) {
+            return false;
+        }
+    }
+}
+
+/// The shrinkable string field with the most bytes, or None when every one is
+/// already empty.
+fn longest_shrinkable_field(
+    state: &serde_json::Map<String, serde_json::Value>,
+) -> Option<&'static str> {
+    TRIAGE_SHRINKABLE_FIELDS
+        .iter()
+        .copied()
+        .filter_map(|field| {
+            state
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(|text| (field, text.len()))
+        })
+        .max_by_key(|(_, length)| *length)
+        .map(|(field, _)| field)
+}
+
+/// Halve one state string field on a character boundary.
+fn shrink_state_field(state: &mut serde_json::Map<String, serde_json::Value>, field: &str) -> bool {
+    let Some(text) = state.get(field).and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    if text.is_empty() {
+        return false;
+    }
+    let end = floor_char_boundary(text, text.len() / 2);
+    state.insert(
+        field.to_string(),
+        serde_json::Value::String(text[..end].to_string()),
+    );
+    true
+}
+
+/// The largest prefix boundary at or below an index, so a string is never cut
+/// inside a multi-byte character.
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// One direct child session directory of a corpus.
+struct ChildSession {
+    /// The session directory's entry name, used for lexical ordering.
+    name: String,
+    /// The session directory's full path, for reading its artifacts.
+    path: PathBuf,
+}
+
+/// The most recent session names the recent-sessions table always lists.
+const RECENT_SESSION_LIMIT: usize = 15;
+
+/// One session's saturating totals over its usable trajectory records.
+#[derive(Default)]
+struct SessionAggregates {
+    /// The sum of every usable record's steps_taken.
+    steps: u64,
+    /// The sum of execute-script failures, bash failures and rejected control
+    /// tool calls over every usable record.
+    tool_failures: u64,
+    /// The sum of tier-1 compactions and accepted tier-2 summaries over every
+    /// usable record.
+    compactions: u64,
+}
+
+/// One direct child session as the recent-sessions table classifies it.
+struct SessionSummary {
+    /// The session directory's entry name.
+    name: String,
+    /// The session directory's full path, for reading its expansion digest.
+    path: PathBuf,
+    /// The rendered outcome label: a terminal label, absent, or unusable.
+    outcome: String,
+    /// Whether the session's terminal outcome is anything but complete.
+    incomplete: bool,
+    /// The session's saturating trajectory aggregates.
+    aggregates: SessionAggregates,
+}
+
+/// Collect a corpus root's direct child session directories in lexical order.
+///
+/// A missing corpus root has no child sessions rather than a read error, and
+/// any other root read error is returned unchanged so an unreadable corpus is
+/// never mistaken for an empty one.
+fn collect_child_sessions(dir: &Path) -> io::Result<Vec<ChildSession>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut sessions = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sessions.push(ChildSession {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: entry.path(),
+            });
+        }
+    }
+    sessions.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(sessions)
+}
+
+/// Classify one direct child session without ever aborting the table.
+fn classify_session(session: &Path) -> SessionSummary {
+    let name = session
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (outcome, incomplete) = match read_session_metrics(session) {
+        SessionMetrics::Usable(metrics) => {
+            let incomplete = metrics.terminal_outcome != TerminalOutcome::Complete;
+            (terminal_label(&metrics), incomplete)
+        }
+        SessionMetrics::Absent => ("absent".to_string(), true),
+        SessionMetrics::Unusable => ("unusable".to_string(), true),
+    };
+    SessionSummary {
+        name,
+        path: session.to_path_buf(),
+        outcome,
+        incomplete,
+        aggregates: aggregate_session_trajectories(session),
+    }
+}
+
+/// Sum one session's usable trajectory records with saturating addition.
+///
+/// A missing or unreadable trajectories directory has no usable records, and
+/// each malformed or non-regular trajectory file is skipped, so the table
+/// still renders partial totals.
+fn aggregate_session_trajectories(dir: &Path) -> SessionAggregates {
+    let trajectories = dir.join("trajectories");
+    let Ok(entries) = fs::read_dir(&trajectories) else {
+        return SessionAggregates::default();
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(TRAJECTORY_SUFFIX) {
+            files.push((name, entry.path()));
+        }
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut aggregates = SessionAggregates::default();
+    for (_, path) in files {
+        let Some(record) = read_digest_trajectory(&path) else {
+            continue;
+        };
+        let telemetry = &record.telemetry;
+        let tool_failures = telemetry
+            .execute_script_failures
+            .saturating_add(telemetry.bash_failures)
+            .saturating_add(telemetry.rejected_control_tool_calls);
+        let compactions = telemetry
+            .tier1_compactions
+            .saturating_add(telemetry.tier2_summaries_accepted);
+        aggregates.steps = aggregates.steps.saturating_add(record.steps_taken);
+        aggregates.tool_failures = aggregates.tool_failures.saturating_add(tool_failures);
+        aggregates.compactions = aggregates.compactions.saturating_add(compactions);
+    }
+    aggregates
+}
+
+/// Select the union of the fifteen greatest session names and every older
+/// incomplete session, as ascending indexes into the lexically sorted input.
+fn select_table_sessions(sessions: &[SessionSummary]) -> Vec<usize> {
+    let recent_start = sessions.len().saturating_sub(RECENT_SESSION_LIMIT);
+    sessions
+        .iter()
+        .enumerate()
+        .filter(|(index, session)| *index >= recent_start || session.incomplete)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The most full session digests one corpus document ever expands.
+const MAX_FULL_EXPANSIONS: usize = 2;
+
+/// Select the sessions to expand in full: the greatest-name session always,
+/// then the greatest-name incomplete session when it is a different session.
+///
+/// The input is in ascending lexical name order, so the newest session is last
+/// and the newest incomplete session is the last incomplete one. The selection
+/// is bounded so a large corpus never expands more than two sessions.
+fn select_expansions(sessions: &[SessionSummary]) -> Vec<PathBuf> {
+    let mut expansions = Vec::new();
+    if let Some(newest) = sessions.last() {
+        expansions.push(newest.path.clone());
+    }
+    if let Some(incomplete) = sessions.iter().rfind(|session| session.incomplete)
+        && expansions.last() != Some(&incomplete.path)
+    {
+        expansions.push(incomplete.path.clone());
+    }
+    expansions.truncate(MAX_FULL_EXPANSIONS);
+    expansions
+}
+
+/// Append the recent and incomplete sessions table, or the zero-session note
+/// when the corpus holds no direct child directories.
+fn render_recent_sessions_table(lines: &mut Vec<String>, sessions: &[SessionSummary]) {
+    push_heading(lines, "## Recent & Incomplete Sessions");
+    if sessions.is_empty() {
+        lines.push("- No sessions found.".to_string());
+        return;
+    }
+    let columns = [
+        "Session",
+        "Outcome",
+        "Steps",
+        "Tool Failures",
+        "Compactions",
+    ];
+    lines.push(table_row(&columns));
+    let separators = vec!["---"; columns.len()];
+    lines.push(table_row(&separators));
+    for index in select_table_sessions(sessions) {
+        let session = &sessions[index];
+        let cells: Vec<String> = vec![
+            session.name.clone(),
+            session.outcome.clone(),
+            session.aggregates.steps.to_string(),
+            session.aggregates.tool_failures.to_string(),
+            session.aggregates.compactions.to_string(),
+        ];
+        let cells: Vec<&str> = cells.iter().map(String::as_str).collect();
+        lines.push(table_row(&cells));
+    }
+}
+
+/// Render the corpus report, its recent-sessions section and at most two full
+/// session expansions, with exactly one trailing newline.
+///
+/// The corpus report renders first, so a corpus-root read error is returned
+/// before any expansion is attempted. Each expansion is appended verbatim after
+/// a blank-line separator, and an expansion's own read error propagates
+/// unchanged rather than being skipped.
+fn render_corpus_diagnostic_digest(dir: &Path) -> io::Result<String> {
+    let report = render_corpus_report(dir)?;
+    let sessions = collect_child_sessions(dir)?;
+    let summaries: Vec<SessionSummary> = sessions
+        .iter()
+        .map(|session| classify_session(&session.path))
+        .collect();
+    let mut lines: Vec<String> = report.lines().map(str::to_string).collect();
+    render_recent_sessions_table(&mut lines, &summaries);
+    for path in select_expansions(&summaries) {
+        lines.push(String::new());
+        let expansion = render_session_digest(&path)?;
+        lines.extend(expansion.lines().map(str::to_string));
+    }
+    let mut digest = lines.join("\n");
+    digest.push('\n');
+    Ok(digest)
+}
+
+/// Append the handoff files the session actually carries.
+fn push_artifact_inventory(lines: &mut Vec<String>, dir: &Path) {
+    push_heading(lines, "## Handoff Artifacts");
+    let present: Vec<&str> = HANDOFF_ARTIFACTS
+        .into_iter()
+        .filter(|name| dir.join(*name).is_file())
+        .collect();
+    if present.is_empty() {
+        lines.push("- None present.".to_string());
+        return;
+    }
+    for name in present {
+        lines.push(format!("- {name}"));
+    }
+}
+
+/// Append the terminal state a usable metrics document supplies, or a noted
+/// line when the document is absent or unusable.
+fn push_terminal_state(lines: &mut Vec<String>, dir: &Path) {
+    push_heading(lines, "## Terminal State");
+    match read_session_metrics(dir) {
+        SessionMetrics::Usable(metrics) => push_usable_terminal_state(lines, &metrics),
+        SessionMetrics::Absent => {
+            lines.push("- Terminal state unavailable: metrics.json is absent.".to_string());
+        }
+        SessionMetrics::Unusable => {
+            lines.push("- Terminal state unavailable: metrics.json is unusable.".to_string());
+        }
+    }
+}
+
+/// Append one usable run's terminal outcome, elapsed time and reached passes.
+fn push_usable_terminal_state(lines: &mut Vec<String>, metrics: &RunMetrics) {
+    lines.push(format!("- Terminal outcome: {}", terminal_label(metrics)));
+    lines.push(format!("- Elapsed: {} ms", metrics.elapsed_ms));
+    push_pass_state(lines, "Spec", metrics.spec_pass.as_ref());
+    push_pass_state(lines, "Tickets", metrics.tickets_pass.as_ref());
+    push_triage_state(lines, metrics.triage.as_ref());
+    push_review_state(lines, &metrics.review_rounds);
+    push_summary_state(lines, metrics.summary.as_ref());
+}
+
+/// Append one reached unattended pass's outcome and retry indicators.
+fn push_pass_state(lines: &mut Vec<String>, label: &str, pass: Option<&PassMetrics>) {
+    let Some(pass) = pass else {
+        lines.push(format!("- {label}: not reached"));
+        return;
+    };
+    lines.push(format!(
+        "- {label}: {} ({})",
+        pass_outcome_label(pass.outcome),
+        retry_indicators(pass.retried, pass.succeeded, pass.retry_reason.as_deref())
+    ));
+}
+
+/// Append the reached triage pass's outcome and retry indicators.
+fn push_triage_state(lines: &mut Vec<String>, triage: Option<&TriageMetrics>) {
+    let Some(triage) = triage else {
+        lines.push("- Triage: not reached".to_string());
+        return;
+    };
+    lines.push(format!(
+        "- Triage: {} ({})",
+        pass_outcome_label(triage.pass.outcome),
+        retry_indicators(
+            triage.pass.retried,
+            triage.pass.succeeded,
+            triage.pass.retry_reason.as_deref()
+        )
+    ));
+}
+
+/// Append every reached review round's outcome and retry indicators.
+fn push_review_state(lines: &mut Vec<String>, rounds: &[ReviewRoundMetrics]) {
+    if rounds.is_empty() {
+        lines.push("- Review: not reached".to_string());
+        return;
+    }
+    for round in rounds {
+        lines.push(format!(
+            "- Review round {}: {} ({})",
+            round.round,
+            review_outcome_label(round.outcome),
+            retry_indicators(
+                round.retried,
+                round.succeeded,
+                round.retry_reason.as_deref()
+            )
+        ));
+    }
+}
+
+/// Append the reached summary pass's stable outcome label.
+fn push_summary_state(lines: &mut Vec<String>, summary: Option<&SummaryMetrics>) {
+    let Some(summary) = summary else {
+        lines.push("- Summary: not reached".to_string());
+        return;
+    };
+    lines.push(format!(
+        "- Summary: {}",
+        summary_outcome_label(summary.outcome)
+    ));
+}
+
+/// One embedded fresh-session retry indicator triple.
+fn retry_indicators(retried: bool, succeeded: bool, reason: Option<&str>) -> String {
+    let reason = reason
+        .map(|reason| reason.trim().replace(['\n', '\r'], " "))
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or_else(|| "none".to_string());
+    format!("retried={retried}, succeeded={succeeded}, retry reason={reason}")
+}
+
+/// One session's ticket-status document disposition.
+enum QueueStatusDisposition {
+    /// The session carries no queue-status document.
+    Absent,
+    /// The present queue-status document cannot be analyzed.
+    Unusable,
+    /// The present document maps ticket identifiers to status strings.
+    Usable(BTreeMap<String, String>),
+}
+
+/// Read one session's ticket-status document without aborting the digest.
+fn read_queue_status(dir: &Path) -> QueueStatusDisposition {
+    let path = dir.join("tickets").join("queue-status.json");
+    let presence = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return QueueStatusDisposition::Absent;
+        }
+        Err(_) => return QueueStatusDisposition::Unusable,
+    };
+    let metadata = if presence.file_type().is_symlink() {
+        match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => return QueueStatusDisposition::Unusable,
+        }
+    } else {
+        presence
+    };
+    if !metadata.is_file() {
+        return QueueStatusDisposition::Unusable;
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return QueueStatusDisposition::Unusable;
+    };
+    match serde_json::from_slice::<BTreeMap<String, String>>(&bytes) {
+        Ok(statuses) => QueueStatusDisposition::Usable(statuses),
+        Err(_) => QueueStatusDisposition::Unusable,
+    }
+}
+
+/// Append per-status ticket counts and the identifiers carrying each status.
+fn push_queue_status(lines: &mut Vec<String>, dir: &Path) {
+    push_heading(lines, "## Queue Status");
+    match read_queue_status(dir) {
+        QueueStatusDisposition::Usable(statuses) => push_queue_counts(lines, statuses),
+        QueueStatusDisposition::Absent => {
+            lines.push("- Queue status: absent (tickets/queue-status.json).".to_string());
+        }
+        QueueStatusDisposition::Unusable => {
+            lines.push("- Queue status: unusable (tickets/queue-status.json).".to_string());
+        }
+    }
+}
+
+/// Append one sorted count line per observed status and its sorted ticket ids.
+fn push_queue_counts(lines: &mut Vec<String>, statuses: BTreeMap<String, String>) {
+    if statuses.is_empty() {
+        lines.push("- Queue status: empty.".to_string());
+        return;
+    }
+    let mut by_status: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (ticket, status) in statuses {
+        by_status.entry(status).or_default().push(ticket);
+    }
+    for (status, mut tickets) in by_status {
+        tickets.sort();
+        lines.push(format!(
+            "- {status} ({}): {}",
+            tickets.len(),
+            tickets.join(", ")
+        ));
+    }
+}
+
+/// The directory, under a session, that every spilled command log occupies.
+const SPILL_LOG_DIRECTORY: &str = "tools-output";
+
+/// The exact header prefix every save_spill log begins with.
+const SPILL_COMMAND_PREFIX: &[u8] = b"Command:\n";
+
+/// The exact separator between a spill log's command and its output.
+const SPILL_OUTPUT_SEPARATOR: &[u8] = b"\n\nOutput:\n";
+
+/// The originating command a save_spill-formatted log carries, or None when
+/// the exact header prefix and output separator are not both present.
+fn spill_command(bytes: &[u8]) -> Option<String> {
+    let rest = bytes.strip_prefix(SPILL_COMMAND_PREFIX)?;
+    let end = rest
+        .windows(SPILL_OUTPUT_SEPARATOR.len())
+        .position(|window| window == SPILL_OUTPUT_SEPARATOR)?;
+    Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+}
+
+/// Append every regular spill log in lexical filename order with its exact
+/// byte size and originating command, or a noted placeholder when the session
+/// has no spill directory or no regular spill files.
+fn push_spill_inventory(lines: &mut Vec<String>, dir: &Path) {
+    push_heading(lines, "## Spill Inventory");
+    let entries = scan_spill_inventory(dir);
+    if entries.is_empty() {
+        lines.push("- None recorded.".to_string());
+        return;
+    }
+    lines.extend(entries);
+}
+
+/// Read the regular files directly under a session's tools-output directory,
+/// in plain lexical filename order, skipping non-regular entries.
+fn scan_spill_inventory(dir: &Path) -> Vec<String> {
+    let directory = dir.join(SPILL_LOG_DIRECTORY);
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        files.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+            metadata.len(),
+        ));
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files
+        .into_iter()
+        .map(|(name, path, size)| spill_inventory_line(&name, size, &path))
+        .collect()
+}
+
+/// Render one spill inventory entry, adding the originating command only when
+/// the log carries a well-formed save_spill header.
+fn spill_inventory_line(name: &str, size: u64, path: &Path) -> String {
+    let command = fs::read(path).ok().and_then(|bytes| spill_command(&bytes));
+    match command {
+        Some(command) => format!("- {name} ({size} bytes): {command}"),
+        None => format!("- {name} ({size} bytes)"),
+    }
+}
+
+/// The trajectory table's columns, in fixed order.
+const TRAJECTORY_COLUMNS: [&str; 17] = [
+    "file",
+    "phase",
+    "role",
+    "model",
+    "ticket_id",
+    "attempt",
+    "steps_taken",
+    "exit_status",
+    "execute_script_failures",
+    "bash_failures",
+    "bash_output_spills",
+    "rejected_control_tool_calls",
+    "truncation_recoveries",
+    "repeated_tool_warnings",
+    "tier1_compactions",
+    "tier2_summaries_accepted",
+    "tier2_summary_failures",
+];
+
+/// The longest one extracted tool-error sample may be, in UTF-8 bytes.
+const ERROR_SAMPLE_MAX_BYTES: usize = 200;
+
+/// The most deduplicated tool-error samples one digest renders.
+const ERROR_SAMPLE_LIMIT: usize = 20;
+
+/// One trajectory file's digest-visible fields. Every field defaults, so a
+/// trajectory written before a field existed still decodes and unknown fields
+/// are ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DigestTrajectoryRecord {
+    phase: String,
+    role: String,
+    model: String,
+    ticket_id: Option<String>,
+    attempt: Option<u32>,
+    steps_taken: u64,
+    exit_status: String,
+    messages: Vec<crate::api::Message>,
+    telemetry: crate::loops::LoopTelemetry,
+}
+
+/// One session's trajectories as the digest renders them.
+#[derive(Default)]
+struct DigestTrajectories {
+    /// One rendered table row per usable trajectory, in lexical file order.
+    rows: Vec<String>,
+    /// The deduplicated tool-error samples, in first-occurrence order.
+    samples: Vec<String>,
+    /// How many unreadable or malformed trajectory files were counted once.
+    skipped: u64,
+}
+
+/// Append the trajectory table, its skipped-file count and a noted placeholder
+/// when the session carries no usable trajectory.
+fn push_trajectories(lines: &mut Vec<String>, trajectories: &DigestTrajectories) {
+    push_heading(lines, "## Trajectories");
+    if trajectories.rows.is_empty() {
+        lines.push("- None recorded.".to_string());
+    } else {
+        lines.push(table_row(&TRAJECTORY_COLUMNS));
+        let separators = vec!["---"; TRAJECTORY_COLUMNS.len()];
+        lines.push(table_row(&separators));
+        lines.extend(trajectories.rows.iter().cloned());
+    }
+    if trajectories.skipped > 0 {
+        lines.push(format!(
+            "- Skipped unusable trajectory files: {}.",
+            trajectories.skipped
+        ));
+    }
+}
+
+/// Read every <dir>/trajectories/*.traj.json file in plain lexical filename
+/// order, rendering one row per usable record and counting each unusable file
+/// once without aborting the table.
+fn scan_digest_trajectories(dir: &Path) -> DigestTrajectories {
+    let trajectories = dir.join("trajectories");
+    let Ok(entries) = fs::read_dir(&trajectories) else {
+        return DigestTrajectories::default();
+    };
+
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn_unusable(&trajectories, &error.to_string());
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(TRAJECTORY_SUFFIX) {
+            files.push((name, entry.path()));
+        }
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut digest = DigestTrajectories::default();
+    for (name, path) in files {
+        match read_digest_trajectory(&path) {
+            Some(record) => {
+                digest.rows.push(trajectory_row(&name, &record));
+                fold_error_samples(&mut digest.samples, &record);
+            }
+            None => digest.skipped = digest.skipped.saturating_add(1),
+        }
+    }
+    digest
+}
+
+/// Fold every Tool-role message that reports an error into the bounded,
+/// deduplicated sample list, preserving first-occurrence order.
+fn fold_error_samples(samples: &mut Vec<String>, record: &DigestTrajectoryRecord) {
+    for message in &record.messages {
+        if samples.len() >= ERROR_SAMPLE_LIMIT {
+            return;
+        }
+        let Some(sample) = tool_error_sample(message) else {
+            continue;
+        };
+        if !samples.contains(&sample) {
+            samples.push(sample);
+        }
+    }
+}
+
+/// The one single-line error sample a message contributes, or None when the
+/// message is not a Tool-role report that starts with [ERROR or Error:.
+fn tool_error_sample(message: &crate::api::Message) -> Option<String> {
+    if message.role != crate::api::Role::Tool {
+        return None;
+    }
+    let content = message.content.as_deref()?.trim();
+    let line = content.lines().next()?.trim();
+    if !(line.starts_with("[ERROR") || line.starts_with("Error:")) {
+        return None;
+    }
+    Some(truncate_error_sample(line))
+}
+
+/// The longest prefix of a sample of at most the byte cap, cut on a UTF-8
+/// character boundary so multi-byte text is never split.
+fn truncate_error_sample(line: &str) -> String {
+    if line.len() <= ERROR_SAMPLE_MAX_BYTES {
+        return line.to_string();
+    }
+    let mut end = ERROR_SAMPLE_MAX_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].to_string()
+}
+
+/// Append the deduplicated tool-error samples, or a noted placeholder when the
+/// session recorded none.
+fn push_error_samples(lines: &mut Vec<String>, samples: &[String]) {
+    push_heading(lines, "## Error Samples");
+    if samples.is_empty() {
+        lines.push("- None recorded.".to_string());
+        return;
+    }
+    for sample in samples {
+        lines.push(format!("- {sample}"));
+    }
+}
+
+/// Read one trajectory document the digest can render, or note the file
+/// unusable and return None so the surrounding table still renders.
+fn read_digest_trajectory(path: &Path) -> Option<DigestTrajectoryRecord> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            warn_unusable(path, "not a regular file");
+            return None;
+        }
+        Err(error) => {
+            warn_unusable(path, &error.to_string());
+            return None;
+        }
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warn_unusable(path, &error.to_string());
+            return None;
+        }
+    };
+    match serde_json::from_slice::<DigestTrajectoryRecord>(&bytes) {
+        Ok(record) => Some(record),
+        Err(error) => {
+            warn_unusable(path, &error.to_string());
+            None
+        }
+    }
+}
+
+/// Render one table row for a usable trajectory: its identity, outcome and the
+/// nine telemetry counters that explain the run's friction.
+fn trajectory_row(name: &str, record: &DigestTrajectoryRecord) -> String {
+    let telemetry = &record.telemetry;
+    let cells: Vec<String> = vec![
+        name.to_string(),
+        record.phase.clone(),
+        record.role.clone(),
+        record.model.clone(),
+        record.ticket_id.clone().unwrap_or_default(),
+        record
+            .attempt
+            .map(|attempt| attempt.to_string())
+            .unwrap_or_default(),
+        record.steps_taken.to_string(),
+        record.exit_status.clone(),
+        telemetry.execute_script_failures.to_string(),
+        telemetry.bash_failures.to_string(),
+        telemetry.bash_output_spills.to_string(),
+        telemetry.rejected_control_tool_calls.to_string(),
+        telemetry.truncation_recoveries.to_string(),
+        telemetry.repeated_tool_warnings.to_string(),
+        telemetry.tier1_compactions.to_string(),
+        telemetry.tier2_summaries_accepted.to_string(),
+        telemetry.tier2_summary_failures.to_string(),
+    ];
+    let cells: Vec<&str> = cells.iter().map(String::as_str).collect();
+    table_row(&cells)
+}
+
+/// One Markdown table row holding exactly these cells.
+fn table_row(cells: &[&str]) -> String {
+    format!("| {} |", cells.join(" | "))
 }
 
 /// One mode's analyzed-run totals.
@@ -1575,6 +3012,7 @@ mod tests {
     use crate::orchestrator::{AttemptOutcomeTag, TicketExecutionMetrics, TicketStatusTag};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A fresh scratch directory for one test, unique to the process and case.
@@ -1588,6 +3026,53 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("the scratch directory should be creatable");
         dir
+    }
+
+    /// The fixed digest section headings, in the order a session digest
+    /// always renders them.
+    const DIGEST_SECTIONS: [&str; 6] = [
+        "## Handoff Artifacts",
+        "## Terminal State",
+        "## Queue Status",
+        "## Trajectories",
+        "## Error Samples",
+        "## Spill Inventory",
+    ];
+
+    /// Assert every fixed digest section appears once and in the fixed order.
+    fn assert_digest_section_order(digest: &str) {
+        let mut previous = None;
+        for heading in DIGEST_SECTIONS {
+            let index = digest
+                .find(heading)
+                .unwrap_or_else(|| panic!("the digest must contain the {heading} section"));
+            if let Some(previous) = previous {
+                assert!(
+                    index > previous,
+                    "{heading} must follow the previous section in the fixed order"
+                );
+            }
+            previous = Some(index);
+        }
+    }
+
+    /// Write the queue-status document a session's ticket directory carries.
+    fn write_queue_status(session: &Path, statuses: &serde_json::Value) {
+        let tickets = session.join("tickets");
+        fs::create_dir_all(&tickets).expect("the ticket directory should be creatable");
+        fs::write(
+            tickets.join("queue-status.json"),
+            serde_json::to_vec(statuses).expect("the queue status should serialize"),
+        )
+        .expect("the queue status should persist");
+    }
+
+    /// Count the newline characters at the very end of a document.
+    fn trailing_newline_count(text: &str) -> usize {
+        text.chars()
+            .rev()
+            .take_while(|character| *character == '\n')
+            .count()
     }
 
     /// The fixed scorecard section order every rendered report preserves.
@@ -1634,6 +3119,20 @@ mod tests {
         &report[start..end]
     }
 
+    /// The recent-sessions table section, ending before any appended session
+    /// expansion so a table assertion never swallows an expansion section.
+    fn table_section(digest: &str) -> &str {
+        let heading = "## Recent & Incomplete Sessions";
+        let start = digest
+            .find(heading)
+            .unwrap_or_else(|| panic!("the digest must contain {heading}"));
+        let end = digest[start..]
+            .find("\n\n# Session Digest")
+            .map(|offset| start + offset + 1)
+            .unwrap_or(digest.len());
+        &digest[start..end]
+    }
+
     /// Whether the report contains exactly this whole line.
     fn has_line(report: &str, expected: &str) -> bool {
         report.lines().any(|line| line == expected)
@@ -1658,6 +3157,26 @@ mod tests {
             terminal_outcome: outcome,
             elapsed_ms,
             ..RunMetrics::default()
+        }
+    }
+
+    /// One triage record with explicit report counts and repair indicators.
+    fn triage_record(attempted: Option<bool>, succeeded: Option<bool>) -> TriageMetrics {
+        TriageMetrics {
+            pass: PassMetrics {
+                elapsed_ms: 50,
+                outcome: PassOutcome::Handoff,
+                retried: false,
+                retry_reason: None,
+                succeeded: true,
+            },
+            draft_count: Some(3),
+            ready_count: Some(2),
+            done_count: Some(1),
+            blocked_count: Some(0),
+            queue_authorized: Some(true),
+            repair_attempted: attempted,
+            repair_succeeded: succeeded,
         }
     }
 
@@ -1805,6 +3324,7 @@ mod tests {
             done_count: Some(1),
             blocked_count: Some(0),
             queue_authorized: Some(true),
+            ..TriageMetrics::default()
         });
         metrics.queue_rounds = vec![queue_round_record(
             1,
@@ -1928,6 +3448,55 @@ mod tests {
             .expect("the trajectory should be writable");
     }
 
+    /// Write one trajectory document under a session's trajectories directory.
+    fn write_session_trajectory(session: &Path, name: &str, record: &serde_json::Value) {
+        let dir = session.join("trajectories");
+        fs::create_dir_all(&dir).expect("the trajectories directory should be creatable");
+        write_trajectory(&dir, name, record);
+    }
+
+    /// One session trajectory carrying explicit aggregate counters, in the
+    /// production wire shape.
+    fn aggregate_trajectory(
+        steps_taken: u64,
+        execute_script_failures: u64,
+        bash_failures: u64,
+        rejected_control_tool_calls: u64,
+        tier1_compactions: u64,
+        tier2_summaries_accepted: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "phase": "code",
+            "role": "mid",
+            "model": "mid-model",
+            "steps_taken": steps_taken,
+            "exit_status": "complete",
+            "messages": [],
+            "telemetry": {
+                "execute_script_failures": execute_script_failures,
+                "bash_failures": bash_failures,
+                "rejected_control_tool_calls": rejected_control_tool_calls,
+                "tier1_compactions": tier1_compactions,
+                "tier2_summaries_accepted": tier2_summaries_accepted,
+            },
+        })
+    }
+
+    /// Write one save_spill-formatted log under a session's tools-output
+    /// directory and return the exact byte size that was persisted.
+    fn write_spill_log(session: &Path, name: &str, command: &str, output: &[u8]) -> usize {
+        let dir = session.join("tools-output");
+        fs::create_dir_all(&dir).expect("the spill directory should be creatable");
+        let mut contents = Vec::new();
+        contents.extend_from_slice(b"Command:\n");
+        contents.extend_from_slice(command.as_bytes());
+        contents.extend_from_slice(b"\n\nOutput:\n");
+        contents.extend_from_slice(output);
+        let size = contents.len();
+        fs::write(dir.join(name), contents).expect("the spill log should persist");
+        size
+    }
+
     /// A mid-mode configuration with no rates: enough for the pure aggregation
     /// tests, which do not price anything.
     fn unpriced_config() -> Config {
@@ -1990,6 +3559,7 @@ mod tests {
                 done_count: Some(1),
                 blocked_count: Some(0),
                 queue_authorized: Some(true),
+                ..TriageMetrics::default()
             }),
             queue_rounds: vec![QueueRoundRecord {
                 round: 1,
@@ -2247,6 +3817,136 @@ mod tests {
                 value.get(omitted).is_none(),
                 "a report-absent triage record omits {omitted}"
             );
+        }
+    }
+
+    /// Core entry-point behavior: a triage record that never attempted a
+    /// repair keeps its existing serialized shape and schema version, with no
+    /// repair indicator keys at all.
+    #[test]
+    fn when_repair_metrics_are_serialized_given_no_repair_attempt_then_omits_repair_indicators() {
+        let mut metrics = base_session("mid", TerminalOutcome::Complete, 1_000);
+        metrics.triage = Some(triage_record(None, None));
+
+        let value = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["mode"], "mid");
+        assert_eq!(value["terminal_outcome"], "complete");
+        assert_eq!(value["elapsed_ms"], 1_000);
+
+        let triage = &value["triage"];
+        assert_eq!(triage["outcome"], "handoff");
+        assert_eq!(triage["elapsed_ms"], 50);
+        assert_eq!(triage["retried"], false);
+        assert_eq!(triage["succeeded"], true);
+        assert_eq!(triage["draft_count"], 3);
+        assert_eq!(triage["ready_count"], 2);
+        assert_eq!(triage["done_count"], 1);
+        assert_eq!(triage["blocked_count"], 0);
+        assert_eq!(triage["queue_authorized"], true);
+
+        let mut keys: Vec<&str> = triage
+            .as_object()
+            .expect("the triage record is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "blocked_count",
+                "done_count",
+                "draft_count",
+                "elapsed_ms",
+                "outcome",
+                "queue_authorized",
+                "ready_count",
+                "retried",
+                "succeeded",
+            ],
+            "a no-repair triage record keeps exactly its existing fields"
+        );
+        assert!(
+            triage.get("repair_attempted").is_none(),
+            "a triage record that never attempted repair has no repair_attempted key"
+        );
+        assert!(
+            triage.get("repair_succeeded").is_none(),
+            "a triage record that never attempted repair has no repair_succeeded key"
+        );
+    }
+
+    /// Edge case: an older serialized triage record that predates the repair
+    /// indicators deserializes both omitted fields as absent, and every field
+    /// it did carry keeps its value.
+    #[test]
+    fn when_repair_metrics_are_deserialized_given_older_record_then_defaults_indicators_to_none() {
+        let older = r#"{
+            "elapsed_ms": 75,
+            "outcome": "handoff",
+            "retried": true,
+            "retry_reason": "ended its turn",
+            "succeeded": false,
+            "draft_count": 4,
+            "ready_count": 2,
+            "done_count": 1,
+            "blocked_count": 1,
+            "queue_authorized": false
+        }"#;
+
+        let triage: TriageMetrics = serde_json::from_str(older).unwrap();
+        assert_eq!(triage.pass.elapsed_ms, 75);
+        assert_eq!(triage.pass.outcome, PassOutcome::Handoff);
+        assert!(triage.pass.retried);
+        assert_eq!(triage.pass.retry_reason, Some("ended its turn".to_string()));
+        assert!(!triage.pass.succeeded);
+        assert_eq!(triage.draft_count, Some(4));
+        assert_eq!(triage.ready_count, Some(2));
+        assert_eq!(triage.done_count, Some(1));
+        assert_eq!(triage.blocked_count, Some(1));
+        assert_eq!(triage.queue_authorized, Some(false));
+        assert_eq!(triage.repair_attempted, None);
+        assert_eq!(triage.repair_succeeded, None);
+    }
+
+    /// Contract: each explicit repair outcome, including an explicit false,
+    /// serializes and deserializes unchanged and independently of the other
+    /// indicator.
+    #[test]
+    fn when_repair_metrics_are_round_tripped_given_explicit_outcomes_then_preserves_both_indicators()
+     {
+        let cases = [
+            (Some(true), Some(true)),
+            (Some(true), Some(false)),
+            (Some(false), Some(true)),
+            (Some(false), None),
+            (None, Some(false)),
+        ];
+        for (attempted, succeeded) in cases {
+            let original = triage_record(attempted, succeeded);
+            let wire = serde_json::to_string(&original).unwrap();
+            let round_tripped: TriageMetrics = serde_json::from_str(&wire).unwrap();
+            assert_eq!(
+                round_tripped, original,
+                "the {attempted:?}/{succeeded:?} repair indicators survive a round trip"
+            );
+            assert_eq!(round_tripped.repair_attempted, attempted);
+            assert_eq!(round_tripped.repair_succeeded, succeeded);
+            assert_eq!(round_tripped.pass.elapsed_ms, 50);
+            assert_eq!(round_tripped.pass.outcome, PassOutcome::Handoff);
+            assert_eq!(round_tripped.draft_count, Some(3));
+            assert_eq!(round_tripped.queue_authorized, Some(true));
+
+            let value = serde_json::to_value(&original).unwrap();
+            match attempted {
+                Some(expected) => assert_eq!(value["repair_attempted"], expected),
+                None => assert!(value.get("repair_attempted").is_none()),
+            }
+            match succeeded {
+                Some(expected) => assert_eq!(value["repair_succeeded"], expected),
+                None => assert!(value.get("repair_succeeded").is_none()),
+            }
         }
     }
 
@@ -3752,5 +5452,4484 @@ mod tests {
             denied_root.is_err(),
             "a corpus-directory read error other than not-found is returned"
         );
+    }
+
+    /// Core entry-point behavior: a caller with no path always targets the
+    /// working directory's .ejaj corpus, whether or not that directory exists,
+    /// because the default resolution never consults the filesystem.
+    #[test]
+    fn when_target_is_resolved_given_no_path_then_returns_dot_ejaj_corpus() {
+        let corpus_present = Path::new(".ejaj").is_dir();
+        let target = resolve_diagnose_target(None)
+            .expect("the default corpus resolves without a filesystem read");
+
+        assert_eq!(
+            target,
+            DiagnoseTarget::Corpus(PathBuf::from(".ejaj")),
+            "the default target is the .ejaj corpus beneath the working directory \
+             (present before the call: {corpus_present})"
+        );
+        assert_eq!(
+            target.path(),
+            Path::new(".ejaj"),
+            "the accessor returns exactly the unnormalized relative default"
+        );
+        assert_eq!(
+            target.path().as_os_str(),
+            std::ffi::OsStr::new(".ejaj"),
+            "the default path keeps its literal spelling"
+        );
+    }
+
+    /// Core entry-point behavior: the accessor hands back exactly the path the
+    /// variant holds, with no normalization, joining or separator collapsing.
+    #[test]
+    fn when_path_is_read_given_either_variant_then_returns_held_path() {
+        let unnormalized = "./sessions/../sessions//run-1/";
+
+        let corpus = DiagnoseTarget::Corpus(PathBuf::from(unnormalized));
+        let session = DiagnoseTarget::Session(PathBuf::from(unnormalized));
+
+        assert_eq!(
+            corpus.path(),
+            Path::new(unnormalized),
+            "the corpus variant holds its path"
+        );
+        assert_eq!(
+            session.path(),
+            Path::new(unnormalized),
+            "the session variant holds its path"
+        );
+        assert_eq!(
+            corpus.path().as_os_str(),
+            std::ffi::OsStr::new(unnormalized),
+            "the corpus variant keeps the redundant components and separators verbatim"
+        );
+        assert_eq!(
+            session.path().as_os_str(),
+            std::ffi::OsStr::new(unnormalized),
+            "the session variant keeps the redundant components and separators verbatim"
+        );
+    }
+
+    /// Edge case table: a readable explicit directory is a session for each
+    /// marker on its own, and a corpus when it holds none of them -- including
+    /// when it holds unrelated entries or session children.
+    #[test]
+    fn when_target_is_resolved_given_explicit_directory_then_classifies_by_session_marker() {
+        let root = scratch_dir("diagnose-classify");
+
+        let expected_markers = [
+            METRICS_FILE_NAME,
+            "plan.md",
+            "spec.md",
+            "ticket-triage.md",
+            "queue-report.md",
+            "review.md",
+            "change-summary.md",
+            "trajectories",
+            "tickets",
+            "tools-output",
+        ];
+        for (index, marker) in expected_markers.into_iter().enumerate() {
+            let dir = root.join(format!("session-{index}"));
+            fs::create_dir_all(&dir).unwrap();
+            if marker.ends_with(".md") || marker == METRICS_FILE_NAME {
+                fs::write(dir.join(marker), "handoff").unwrap();
+            } else {
+                fs::create_dir_all(dir.join(marker)).unwrap();
+            }
+
+            let target = resolve_diagnose_target(Some(&dir))
+                .unwrap_or_else(|error| panic!("{marker}: a readable directory resolves: {error}"));
+            assert_eq!(
+                target,
+                DiagnoseTarget::Session(dir.clone()),
+                "{marker} alone marks the directory as one session"
+            );
+            assert_eq!(
+                target.path().as_os_str(),
+                dir.as_os_str(),
+                "{marker}: the session target holds the exact explicit path"
+            );
+        }
+
+        // Presence alone decides: a directory marker that only exists as a
+        // plain file still marks the directory as a session.
+        let plain_marker = root.join("session-plain-marker");
+        fs::create_dir_all(&plain_marker).unwrap();
+        fs::write(plain_marker.join("tickets"), "").unwrap();
+        assert_eq!(
+            resolve_diagnose_target(Some(&plain_marker)).expect("a present entry resolves"),
+            DiagnoseTarget::Session(plain_marker.clone()),
+            "an existing marker entry of any kind marks a session"
+        );
+
+        // No marker at all: a corpus, even with unrelated entries present and
+        // even when its children are themselves sessions.
+        let corpus = root.join("corpus");
+        fs::create_dir_all(corpus.join("run-1").join("trajectories")).unwrap();
+        fs::write(corpus.join("notes.txt"), "not a marker").unwrap();
+        let target =
+            resolve_diagnose_target(Some(&corpus)).expect("an unmarked directory resolves");
+        assert_eq!(
+            target,
+            DiagnoseTarget::Corpus(corpus.clone()),
+            "a directory without any marker is a corpus"
+        );
+        assert_eq!(
+            target.path().as_os_str(),
+            corpus.as_os_str(),
+            "the corpus target holds the exact explicit path"
+        );
+
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(
+            resolve_diagnose_target(Some(&empty)).expect("an empty directory resolves"),
+            DiagnoseTarget::Corpus(empty.clone()),
+            "an empty directory is a corpus"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case: an explicit target that is missing, is a regular file, or is
+    /// an unreadable directory returns the underlying read error unchanged.
+    #[test]
+    fn when_target_is_resolved_given_missing_or_file_path_then_returns_read_error() {
+        let root = scratch_dir("diagnose-errors");
+
+        let missing = root.join("missing");
+        let expected = fs::read_dir(&missing).expect_err("a missing path cannot be listed");
+        let error = resolve_diagnose_target(Some(&missing))
+            .expect_err("a missing path is not a diagnostic target");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::NotFound,
+            "a missing path surfaces its own not-found error"
+        );
+        assert_eq!(
+            error.to_string(),
+            expected.to_string(),
+            "the underlying read error text is returned unchanged"
+        );
+
+        let file = root.join("run-1");
+        fs::write(&file, "a regular file is not a session directory").unwrap();
+        let expected =
+            fs::read_dir(&file).expect_err("a regular file cannot be listed as a directory");
+        let error = resolve_diagnose_target(Some(&file))
+            .expect_err("a regular file is not a diagnostic target");
+        assert_eq!(
+            error.kind(),
+            expected.kind(),
+            "a regular file surfaces its own read error kind"
+        );
+        assert_eq!(
+            error.to_string(),
+            expected.to_string(),
+            "the underlying read error text is returned unchanged"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let denied = root.join("denied");
+            fs::create_dir_all(&denied).unwrap();
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+            let enforced = fs::read_dir(&denied).is_err();
+            if enforced {
+                let expected =
+                    fs::read_dir(&denied).expect_err("the denied directory cannot be listed");
+                let error = resolve_diagnose_target(Some(&denied))
+                    .expect_err("an unreadable directory is not a diagnostic target");
+                assert_eq!(
+                    error.kind(),
+                    expected.kind(),
+                    "an unreadable directory surfaces its own read error kind"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    expected.to_string(),
+                    "the underlying read error text is returned unchanged"
+                );
+            }
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a readable session with no optional
+    /// artifacts still renders a complete, fixed-section digest.
+    #[test]
+    fn when_digest_is_rendered_given_empty_session_then_returns_noted_sections_with_single_trailing_newline()
+     {
+        let root = scratch_dir("digest-empty");
+        let digest = render_session_digest(&root).expect("an empty session directory is readable");
+
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+        assert_digest_section_order(&digest);
+        assert!(has_line(
+            report_section(&digest, "## Handoff Artifacts"),
+            "- None present."
+        ));
+        assert!(has_line(
+            report_section(&digest, "## Terminal State"),
+            "- Terminal state unavailable: metrics.json is absent."
+        ));
+        assert!(has_line(
+            report_section(&digest, "## Queue Status"),
+            "- Queue status: absent (tickets/queue-status.json)."
+        ));
+        for heading in ["## Trajectories", "## Error Samples", "## Spill Inventory"] {
+            assert!(
+                has_line(report_section(&digest, heading), "- None recorded."),
+                "{heading} is noted empty: {digest}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a rich session names the present handoff
+    /// artifacts and renders terminal, phase, retry and queue measurements.
+    #[test]
+    fn when_digest_is_rendered_given_rich_session_then_lists_artifacts_terminal_and_queue_statuses()
+    {
+        let root = scratch_dir("digest-rich");
+        let present_artifacts = [
+            "plan.md",
+            "spec.md",
+            "ticket-triage.md",
+            "review.md",
+            "change-summary.md",
+        ];
+        for name in present_artifacts {
+            fs::write(root.join(name), "handoff").expect("the handoff artifact should persist");
+        }
+
+        let mut metrics = base_session("mid", TerminalOutcome::Retry, 4_321);
+        metrics.terminal_detail = Some("review".to_string());
+        metrics.spec_pass = Some(PassMetrics {
+            elapsed_ms: 11,
+            outcome: PassOutcome::Handoff,
+            retried: true,
+            retry_reason: Some("ended its turn".to_string()),
+            succeeded: true,
+        });
+        metrics.tickets_pass = Some(PassMetrics {
+            elapsed_ms: 12,
+            outcome: PassOutcome::TurnEnd,
+            retried: false,
+            retry_reason: None,
+            succeeded: false,
+        });
+        metrics.triage = Some(TriageMetrics {
+            pass: PassMetrics {
+                elapsed_ms: 13,
+                outcome: PassOutcome::FailedApi,
+                retried: true,
+                retry_reason: Some("transport".to_string()),
+                succeeded: false,
+            },
+            ..TriageMetrics::default()
+        });
+        metrics.review_rounds = vec![
+            ReviewRoundMetrics {
+                round: 1,
+                outcome: ReviewRoundOutcome::FixesQueued,
+                retried: true,
+                retry_reason: Some("malformed report".to_string()),
+                succeeded: true,
+                ..ReviewRoundMetrics::default()
+            },
+            ReviewRoundMetrics {
+                round: 2,
+                outcome: ReviewRoundOutcome::Passed,
+                retried: false,
+                retry_reason: None,
+                succeeded: true,
+                ..ReviewRoundMetrics::default()
+            },
+        ];
+        metrics.summary = Some(SummaryMetrics {
+            outcome: SummaryOutcome::Accepted,
+            ..SummaryMetrics::default()
+        });
+        fs::write(
+            root.join(METRICS_FILE_NAME),
+            serde_json::to_vec_pretty(&metrics).expect("the run metrics should serialize"),
+        )
+        .expect("the run metrics should persist");
+        write_queue_status(
+            &root,
+            &serde_json::json!({
+                "z9": "completed",
+                "a1": "completed",
+                "m5": "failed",
+                "b2": "pending"
+            }),
+        );
+
+        let digest = render_session_digest(&root).expect("a rich session directory is readable");
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+        assert_digest_section_order(&digest);
+
+        let artifacts = report_section(&digest, "## Handoff Artifacts");
+        for name in present_artifacts {
+            assert!(
+                has_line(artifacts, &format!("- {name}")),
+                "the digest names the present {name}: {digest}"
+            );
+        }
+        assert!(
+            !artifacts.contains("queue-report.md"),
+            "an absent handoff artifact is never named as present: {digest}"
+        );
+
+        for expected in [
+            "- Terminal outcome: retry: review",
+            "- Elapsed: 4321 ms",
+            "- Spec: handoff (retried=true, succeeded=true, retry reason=ended its turn)",
+            "- Tickets: turn_end (retried=false, succeeded=false, retry reason=none)",
+            "- Triage: failed_api (retried=true, succeeded=false, retry reason=transport)",
+            "- Review round 1: fixes_queued (retried=true, succeeded=true, retry reason=malformed report)",
+            "- Review round 2: passed (retried=false, succeeded=true, retry reason=none)",
+            "- Summary: accepted",
+        ] {
+            assert!(
+                has_line(&digest, expected),
+                "the digest carries '{expected}': {digest}"
+            );
+        }
+
+        let queue = report_section(&digest, "## Queue Status");
+        for expected in [
+            "- completed (2): a1, z9",
+            "- failed (1): m5",
+            "- pending (1): b2",
+        ] {
+            assert!(
+                has_line(queue, expected),
+                "the queue section carries '{expected}': {digest}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case table: every metrics disposition other than a usable
+    /// version-2 document still leaves the rest of the digest intact.
+    #[test]
+    fn when_digest_is_rendered_given_absent_or_unusable_metrics_then_notes_terminal_state_without_aborting()
+     {
+        let root = scratch_dir("digest-metrics-dispositions");
+        for (case, expected) in [
+            ("absent", "absent"),
+            ("malformed", "unusable"),
+            ("unsupported", "unusable"),
+            ("non-regular", "unusable"),
+        ] {
+            let session = root.join(case);
+            fs::create_dir_all(&session).expect("the session directory should be creatable");
+            match case {
+                "malformed" => fs::write(session.join(METRICS_FILE_NAME), b"{\"schema_version\":")
+                    .expect("the malformed metrics document should persist"),
+                "unsupported" => {
+                    let mut metrics = base_session("mid", TerminalOutcome::Complete, 100);
+                    metrics.schema_version = METRICS_SCHEMA_VERSION + 1;
+                    fs::write(
+                        session.join(METRICS_FILE_NAME),
+                        serde_json::to_vec_pretty(&metrics).expect("the metrics should serialize"),
+                    )
+                    .expect("the unsupported metrics document should persist");
+                }
+                "non-regular" => fs::create_dir_all(session.join(METRICS_FILE_NAME))
+                    .expect("a non-regular metrics entry should be creatable"),
+                _ => {}
+            }
+
+            let digest = render_session_digest(&session)
+                .unwrap_or_else(|error| panic!("the {case} metrics case must not abort: {error}"));
+            let terminal = report_section(&digest, "## Terminal State");
+            let expected_line =
+                format!("- Terminal state unavailable: metrics.json is {expected}.");
+            assert!(
+                has_line(terminal, &expected_line),
+                "the {case} metrics case is noted as {expected}: {digest}"
+            );
+            assert_eq!(
+                trailing_newline_count(&digest),
+                1,
+                "the digest still ends with exactly one trailing newline: {digest}"
+            );
+            assert!(has_line(
+                report_section(&digest, "## Handoff Artifacts"),
+                "- None present."
+            ));
+            assert!(has_line(
+                report_section(&digest, "## Queue Status"),
+                "- Queue status: absent (tickets/queue-status.json)."
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case table: every queue-status disposition other than a usable
+    /// object mapping still leaves the rest of the digest intact.
+    #[test]
+    fn when_digest_is_rendered_given_unusable_queue_status_then_notes_it_without_aborting() {
+        let root = scratch_dir("digest-queue-dispositions");
+        for (case, expected) in [
+            ("absent", "absent"),
+            ("malformed", "unusable"),
+            ("wrong-shape", "unusable"),
+        ] {
+            let session = root.join(case);
+            fs::create_dir_all(&session).expect("the session directory should be creatable");
+            match case {
+                "malformed" => {
+                    let tickets = session.join("tickets");
+                    fs::create_dir_all(&tickets).expect("the ticket directory should be creatable");
+                    fs::write(tickets.join("queue-status.json"), b"{not json")
+                        .expect("the malformed queue status should persist");
+                }
+                "wrong-shape" => {
+                    write_queue_status(&session, &serde_json::json!({"t1": 7}));
+                }
+                _ => {}
+            }
+
+            let digest = render_session_digest(&session)
+                .unwrap_or_else(|error| panic!("the {case} queue case must not abort: {error}"));
+            let queue = report_section(&digest, "## Queue Status");
+            let expected_line = format!("- Queue status: {expected} (tickets/queue-status.json).");
+            assert!(
+                has_line(queue, &expected_line),
+                "the {case} queue case is noted as {expected}: {digest}"
+            );
+            assert_eq!(
+                trailing_newline_count(&digest),
+                1,
+                "the digest still ends with exactly one trailing newline: {digest}"
+            );
+            assert!(has_line(
+                report_section(&digest, "## Terminal State"),
+                "- Terminal state unavailable: metrics.json is absent."
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Boundary: a path that is not a directory, or a directory the caller may
+    /// not list, returns the underlying read error unchanged.
+    #[test]
+    fn when_digest_is_rendered_given_file_or_unreadable_session_then_returns_read_error() {
+        let root = scratch_dir("digest-read-errors");
+
+        let file = root.join("regular-file");
+        fs::write(&file, "a regular file is not a session directory")
+            .expect("the regular file should persist");
+        let expected = fs::read_dir(&file).expect_err("a regular file cannot be listed");
+        let error =
+            render_session_digest(&file).expect_err("a regular file is not a session directory");
+        assert_eq!(
+            error.kind(),
+            expected.kind(),
+            "a regular file surfaces its own read error kind"
+        );
+        assert_eq!(
+            error.to_string(),
+            expected.to_string(),
+            "the underlying read error text is returned unchanged"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let denied = root.join("denied");
+            fs::create_dir_all(&denied).expect("the denied directory should be creatable");
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o000))
+                .expect("the directory permissions should be settable");
+            let enforced = fs::read_dir(&denied).is_err();
+            if enforced {
+                let expected =
+                    fs::read_dir(&denied).expect_err("the denied directory cannot be listed");
+                let error = render_session_digest(&denied)
+                    .expect_err("an unreadable directory is not a session directory");
+                assert_eq!(
+                    error.kind(),
+                    expected.kind(),
+                    "an unreadable directory surfaces its own read error kind"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    expected.to_string(),
+                    "the underlying read error text is returned unchanged"
+                );
+            }
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o755))
+                .expect("the directory permissions should be restorable");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The trajectory table header the digest always renders above its rows.
+    const TRAJECTORY_HEADER: &str = "| file | phase | role | model | ticket_id | attempt | steps_taken | exit_status | execute_script_failures | bash_failures | bash_output_spills | rejected_control_tool_calls | truncation_recoveries | repeated_tool_warnings | tier1_compactions | tier2_summaries_accepted | tier2_summary_failures |";
+
+    /// Core entry-point behavior: every usable trajectory renders one
+    /// deterministic table row, in plain lexical filename order, carrying its
+    /// identity, outcome and all nine telemetry counters.
+    #[test]
+    fn when_digest_is_rendered_given_valid_trajectories_then_lists_rows_in_lexical_order_with_telemetry()
+     {
+        let root = scratch_dir("digest-trajectory-rows");
+        write_session_trajectory(
+            &root,
+            "c-review.traj.json",
+            &serde_json::json!({
+                "phase": "review",
+                "role": "giga",
+                "model": "giga-model",
+                "ticket_id": "t3",
+                "attempt": 3,
+                "steps_taken": 9,
+                "exit_status": "step_budget",
+                "messages": [],
+                "telemetry": {
+                    "truncation_recoveries": 21,
+                    "repeated_tool_warnings": 22
+                }
+            }),
+        );
+        write_session_trajectory(
+            &root,
+            "a-plan.traj.json",
+            &serde_json::json!({
+                "phase": "plan",
+                "role": "mid",
+                "model": "mid-model",
+                "ticket_id": "t1",
+                "attempt": 1,
+                "steps_taken": 4,
+                "exit_status": "complete",
+                "messages": [],
+                "telemetry": {
+                    "execute_script_failures": 1,
+                    "bash_failures": 2,
+                    "bash_output_spills": 3,
+                    "rejected_control_tool_calls": 4,
+                    "truncation_recoveries": 5,
+                    "repeated_tool_warnings": 6,
+                    "tier1_compactions": 7,
+                    "tier2_summaries_accepted": 8,
+                    "tier2_summary_failures": 9
+                }
+            }),
+        );
+        write_session_trajectory(
+            &root,
+            "b-code.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "smoll",
+                "model": "smoll-model",
+                "ticket_id": "t2",
+                "attempt": 2,
+                "steps_taken": 7,
+                "exit_status": "turn_end",
+                "messages": [],
+                "telemetry": {
+                    "bash_output_spills": 11,
+                    "tier1_compactions": 12,
+                    "tier2_summaries_accepted": 13
+                }
+            }),
+        );
+
+        let digest = render_session_digest(&root).expect("a session with trajectories is readable");
+        let trajectories = report_section(&digest, "## Trajectories");
+
+        let plan_row = "| a-plan.traj.json | plan | mid | mid-model | t1 | 1 | 4 | complete | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |";
+        let code_row = "| b-code.traj.json | code | smoll | smoll-model | t2 | 2 | 7 | turn_end | 0 | 0 | 11 | 0 | 0 | 0 | 12 | 13 | 0 |";
+        let review_row = "| c-review.traj.json | review | giga | giga-model | t3 | 3 | 9 | step_budget | 0 | 0 | 0 | 0 | 21 | 22 | 0 | 0 | 0 |";
+
+        assert!(
+            has_line(trajectories, TRAJECTORY_HEADER),
+            "the trajectory table names every column: {digest}"
+        );
+        for row in [plan_row, code_row, review_row] {
+            assert!(
+                has_line(trajectories, row),
+                "the trajectory table carries '{row}': {digest}"
+            );
+        }
+        let plan_index = trajectories
+            .find(plan_row)
+            .expect("the plan trajectory row is present");
+        let code_index = trajectories
+            .find(code_row)
+            .expect("the code trajectory row is present");
+        let review_index = trajectories
+            .find(review_row)
+            .expect("the review trajectory row is present");
+        assert!(
+            plan_index < code_index && code_index < review_index,
+            "trajectory rows follow plain lexical filename order: {digest}"
+        );
+        assert!(
+            !trajectories.contains("- None recorded."),
+            "a session with usable trajectories never notes the table empty: {digest}"
+        );
+        assert!(
+            !trajectories.contains("Skipped unusable"),
+            "a fully usable trajectory table reports no skipped files: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest still ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case table: an absent ticket, attempt, identity or telemetry value
+    /// decodes to its empty or zero rendering, and unknown fields are ignored.
+    #[test]
+    fn when_digest_is_rendered_given_missing_optional_trajectory_fields_then_renders_empty_and_zero_values()
+     {
+        let root = scratch_dir("digest-trajectory-defaults");
+        write_session_trajectory(&root, "empty.traj.json", &serde_json::json!({}));
+        write_session_trajectory(
+            &root,
+            "minimal.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "mid",
+                "model": "mid-model",
+                "steps_taken": 3,
+                "exit_status": "turn_end",
+                "unknown_future_field": {"nested": [1, 2, 3]}
+            }),
+        );
+
+        let digest =
+            render_session_digest(&root).expect("a session with minimal trajectories is readable");
+        let trajectories = report_section(&digest, "## Trajectories");
+
+        assert!(
+            has_line(
+                trajectories,
+                "| empty.traj.json |  |  |  |  |  | 0 |  | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"
+            ),
+            "an empty trajectory renders empty identity fields and zero counters: {digest}"
+        );
+        assert!(
+            has_line(
+                trajectories,
+                "| minimal.traj.json | code | mid | mid-model |  |  | 3 | turn_end | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"
+            ),
+            "an absent ticket and attempt render empty while the known fields render: {digest}"
+        );
+        assert!(
+            !trajectories.contains("unknown_future_field"),
+            "unknown trajectory fields are ignored: {digest}"
+        );
+        assert!(
+            !trajectories.contains("Skipped unusable"),
+            "a decodable trajectory with absent fields is never skipped: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case table: a malformed, wrong-type or unreadable trajectory file is
+    /// counted once and reported, while a usable sibling still renders.
+    #[test]
+    fn when_digest_is_rendered_given_malformed_or_unusable_trajectories_then_counts_skipped_and_keeps_siblings()
+     {
+        let root = scratch_dir("digest-trajectory-skips");
+        write_session_trajectory(
+            &root,
+            "good.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "mid",
+                "model": "mid-model",
+                "ticket_id": "t7",
+                "attempt": 1,
+                "steps_taken": 2,
+                "exit_status": "complete",
+                "messages": []
+            }),
+        );
+        let dir = root.join("trajectories");
+        fs::write(dir.join("broken.traj.json"), b"{\"phase\": ")
+            .expect("the malformed trajectory should persist");
+        fs::write(
+            dir.join("wrong-type.traj.json"),
+            br#"{"steps_taken": "many"}"#,
+        )
+        .expect("the wrong-type trajectory should persist");
+        fs::create_dir_all(dir.join("unreadable.traj.json"))
+            .expect("a non-regular trajectory entry should be creatable");
+        fs::write(dir.join("notes.json"), b"not a trajectory at all")
+            .expect("a non-trajectory document should persist");
+
+        let digest = render_session_digest(&root)
+            .unwrap_or_else(|error| panic!("unusable trajectories must not abort: {error}"));
+        let trajectories = report_section(&digest, "## Trajectories");
+
+        assert!(
+            has_line(
+                trajectories,
+                "| good.traj.json | code | mid | mid-model | t7 | 1 | 2 | complete | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"
+            ),
+            "the usable sibling still renders its row: {digest}"
+        );
+        assert!(
+            has_line(trajectories, "- Skipped unusable trajectory files: 3."),
+            "each unusable trajectory is counted once: {digest}"
+        );
+        assert_eq!(
+            trajectories
+                .matches("Skipped unusable trajectory files")
+                .count(),
+            1,
+            "the skipped count is reported exactly once: {digest}"
+        );
+        assert!(
+            !trajectories.contains("broken.traj.json")
+                && !trajectories.contains("wrong-type.traj.json")
+                && !trajectories.contains("unreadable.traj.json"),
+            "an unusable trajectory never renders a row: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Contract and invariant: only Tool-role messages that start with
+    /// [ERROR or Error: after trimming contribute a single-line sample; exact
+    /// duplicates collapse in first-occurrence order, at most 20 samples
+    /// render, and every sample is truncated to at most 200 UTF-8 bytes.
+    #[test]
+    fn when_digest_is_rendered_given_tool_error_messages_then_deduplicates_truncates_and_caps_samples()
+     {
+        let root = scratch_dir("digest-error-samples");
+        let long_sample = format!("[ERROR] {}", "é".repeat(120));
+        write_session_trajectory(
+            &root,
+            "a-errors.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "mid",
+                "model": "mid-model",
+                "messages": [
+                    {"role": "tool", "content": "[ERROR] bash failed: exit 1"},
+                    {"role": "tool", "content": "  Error: script timed out  "},
+                    {"role": "tool", "content": "[ERROR] bash failed: exit 1"},
+                    {"role": "assistant", "content": "[ERROR] assistant narration"},
+                    {"role": "user", "content": "Error: user complaint"},
+                    {"role": "system", "content": "[ERROR] system prompt"},
+                    {"role": "tool", "content": "all green"},
+                    {"role": "tool", "content": "[ERROR] first line\nsecond line"},
+                    {"role": "tool", "content": long_sample}
+                ]
+            }),
+        );
+        let mut many = Vec::new();
+        for index in 1..=25 {
+            many.push(serde_json::json!({
+                "role": "tool",
+                "content": format!("[ERROR] distinct failure {index:02}")
+            }));
+        }
+        write_session_trajectory(
+            &root,
+            "b-many.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "mid",
+                "model": "mid-model",
+                "messages": many
+            }),
+        );
+
+        let digest = render_session_digest(&root).expect("a session with errors is readable");
+        let errors = report_section(&digest, "## Error Samples");
+        let samples: Vec<&str> = errors
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .collect();
+
+        assert_eq!(
+            samples.len(),
+            20,
+            "no more than 20 deduplicated samples render: {digest}"
+        );
+        assert_eq!(samples[0], "- [ERROR] bash failed: exit 1");
+        assert_eq!(samples[1], "- Error: script timed out");
+        assert_eq!(samples[2], "- [ERROR] first line");
+
+        let truncated = samples[3]
+            .strip_prefix("- ")
+            .expect("a rendered sample carries its bullet");
+        assert!(
+            truncated.starts_with("[ERROR] é"),
+            "the multi-byte sample keeps its prefix: {digest}"
+        );
+        assert_eq!(
+            truncated.len(),
+            200,
+            "a long multi-byte sample is truncated to exactly 200 bytes: {digest}"
+        );
+        assert!(
+            truncated.chars().count() == 104 && truncated.ends_with('é'),
+            "the cut lands on a character boundary instead of splitting é: {digest}"
+        );
+        assert_eq!(samples[19], "- [ERROR] distinct failure 16");
+
+        for excluded in [
+            "assistant narration",
+            "user complaint",
+            "system prompt",
+            "all green",
+            "second line",
+        ] {
+            assert!(
+                !errors.contains(excluded),
+                "a non-contributing message never becomes a sample: {digest}"
+            );
+        }
+        assert_eq!(
+            errors.matches("bash failed: exit 1").count(),
+            1,
+            "a duplicated failure text appears once: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: every regular spill log renders its filename,
+    /// exact byte size and originating command in plain lexical filename order.
+    #[test]
+    fn when_digest_is_rendered_given_spill_logs_then_lists_sizes_and_originating_commands_in_lexical_order()
+     {
+        let root = scratch_dir("digest-spill-inventory");
+        write_spill_log(&root, "b-second.log", "bash verify.sh", b"failed\n");
+        write_spill_log(&root, "c-third.log", "git status --short", b"?? x\n");
+        write_spill_log(&root, "a-first.log", "cargo test metrics", b"ok\n");
+
+        let digest = render_session_digest(&root).expect("a session with spill logs is readable");
+        let spills = report_section(&digest, "## Spill Inventory");
+
+        let first = "- a-first.log (40 bytes): cargo test metrics";
+        let second = "- b-second.log (40 bytes): bash verify.sh";
+        let third = "- c-third.log (42 bytes): git status --short";
+        for row in [first, second, third] {
+            assert!(
+                has_line(spills, row),
+                "the spill inventory carries '{row}': {digest}"
+            );
+        }
+        let first_index = spills
+            .find(first)
+            .expect("the first spill entry is present");
+        let second_index = spills
+            .find(second)
+            .expect("the second spill entry is present");
+        let third_index = spills
+            .find(third)
+            .expect("the third spill entry is present");
+        assert!(
+            first_index < second_index && second_index < third_index,
+            "spill entries follow plain lexical filename order: {digest}"
+        );
+        assert!(
+            !spills.contains("- None recorded."),
+            "a session with spill logs never notes the section empty: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case table: a missing or empty spill directory is noted empty, a
+    /// headerless or truncated log is listed by name and size only, and a
+    /// non-regular entry is never listed as a spill file.
+    #[test]
+    fn when_digest_is_rendered_given_missing_or_headerless_spills_then_notes_empty_or_lists_without_command()
+     {
+        let root = scratch_dir("digest-spill-edge");
+        for case in ["missing", "empty"] {
+            let session = root.join(case);
+            fs::create_dir_all(&session).expect("the session directory should be creatable");
+            if case == "empty" {
+                fs::create_dir_all(session.join("tools-output"))
+                    .expect("the empty spill directory should be creatable");
+            }
+            let digest = render_session_digest(&session)
+                .unwrap_or_else(|error| panic!("the {case} spill case must not abort: {error}"));
+            let spills = report_section(&digest, "## Spill Inventory");
+            assert!(
+                has_line(spills, "- None recorded."),
+                "the {case} spill directory is noted empty: {digest}"
+            );
+            assert!(
+                !spills.contains("bytes)"),
+                "the {case} spill directory lists no entries: {digest}"
+            );
+        }
+
+        let session = root.join("headerless");
+        fs::create_dir_all(session.join("tools-output").join("nested"))
+            .expect("the non-regular spill entry should be creatable");
+        fs::write(
+            session.join("tools-output").join("a-headerless.log"),
+            b"raw output only",
+        )
+        .expect("the headerless spill log should persist");
+        fs::write(
+            session.join("tools-output").join("b-truncated.log"),
+            b"Command:\ncargo test\n",
+        )
+        .expect("the truncated spill log should persist");
+        let good_size = write_spill_log(&session, "c-good.log", "echo hello", b"hello\n");
+        assert_eq!(good_size, 35, "the known good spill log is 35 bytes");
+
+        let digest = render_session_digest(&session)
+            .unwrap_or_else(|error| panic!("headerless spills must not abort: {error}"));
+        let spills = report_section(&digest, "## Spill Inventory");
+        for row in [
+            "- a-headerless.log (15 bytes)",
+            "- b-truncated.log (20 bytes)",
+            "- c-good.log (35 bytes): echo hello",
+        ] {
+            assert!(
+                has_line(spills, row),
+                "the spill inventory carries '{row}': {digest}"
+            );
+        }
+        assert!(
+            !spills.contains("cargo test"),
+            "a truncated header contributes no command: {digest}"
+        );
+        assert!(
+            !spills.contains("nested"),
+            "a non-regular spill entry is never listed: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Contract and invariant: a complete session renders every fixed section
+    /// in its declared order and ends with exactly one trailing newline.
+    #[test]
+    fn when_digest_is_rendered_given_complete_session_then_preserves_section_order_and_single_trailing_newline()
+     {
+        let root = scratch_dir("digest-complete");
+        for name in [
+            "plan.md",
+            "spec.md",
+            "ticket-triage.md",
+            "queue-report.md",
+            "review.md",
+            "change-summary.md",
+        ] {
+            fs::write(root.join(name), "handoff").expect("the handoff artifact should persist");
+        }
+        let metrics = base_session("mid", TerminalOutcome::Complete, 1_234);
+        fs::write(
+            root.join(METRICS_FILE_NAME),
+            serde_json::to_vec_pretty(&metrics).expect("the run metrics should serialize"),
+        )
+        .expect("the run metrics should persist");
+        write_queue_status(
+            &root,
+            &serde_json::json!({"t1": "completed", "t2": "failed"}),
+        );
+        write_session_trajectory(
+            &root,
+            "a-code.traj.json",
+            &serde_json::json!({
+                "phase": "code",
+                "role": "mid",
+                "model": "mid-model",
+                "ticket_id": "t1",
+                "attempt": 1,
+                "steps_taken": 5,
+                "exit_status": "complete",
+                "messages": [
+                    {"role": "tool", "content": "[ERROR] bash failed: exit 7"}
+                ]
+            }),
+        );
+        write_spill_log(&root, "step-1-call-1.log", "cargo test", b"green\n");
+
+        let digest = render_session_digest(&root).expect("a complete session is readable");
+
+        assert!(
+            digest.starts_with("# Session Digest\n"),
+            "the digest begins with its document heading: {digest}"
+        );
+        assert_digest_section_order(&digest);
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "a complete digest ends with exactly one trailing newline: {digest}"
+        );
+        for heading in DIGEST_SECTIONS {
+            assert!(
+                !report_section(&digest, heading).contains("- None recorded."),
+                "the complete session fills {heading}: {digest}"
+            );
+        }
+        assert!(
+            has_line(
+                report_section(&digest, "## Spill Inventory"),
+                "- step-1-call-1.log (35 bytes): cargo test"
+            ),
+            "the complete session inventories its spill log: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a session target renders exactly the single
+    /// session digest, with no corpus document wrapped around it.
+    #[test]
+    fn when_diagnostic_digest_given_readable_session_then_returns_single_session_digest_byte_for_byte()
+     {
+        let root = scratch_dir("diagnose-digest-session");
+        let metrics = base_session("implement", TerminalOutcome::Complete, 1_500);
+        write_session_metrics(&root, "one", &metrics);
+        let session = root.join("one");
+        fs::write(session.join("plan.md"), "# Plan\n").expect("the plan should persist");
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Session(session.clone()))
+            .expect("a readable session directory renders");
+        let expected = render_session_digest(&session).expect("the session digest renders");
+
+        assert_eq!(
+            digest, expected,
+            "the diagnostic digest is the session digest byte for byte"
+        );
+        assert!(
+            digest.starts_with("# Session Digest\n"),
+            "the digest begins with its own document heading: {digest}"
+        );
+        assert!(
+            !digest.starts_with("# ejaj Execution Metrics"),
+            "no corpus report prefix is prepended: {digest}"
+        );
+        assert!(
+            !digest.contains("Recent & Incomplete Sessions"),
+            "no corpus table is appended: {digest}"
+        );
+        assert!(
+            !digest.contains("# ejaj Execution Metrics"),
+            "no corpus report document appears at all: {digest}"
+        );
+        assert_digest_section_order(&digest);
+        assert!(has_line(
+            report_section(&digest, "## Handoff Artifacts"),
+            "- plan.md"
+        ));
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case: a session target that is not a readable directory returns the
+    /// session digest's own error instead of any fallback document.
+    #[test]
+    fn when_diagnostic_digest_given_non_directory_session_then_propagates_session_digest_error_unchanged()
+     {
+        let root = scratch_dir("diagnose-digest-error");
+        let file = root.join("not-a-directory.md");
+        fs::write(&file, "# not a session\n").expect("the regular file should persist");
+        let missing = root.join("missing-session");
+
+        for path in [&file, &missing] {
+            let expected = render_session_digest(path)
+                .expect_err("a non-directory session has no digest to render");
+            let error = render_diagnostic_digest(&DiagnoseTarget::Session(path.clone()))
+                .expect_err("a non-directory session has no diagnostic digest");
+
+            assert_eq!(
+                error.kind(),
+                expected.kind(),
+                "the session digest's error kind is propagated unchanged"
+            );
+            assert_eq!(
+                error.to_string(),
+                expected.to_string(),
+                "the session digest's error text is propagated unchanged"
+            );
+        }
+
+        let missing_error = render_diagnostic_digest(&DiagnoseTarget::Session(missing.clone()))
+            .expect_err("a missing session has no diagnostic digest");
+        assert_eq!(
+            missing_error.kind(),
+            io::ErrorKind::NotFound,
+            "a missing session reports the missing path itself"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a missing corpus directory renders the
+    /// valid zero-run report followed by the zero-session note, with no
+    /// session expansion and exactly one trailing newline.
+    #[test]
+    fn when_diagnostic_digest_given_missing_corpus_then_returns_zero_run_report_with_no_sessions_note()
+     {
+        let root = scratch_dir("diagnose-digest-missing-corpus");
+        let corpus = root.join("absent");
+
+        let report = render_corpus_report(&corpus)
+            .expect("a missing corpus renders the valid zero-run report");
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("a missing corpus still renders a diagnostic digest");
+
+        assert!(
+            digest.starts_with(&report),
+            "the digest starts with the exact corpus report: {digest}"
+        );
+        assert_eq!(
+            &digest[report.len()..],
+            "\n## Recent & Incomplete Sessions\n\n- No sessions found.\n",
+            "the digest appends exactly the zero-session section: {digest}"
+        );
+        assert!(
+            has_line(&digest, "## Recent & Incomplete Sessions"),
+            "the recent-sessions heading is present: {digest}"
+        );
+        assert!(
+            has_line(&digest, "- No sessions found."),
+            "the single zero-session line is present: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+        assert!(
+            !digest.contains("# Session Digest"),
+            "a zero-session corpus expands no session digest: {digest}"
+        );
+        assert!(
+            !digest.contains("## Handoff Artifacts"),
+            "a zero-session corpus expands no session sections: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case: an existing corpus directory with no direct child
+    /// directories renders the same zero-session note as a missing corpus.
+    #[test]
+    fn when_diagnostic_digest_given_empty_corpus_then_returns_same_zero_session_note() {
+        let root = scratch_dir("diagnose-digest-empty-corpus");
+        let corpus = root.join("empty");
+        fs::create_dir_all(&corpus).expect("the empty corpus should be creatable");
+        fs::write(corpus.join("notes.md"), "not a session\n")
+            .expect("the regular file should persist");
+        let missing = root.join("absent");
+
+        let empty_report = render_corpus_report(&corpus)
+            .expect("an empty corpus renders the valid zero-run report");
+        let missing_report = render_corpus_report(&missing)
+            .expect("a missing corpus renders the valid zero-run report");
+        assert_eq!(
+            empty_report, missing_report,
+            "an empty and a missing corpus share the same zero-run report"
+        );
+
+        let empty_digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("an empty corpus renders a diagnostic digest");
+        let missing_digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(missing.clone()))
+            .expect("a missing corpus renders a diagnostic digest");
+        assert_eq!(
+            empty_digest, missing_digest,
+            "an empty corpus and a missing corpus render the same digest"
+        );
+        assert!(
+            empty_digest.starts_with(&empty_report),
+            "the digest starts with the exact corpus report: {empty_digest}"
+        );
+        assert_eq!(
+            &empty_digest[empty_report.len()..],
+            "\n## Recent & Incomplete Sessions\n\n- No sessions found.\n",
+            "the digest appends exactly the zero-session section: {empty_digest}"
+        );
+        assert!(
+            has_line(&empty_digest, "## Recent & Incomplete Sessions"),
+            "the recent-sessions heading is present: {empty_digest}"
+        );
+        assert!(
+            has_line(&empty_digest, "- No sessions found."),
+            "the single zero-session line is present: {empty_digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&empty_digest),
+            1,
+            "the digest ends with exactly one trailing newline: {empty_digest}"
+        );
+        assert!(
+            !empty_digest.contains("# Session Digest"),
+            "an empty corpus expands no session digest: {empty_digest}"
+        );
+        assert!(
+            !empty_digest.contains("## Handoff Artifacts"),
+            "an empty corpus expands no session sections: {empty_digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a corpus with one run per session renders
+    /// the sessions in ascending lexical order, each with its own outcome and
+    /// independently computed steps, tool-failure and compaction totals.
+    #[test]
+    fn when_diagnostic_digest_given_small_corpus_then_lists_sessions_in_lexicographic_order_with_aggregates()
+     {
+        let root = scratch_dir("diagnose-table-small");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        write_session_metrics(
+            &corpus,
+            "a-run",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+        write_session_trajectory(
+            &corpus.join("a-run"),
+            "first.traj.json",
+            &aggregate_trajectory(10, 1, 2, 3, 4, 5),
+        );
+        write_session_trajectory(
+            &corpus.join("a-run"),
+            "second.traj.json",
+            &aggregate_trajectory(20, 2, 3, 4, 5, 6),
+        );
+
+        let mut retried = base_session("mid", TerminalOutcome::Retry, 10);
+        retried.terminal_detail = Some("review".to_string());
+        write_session_metrics(&corpus, "b-run", &retried);
+        write_session_trajectory(
+            &corpus.join("b-run"),
+            "only.traj.json",
+            &aggregate_trajectory(7, 0, 1, 0, 2, 0),
+        );
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("a corpus with sessions renders");
+        let table = table_section(&digest);
+
+        assert_eq!(
+            table,
+            concat!(
+                "## Recent & Incomplete Sessions\n",
+                "\n",
+                "| Session | Outcome | Steps | Tool Failures | Compactions |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| a-run | complete | 30 | 15 | 20 |\n",
+                "| b-run | retry: review | 7 | 1 | 2 |\n",
+            ),
+            "the table lists both sessions in lexical order with their aggregates: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: the fifteen lexicographically greatest sessions are
+    /// always listed, and every older incomplete session joins them, while an
+    /// older complete session is excluded and absent or unusable metrics never
+    /// abort the table.
+    #[test]
+    fn when_diagnostic_digest_given_large_mixed_corpus_then_includes_only_newest_fifteen_plus_older_incomplete()
+     {
+        let root = scratch_dir("diagnose-table-large");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        write_session_metrics(
+            &corpus,
+            "00-complete",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+
+        fs::create_dir_all(corpus.join("01-absent")).expect("the absent session should exist");
+
+        let malformed = corpus.join("02-malformed");
+        fs::create_dir_all(&malformed).expect("the malformed session should exist");
+        fs::write(malformed.join(METRICS_FILE_NAME), b"{\"schema_version\": ")
+            .expect("the malformed metrics should persist");
+
+        let mut wrong_schema = base_session("mid", TerminalOutcome::Complete, 10);
+        wrong_schema.schema_version = METRICS_SCHEMA_VERSION - 1;
+        write_session_metrics(&corpus, "03-wrong-schema", &wrong_schema);
+
+        let non_regular = corpus.join("04-non-regular");
+        fs::create_dir_all(non_regular.join(METRICS_FILE_NAME))
+            .expect("a non-regular metrics entry should be creatable");
+
+        let mut retried = base_session("mid", TerminalOutcome::Retry, 10);
+        retried.terminal_detail = Some("review".to_string());
+        write_session_metrics(&corpus, "05-retry", &retried);
+        write_session_metrics(
+            &corpus,
+            "06-write-failed",
+            &base_session("mid", TerminalOutcome::WriteFailed, 10),
+        );
+
+        for index in 0..15 {
+            write_session_metrics(
+                &corpus,
+                &format!("10-newest-{index:02}"),
+                &base_session("mid", TerminalOutcome::Complete, 10),
+            );
+        }
+        write_session_trajectory(
+            &corpus.join("10-newest-14"),
+            "only.traj.json",
+            &aggregate_trajectory(9, 1, 2, 3, 4, 5),
+        );
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("mixed metrics dispositions never abort the table");
+        let table = table_section(&digest);
+        let rows: Vec<&str> = table
+            .lines()
+            .filter(|line| {
+                line.starts_with("| ")
+                    && !line.starts_with("| Session")
+                    && !line.starts_with("| ---")
+            })
+            .collect();
+        let names: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                row.split('|')
+                    .nth(1)
+                    .expect("a table row has a session cell")
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+
+        let mut expected_names: Vec<String> = vec![
+            "01-absent",
+            "02-malformed",
+            "03-wrong-schema",
+            "04-non-regular",
+            "05-retry",
+            "06-write-failed",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        for index in 0..15 {
+            expected_names.push(format!("10-newest-{index:02}"));
+        }
+
+        assert_eq!(
+            names, expected_names,
+            "only the fifteen newest plus every older incomplete session render in order: {digest}"
+        );
+        assert!(
+            !table.contains("00-complete"),
+            "an older complete session is excluded: {digest}"
+        );
+        assert!(has_line(table, "| 01-absent | absent | 0 | 0 | 0 |"));
+        assert!(has_line(table, "| 02-malformed | unusable | 0 | 0 | 0 |"));
+        assert!(has_line(
+            table,
+            "| 03-wrong-schema | unusable | 0 | 0 | 0 |"
+        ));
+        assert!(has_line(table, "| 04-non-regular | unusable | 0 | 0 | 0 |"));
+        assert!(has_line(table, "| 05-retry | retry: review | 0 | 0 | 0 |"));
+        assert!(has_line(
+            table,
+            "| 06-write-failed | write_failed: unspecified | 0 | 0 | 0 |"
+        ));
+        assert!(has_line(table, "| 10-newest-14 | complete | 9 | 6 | 9 |"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: malformed and non-regular trajectory entries are
+    /// skipped without aborting, a session with no usable records reports
+    /// zeroes, and a session with no trajectories directory does the same.
+    #[test]
+    fn when_diagnostic_digest_given_malformed_trajectories_then_skips_them_without_aborting() {
+        let root = scratch_dir("diagnose-table-trajectories");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        write_session_metrics(
+            &corpus,
+            "aa-mixed",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+        write_session_trajectory(
+            &corpus.join("aa-mixed"),
+            "a-usable.traj.json",
+            &aggregate_trajectory(5, 1, 1, 1, 1, 1),
+        );
+        let trajectories = corpus.join("aa-mixed").join("trajectories");
+        fs::write(
+            trajectories.join("b-malformed.traj.json"),
+            b"{\"steps_taken\": ",
+        )
+        .expect("the malformed trajectory should persist");
+        fs::create_dir_all(trajectories.join("c-non-regular.traj.json"))
+            .expect("a non-regular trajectory entry should be creatable");
+        write_session_trajectory(
+            &corpus.join("aa-mixed"),
+            "d-usable.traj.json",
+            &aggregate_trajectory(6, 2, 0, 0, 0, 3),
+        );
+        fs::write(trajectories.join("notes.txt"), b"not a trajectory")
+            .expect("a non-trajectory document should persist");
+
+        write_session_metrics(
+            &corpus,
+            "bb-no-directory",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+        write_session_metrics(
+            &corpus,
+            "cc-empty-directory",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+        fs::create_dir_all(corpus.join("cc-empty-directory").join("trajectories"))
+            .expect("an empty trajectories directory should be creatable");
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("unusable trajectories never abort the table");
+        let table = table_section(&digest);
+
+        assert_eq!(
+            table,
+            concat!(
+                "## Recent & Incomplete Sessions\n",
+                "\n",
+                "| Session | Outcome | Steps | Tool Failures | Compactions |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| aa-mixed | complete | 11 | 5 | 5 |\n",
+                "| bb-no-directory | complete | 0 | 0 | 0 |\n",
+                "| cc-empty-directory | complete | 0 | 0 | 0 |\n",
+            ),
+            "only usable trajectories contribute to the aggregates: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: regular files directly under the corpus and nested
+    /// directories inside a session are not sessions of their own.
+    #[test]
+    fn when_diagnostic_digest_given_regular_files_and_nested_dirs_then_excludes_them_from_table() {
+        let root = scratch_dir("diagnose-table-non-sessions");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        write_session_metrics(
+            &corpus,
+            "a-session",
+            &base_session("mid", TerminalOutcome::Complete, 10),
+        );
+        let nested = corpus.join("a-session");
+        write_session_metrics(
+            &nested,
+            "nested-session",
+            &base_session("mid", TerminalOutcome::Retry, 10),
+        );
+        write_session_trajectory(
+            &nested.join("nested-session"),
+            "only.traj.json",
+            &aggregate_trajectory(99, 99, 99, 99, 99, 99),
+        );
+
+        fs::write(
+            corpus.join("b-notes.json"),
+            serde_json::to_vec(&base_session("mid", TerminalOutcome::Retry, 10))
+                .expect("the regular file should serialize"),
+        )
+        .expect("the regular corpus file should persist");
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("non-session entries never abort the table");
+        let table = table_section(&digest);
+
+        assert_eq!(
+            table,
+            concat!(
+                "## Recent & Incomplete Sessions\n",
+                "\n",
+                "| Session | Outcome | Steps | Tool Failures | Compactions |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| a-session | complete | 0 | 0 | 0 |\n",
+            ),
+            "only direct child session directories render: {digest}"
+        );
+        assert!(
+            !table.contains("nested-session"),
+            "a nested directory is not a session of its own: {digest}"
+        );
+        assert!(
+            !table.contains("b-notes.json"),
+            "a regular corpus file is not a session: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a corpus whose newest session and newest
+    /// incomplete session differ expands both in full after the table, newest
+    /// first, and the document stays deterministic with one trailing newline.
+    #[test]
+    fn when_diagnostic_digest_given_corpus_with_distinct_newest_incomplete_then_appends_two_expansions_in_order()
+     {
+        let root = scratch_dir("diagnose-expansions-distinct");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        let mut retried = base_session("mid", TerminalOutcome::Retry, 2222);
+        retried.terminal_detail = Some("review".to_string());
+        write_session_metrics(&corpus, "01-incomplete", &retried);
+        write_session_metrics(
+            &corpus,
+            "02-newest",
+            &base_session("mid", TerminalOutcome::Complete, 1111),
+        );
+
+        let newest = render_session_digest(&corpus.join("02-newest"))
+            .expect("the newest session digest renders");
+        let incomplete = render_session_digest(&corpus.join("01-incomplete"))
+            .expect("the newest incomplete session digest renders");
+        assert_ne!(
+            newest, incomplete,
+            "the two expanded sessions must be distinguishable"
+        );
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("a corpus with sessions renders");
+        let newest_at = digest
+            .find(&newest)
+            .expect("the newest expansion is present");
+        let incomplete_at = digest
+            .find(&incomplete)
+            .expect("the newest incomplete expansion is present");
+        let table_at = digest
+            .find("## Recent & Incomplete Sessions")
+            .expect("the recent-sessions table is present");
+
+        assert!(
+            table_at < newest_at && newest_at < incomplete_at,
+            "the table precedes the newest expansion, which precedes the incomplete one: {digest}"
+        );
+        assert_eq!(
+            digest.matches("# Session Digest").count(),
+            2,
+            "exactly two sessions are expanded: {digest}"
+        );
+        assert!(
+            digest.ends_with(&format!("\n\n{newest}\n{incomplete}")),
+            "both expansions are appended verbatim in newest-first order: {digest}"
+        );
+        assert!(has_line(&digest, "- Elapsed: 1111 ms"));
+        assert!(has_line(&digest, "- Elapsed: 2222 ms"));
+        assert!(has_line(&digest, "- Terminal outcome: retry: review"));
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let repeated = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("the corpus renders deterministically");
+        assert_eq!(digest, repeated, "a fixed corpus tree renders identically");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: when the newest session is itself the newest
+    /// incomplete session, or every session is complete, exactly one expansion
+    /// is appended.
+    #[test]
+    fn when_diagnostic_digest_given_newest_is_newest_incomplete_then_appends_single_expansion() {
+        let root = scratch_dir("diagnose-expansions-single");
+        let coincident = root.join("coincident");
+        fs::create_dir_all(&coincident).expect("the corpus should be creatable");
+        write_session_metrics(
+            &coincident,
+            "01-complete",
+            &base_session("mid", TerminalOutcome::Complete, 1000),
+        );
+        let mut retried = base_session("mid", TerminalOutcome::Retry, 2000);
+        retried.terminal_detail = Some("review".to_string());
+        write_session_metrics(&coincident, "02-incomplete", &retried);
+
+        let newest = render_session_digest(&coincident.join("02-incomplete"))
+            .expect("the newest session digest renders");
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(coincident.clone()))
+            .expect("a corpus with sessions renders");
+
+        assert_eq!(
+            digest.matches("# Session Digest").count(),
+            1,
+            "the newest session is the newest incomplete session, so it expands once: {digest}"
+        );
+        assert!(
+            digest.ends_with(&format!("\n\n{newest}")),
+            "the single expansion is the newest session digest verbatim: {digest}"
+        );
+        assert!(has_line(&digest, "- Elapsed: 2000 ms"));
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let all_complete = root.join("all-complete");
+        fs::create_dir_all(&all_complete).expect("the corpus should be creatable");
+        write_session_metrics(
+            &all_complete,
+            "01-complete",
+            &base_session("mid", TerminalOutcome::Complete, 1000),
+        );
+        write_session_metrics(
+            &all_complete,
+            "02-complete",
+            &base_session("mid", TerminalOutcome::Complete, 2000),
+        );
+
+        let newest = render_session_digest(&all_complete.join("02-complete"))
+            .expect("the newest session digest renders");
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(all_complete.clone()))
+            .expect("a corpus with no incomplete session renders");
+
+        assert_eq!(
+            digest.matches("# Session Digest").count(),
+            1,
+            "a corpus with no incomplete session expands only its newest session: {digest}"
+        );
+        assert!(
+            digest.ends_with(&format!("\n\n{newest}")),
+            "the single expansion is the newest complete session digest verbatim: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge case: however many sessions a corpus holds, expansions stay capped
+    /// at two -- the newest session and the newest incomplete one.
+    #[test]
+    fn when_diagnostic_digest_given_large_corpus_then_never_expands_third_session() {
+        let root = scratch_dir("diagnose-expansions-large");
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).expect("the corpus should be creatable");
+
+        for index in 0..20 {
+            let retried = index % 3 == 0;
+            let outcome = if retried {
+                TerminalOutcome::Retry
+            } else {
+                TerminalOutcome::Complete
+            };
+            let mut metrics = base_session("mid", outcome, 1000 + index);
+            if retried {
+                metrics.terminal_detail = Some("review".to_string());
+            }
+            write_session_metrics(&corpus, &format!("session-{index:02}"), &metrics);
+        }
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("a large corpus renders");
+        let expansion_count = digest.matches("# Session Digest").count();
+
+        assert!(
+            expansion_count <= 2,
+            "no third session is ever expanded: {expansion_count} expansions in {digest}"
+        );
+        let newest = render_session_digest(&corpus.join("session-19"))
+            .expect("the newest session digest renders");
+        let newest_incomplete = render_session_digest(&corpus.join("session-18"))
+            .expect("the newest incomplete session digest renders");
+        assert!(
+            digest.ends_with(&format!("\n\n{newest}\n{newest_incomplete}")),
+            "only the newest and newest-incomplete sessions expand, in that order: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Boundary: an unreadable corpus root and an unreadable expansion session
+    /// both surface their own read error instead of a partial document. The
+    /// assertions are only meaningful where permissions are reliably enforced.
+    #[test]
+    fn when_diagnostic_digest_given_unreadable_expansion_session_then_propagates_error() {
+        let root = scratch_dir("diagnose-expansions-errors");
+        let corpus = root.join("corpus");
+        write_session_metrics(
+            &corpus,
+            "aa-readable",
+            &base_session("mid", TerminalOutcome::Complete, 1000),
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let denied = corpus.join("zz-denied");
+            fs::create_dir_all(&denied).expect("the denied session should be creatable");
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o000))
+                .expect("the session permissions should be settable");
+            let enforced = fs::read_dir(&denied).is_err();
+            if enforced {
+                let expected =
+                    fs::read_dir(&denied).expect_err("the denied session cannot be listed");
+                let error = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+                    .expect_err("an unreadable expansion session aborts the corpus digest");
+                assert_eq!(
+                    error.kind(),
+                    expected.kind(),
+                    "the expansion's own read error kind propagates unchanged"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    expected.to_string(),
+                    "the expansion's own read error text propagates unchanged"
+                );
+            }
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o755))
+                .expect("the session permissions should be restorable");
+
+            fs::set_permissions(&corpus, fs::Permissions::from_mode(0o000))
+                .expect("the corpus permissions should be settable");
+            let enforced = fs::read_dir(&corpus).is_err();
+            if enforced {
+                let expected =
+                    fs::read_dir(&corpus).expect_err("the denied corpus cannot be listed");
+                let error = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+                    .expect_err("an unreadable corpus root aborts the corpus digest");
+                assert_eq!(
+                    error.kind(),
+                    expected.kind(),
+                    "the corpus root's own read error kind propagates unchanged"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    expected.to_string(),
+                    "the corpus root's own read error text propagates unchanged"
+                );
+            }
+            fs::set_permissions(&corpus, fs::Permissions::from_mode(0o755))
+                .expect("the corpus permissions should be restorable");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A scripted transport double at the external HTTP boundary: it records
+    /// the URL of every request it is handed and answers with an empty success,
+    /// so a test observes whether the classifier boundary was touched at all
+    /// without ever reaching a network.
+    #[derive(Default)]
+    struct RecordingTransport {
+        sent: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::api::Transport for RecordingTransport {
+        fn send(
+            &self,
+            outgoing: &crate::api::Outgoing,
+        ) -> Result<crate::api::RawResponse, crate::api::CallError> {
+            self.sent
+                .lock()
+                .expect("the recording transport is never poisoned")
+                .push(outgoing.url.clone());
+            Ok(crate::api::RawResponse {
+                status: 200,
+                body: "{}".to_string(),
+            })
+        }
+    }
+
+    /// The URLs the recording transport was handed, in send order.
+    fn recorded_requests(transport: &RecordingTransport) -> Vec<String> {
+        transport
+            .sent
+            .lock()
+            .expect("the recording transport is never poisoned")
+            .clone()
+    }
+
+    /// A configuration with the optional classifier configured, sending through
+    /// the recording transport.
+    fn recording_jeff_config(transport: Arc<RecordingTransport>) -> Config {
+        let transport: Arc<dyn crate::api::Transport> = transport;
+        Config::new("http://mid.test/v1/chat/completions", "mid-model", None)
+            .with_jeff("http://jeff.test/v1/decisions", "jeff-model", None)
+            .with_transport(transport)
+    }
+
+    /// A configuration with no optional classifier, sending through the
+    /// recording transport.
+    fn recording_plain_config(transport: Arc<RecordingTransport>) -> Config {
+        let transport: Arc<dyn crate::api::Transport> = transport;
+        Config::new("http://mid.test/v1/chat/completions", "mid-model", None)
+            .with_transport(transport)
+    }
+
+    /// Write `count` direct child session directories, each holding one
+    /// analyzed complete run, under a corpus root.
+    fn write_complete_sessions(corpus: &Path, count: usize) {
+        for index in 1..=count {
+            write_session_metrics(
+                corpus,
+                &format!("session-{index:02}"),
+                &base_session("implement", TerminalOutcome::Complete, 1_500),
+            );
+        }
+    }
+
+    /// Core entry-point behavior: ten ascending child sessions are classified
+    /// by exactly one batch whose states run newest-first and whose three
+    /// Core entry-point behavior: ten ascending child sessions are classified
+    /// by one semantic batch whose compact states are exactly the newest-first
+    /// selection and whose three questions are the fixed triage questions in
+    /// order.
+    #[test]
+    fn when_corpus_classified_given_ten_sessions_then_sends_one_batch_newest_first_with_three_questions_in_order()
+     {
+        let root = scratch_dir("triage-ten-sessions");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 10);
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+
+        let classifier = scripted_classifier(&[
+            ("session-01", (0.10, "healthy", 1.0, 10)),
+            ("session-02", (0.10, "healthy", 1.0, 10)),
+            ("session-03", (0.10, "healthy", 1.0, 10)),
+            ("session-04", (0.10, "healthy", 1.0, 10)),
+            ("session-05", (0.10, "healthy", 1.0, 10)),
+            ("session-06", (0.10, "healthy", 1.0, 10)),
+            ("session-07", (0.10, "healthy", 1.0, 10)),
+            ("session-08", (0.10, "healthy", 1.0, 10)),
+            ("session-09", (0.10, "healthy", 1.0, 10)),
+            ("session-10", (0.10, "healthy", 1.0, 10)),
+        ]);
+        let config = scripted_classifier_config(classifier.clone(), None);
+        let plain = render_diagnostic_digest(&target).expect("the plain digest renders");
+        let enriched = render_enriched_diagnostic_digest(&target, &config)
+            .expect("the enriched digest renders");
+        assert!(
+            enriched.starts_with(&plain),
+            "the deterministic digest remains the prefix: {enriched}"
+        );
+
+        let requests = classifier.requests();
+        assert_eq!(
+            requests.len(),
+            10,
+            "the whole corpus is one semantic batch with one request per session"
+        );
+        let expected: Vec<String> = (1..=10)
+            .rev()
+            .map(|index| format!("session-{index:02}"))
+            .collect();
+        let mut newest_first = recorded_state_names(&requests);
+        newest_first.sort_by(|left, right| right.cmp(left));
+        assert_eq!(
+            newest_first, expected,
+            "the states are exactly the newest-first selection, ten down to one"
+        );
+
+        let questions = requests[0]
+            .questions
+            .as_array()
+            .expect("the request carries its questions as a JSON array");
+        assert_eq!(questions.len(), 3, "the batch asks exactly three questions");
+        assert_eq!(
+            questions[0]["name"], "silent_defect",
+            "the first question is the silent-defect predicate"
+        );
+        assert_eq!(questions[0]["type"], "predicate");
+        let choices: Vec<&str> = questions[1]["choices"]
+            .as_array()
+            .expect("the locus question carries its choices")
+            .iter()
+            .map(|choice| {
+                choice["value"]
+                    .as_str()
+                    .expect("every choice carries its value")
+            })
+            .collect();
+        assert_eq!(
+            questions[1]["name"], "failure_locus",
+            "the second question is the failure-locus choice"
+        );
+        assert_eq!(questions[1]["type"], "choice");
+        assert_eq!(
+            choices,
+            vec![
+                "healthy",
+                "plan_scope",
+                "ticket_slicing",
+                "code_gate",
+                "context_compaction",
+                "provider_tool",
+            ],
+            "the failure locus choices keep their exact order and vocabulary"
+        );
+        assert_eq!(
+            questions[2]["name"], "diagnostic_value",
+            "the third question is the diagnostic-value score"
+        );
+        assert_eq!(questions[2]["type"], "score");
+        assert_eq!(
+            questions[2]["levels"]
+                .as_array()
+                .expect("the score question carries its levels")
+                .len(),
+            5,
+            "the score exposes exactly levels one to five"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.questions == requests[0].questions),
+            "every request in the batch carries the same three questions in order"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The serialized byte length of one classifier state.
+    fn encoded_state_len(state: &serde_json::Value) -> usize {
+        serde_json::to_vec(state)
+            .expect("the compact state serializes")
+            .len()
+    }
+
+    /// Write one Markdown handoff document whose first line is the heading.
+    fn write_heading(session: &Path, file: &str, heading: &str) {
+        fs::write(session.join(file), format!("{heading}\n\nBody.\n"))
+            .expect("the handoff heading should persist");
+    }
+
+    /// Boundary: seventy child sessions select exactly the sixty-four newest,
+    /// Boundary: seventy child sessions select exactly the sixty-four newest,
+    /// excluding the six oldest by lexical name.
+    #[test]
+    fn when_corpus_classified_given_seventy_sessions_then_excludes_six_oldest_and_sends_newest_sixty_four()
+     {
+        let root = scratch_dir("triage-seventy-sessions");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 70);
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+
+        let transport = scripted_classifier_transport(|_| {
+            Ok(crate::api::RawResponse {
+                status: 200,
+                body: scripted_answer_body(ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                }),
+            })
+        });
+        let config = scripted_jeff_config(Arc::clone(&transport));
+        render_enriched_diagnostic_digest(&target, &config).expect("the enriched digest renders");
+
+        let requests = transport.requests();
+        let expected: Vec<String> = (7..=70)
+            .map(|index| format!("session-{index:02}"))
+            .collect();
+        assert_eq!(
+            sorted_recorded_state_names(&requests),
+            expected,
+            "exactly the sixty-four newest sessions are sent"
+        );
+        let names = sorted_recorded_state_names(&requests);
+        for index in 1..=6 {
+            let oldest = format!("session-{index:02}");
+            assert!(
+                !names.contains(&oldest),
+                "the oldest session {oldest} is excluded"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: a session with very long plan and change-summary
+    /// headings and a sibling without either both build states within the
+    /// Edge-case table: a session with very long plan and change-summary
+    /// headings and a sibling without either both build states within the
+    /// four-kibibyte cap instead of failing.
+    #[test]
+    fn when_session_state_built_given_long_or_absent_headings_then_stays_within_four_kibibytes_without_failing()
+     {
+        let root = scratch_dir("triage-long-headings");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 8);
+        let long_plan = format!("# {}", "plan-heading-".repeat(600));
+        let long_summary = format!("# {}", "summary-heading-".repeat(600));
+        write_heading(&corpus.join("session-08"), "plan.md", &long_plan);
+        write_heading(
+            &corpus.join("session-08"),
+            "change-summary.md",
+            &long_summary,
+        );
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+
+        let transport = scripted_classifier_transport(|_| {
+            Ok(crate::api::RawResponse {
+                status: 200,
+                body: scripted_answer_body(ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                }),
+            })
+        });
+        let config = scripted_jeff_config(Arc::clone(&transport));
+        render_enriched_diagnostic_digest(&target, &config)
+            .expect("long or absent headings never fail the digest");
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 8, "the corpus is one batch of eight states");
+        for request in &requests {
+            let encoded = encoded_state_len(&request.state);
+            assert!(
+                encoded <= 4096,
+                "every state stays within four kibibytes, got {encoded}: {}",
+                request.state
+            );
+        }
+
+        let long_state = requests
+            .iter()
+            .map(|request| &request.state)
+            .find(|state| state["session"] == "session-08")
+            .expect("the long-heading session is classified");
+        let plan_heading = long_state["plan_heading"]
+            .as_str()
+            .expect("the long plan heading is carried");
+        assert!(
+            plan_heading.len() < long_plan.len(),
+            "the long plan heading is truncated to fit"
+        );
+        assert!(
+            long_plan.starts_with(plan_heading),
+            "the truncated plan heading stays a known prefix"
+        );
+        let summary_heading = long_state["change_summary_heading"]
+            .as_str()
+            .expect("the long change-summary heading is carried");
+        assert!(
+            summary_heading.len() < long_summary.len(),
+            "the long change-summary heading is truncated to fit"
+        );
+        assert!(
+            long_summary.starts_with(summary_heading),
+            "the truncated change-summary heading stays a known prefix"
+        );
+
+        let absent_state = requests
+            .iter()
+            .map(|request| &request.state)
+            .find(|state| state["session"] == "session-07")
+            .expect("the heading-free session is classified");
+        for field in ["plan_heading", "change_summary_heading"] {
+            assert!(
+                absent_state.get(field).is_none()
+                    || absent_state[field].as_str().is_some_and(str::is_empty),
+                "an absent {field} is omitted or empty in the state: {absent_state}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Boundary: one corrupt metrics document is skipped rather than aborting
+    /// Boundary: one corrupt metrics document is skipped rather than aborting
+    /// the digest, and every readable sibling is still classified.
+    #[test]
+    fn when_corpus_classified_given_one_corrupt_session_then_skips_it_and_classifies_readable_siblings()
+     {
+        let root = scratch_dir("triage-corrupt-session");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 8);
+        let corrupt = corpus.join("session-09");
+        fs::create_dir_all(&corrupt).expect("the corrupt session should be creatable");
+        fs::write(corrupt.join(METRICS_FILE_NAME), b"{ not valid json")
+            .expect("the corrupt metrics document should persist");
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+
+        let transport = scripted_classifier_transport(|_| {
+            Ok(crate::api::RawResponse {
+                status: 200,
+                body: scripted_answer_body(ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                }),
+            })
+        });
+        let config = scripted_jeff_config(Arc::clone(&transport));
+        let enriched = render_enriched_diagnostic_digest(&target, &config)
+            .expect("one corrupt session never aborts the enriched digest");
+
+        let requests = transport.requests();
+        let expected: Vec<String> = (1..=8).map(|index| format!("session-{index:02}")).collect();
+        assert_eq!(
+            sorted_recorded_state_names(&requests),
+            expected,
+            "the readable siblings stay classified"
+        );
+        assert!(
+            !recorded_state_names(&requests).contains(&"session-09".to_string()),
+            "the corrupt session contributes no state"
+        );
+        assert!(
+            !enriched.is_empty(),
+            "the enriched digest still renders its deterministic prefix"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Contract and invariant check: every classified session contributes a
+    /// JSON object within the size cap that carries its own session name, even
+    /// Contract and invariant check: every classified session contributes a
+    /// JSON object within the size cap that carries its own session name, even
+    /// when its terminal detail is far too long to fit.
+    #[test]
+    fn when_corpus_classified_given_any_session_then_each_state_is_json_object_within_size_cap_carrying_session_name()
+     {
+        let root = scratch_dir("triage-state-contract");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 8);
+        let mut oversized = base_session("implement", TerminalOutcome::Complete, 1_500);
+        oversized.terminal_detail = Some("detail-".repeat(3_000));
+        write_session_metrics(&corpus, "session-08", &oversized);
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+
+        let transport = scripted_classifier_transport(|_| {
+            Ok(crate::api::RawResponse {
+                status: 200,
+                body: scripted_answer_body(ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                }),
+            })
+        });
+        let config = scripted_jeff_config(Arc::clone(&transport));
+        render_enriched_diagnostic_digest(&target, &config).expect("the enriched digest renders");
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 8, "every session contributes a state");
+        let expected: Vec<String> = (1..=8)
+            .rev()
+            .map(|index| format!("session-{index:02}"))
+            .collect();
+        let mut newest_first = recorded_state_names(&requests);
+        newest_first.sort_by(|left, right| right.cmp(left));
+        assert_eq!(
+            newest_first, expected,
+            "every session contributes its own named state"
+        );
+        for request in &requests {
+            let state = &request.state;
+            assert!(state.is_object(), "every state is a JSON object: {state}");
+            assert!(
+                state["session"]
+                    .as_str()
+                    .is_some_and(|name| !name.is_empty()),
+                "every state carries a non-empty session name: {state}"
+            );
+            let encoded = encoded_state_len(state);
+            assert!(
+                encoded <= 4096,
+                "every state stays within four kibibytes, got {encoded}: {state}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core entry-point behavior: a single-session target never reaches the
+    /// classifier, so a configured Jeff deployment still renders exactly the
+    /// plain session digest without sending a request.
+    #[test]
+    fn when_corpus_diagnosed_given_single_session_and_configured_classifier_then_matches_plain_digest_with_no_classifier_requests()
+     {
+        let root = scratch_dir("enriched-single-session");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 1);
+        let target = DiagnoseTarget::Session(corpus.join("session-01"));
+
+        let recording = Arc::new(RecordingTransport::default());
+        let config = recording_jeff_config(Arc::clone(&recording));
+        assert!(
+            config.has_jeff(),
+            "the configured-classifier case needs a Jeff block"
+        );
+
+        let plain = render_diagnostic_digest(&target).expect("the plain digest renders");
+        let enriched = render_enriched_diagnostic_digest(&target, &config)
+            .expect("the enriched digest renders");
+
+        assert_eq!(
+            enriched, plain,
+            "a single session renders the plain digest byte for byte"
+        );
+        assert!(
+            enriched.starts_with("# Session Digest\n"),
+            "the single session digest is rendered as-is: {enriched}"
+        );
+        assert!(
+            has_line(&enriched, "- Terminal outcome: complete"),
+            "the single session's known terminal state is rendered: {enriched}"
+        );
+        assert_eq!(
+            recorded_requests(&recording),
+            Vec::<String>::new(),
+            "a single session sends the classifier no request"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Boundary: seven child sessions sit one below the batch floor, so a
+    /// configured classifier is never asked and the corpus document is the
+    /// plain one byte for byte.
+    #[test]
+    fn when_corpus_diagnosed_given_seven_sessions_and_configured_classifier_then_matches_plain_digest_with_no_classifier_requests()
+     {
+        let root = scratch_dir("enriched-seven-sessions");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 7);
+        assert_eq!(
+            fs::read_dir(&corpus)
+                .expect("the corpus should be listable")
+                .count(),
+            7,
+            "the fixture holds exactly seven child sessions"
+        );
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+
+        let recording = Arc::new(RecordingTransport::default());
+        let config = recording_jeff_config(Arc::clone(&recording));
+        assert!(
+            config.has_jeff(),
+            "the configured-classifier case needs a Jeff block"
+        );
+
+        let plain = render_diagnostic_digest(&target).expect("the plain digest renders");
+        let enriched = render_enriched_diagnostic_digest(&target, &config)
+            .expect("the enriched digest renders");
+
+        assert_eq!(
+            enriched, plain,
+            "seven sessions render the plain digest byte for byte"
+        );
+        assert!(
+            has_line(&enriched, "| session-01 | complete | 0 | 0 | 0 |"),
+            "the plain session table is rendered: {enriched}"
+        );
+        assert_eq!(
+            recorded_requests(&recording),
+            Vec::<String>::new(),
+            "seven sessions send the classifier no request"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: a large corpus with no classifier configured, and a
+    /// missing corpus root with a configured one, both stay on the plain digest
+    /// and never send a request -- the second because zero child sessions is
+    /// below the batch floor.
+    #[test]
+    fn when_corpus_diagnosed_given_unconfigured_or_missing_corpus_then_matches_plain_digest_with_no_classifier_requests()
+     {
+        let root = scratch_dir("enriched-unconfigured-or-missing");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 8);
+        assert_eq!(
+            fs::read_dir(&corpus)
+                .expect("the corpus should be listable")
+                .count(),
+            8,
+            "the fixture holds exactly eight child sessions"
+        );
+
+        let recording = Arc::new(RecordingTransport::default());
+        let unconfigured = recording_plain_config(Arc::clone(&recording));
+        assert!(!unconfigured.has_jeff(), "the Jeff block must be absent");
+        assert!(
+            unconfigured.jeff_decision_handle().is_none(),
+            "an absent Jeff block yields no decision handle"
+        );
+
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+        let plain = render_diagnostic_digest(&target).expect("the plain digest renders");
+        let enriched = render_enriched_diagnostic_digest(&target, &unconfigured)
+            .expect("the enriched digest renders");
+
+        assert_eq!(
+            enriched, plain,
+            "an unconfigured classifier renders the plain digest byte for byte"
+        );
+        assert!(
+            has_line(&enriched, "| session-08 | complete | 0 | 0 | 0 |"),
+            "the plain session table is rendered: {enriched}"
+        );
+        assert_eq!(
+            recorded_requests(&recording),
+            Vec::<String>::new(),
+            "an unconfigured classifier is never asked"
+        );
+
+        let missing = root.join("absent");
+        let recording = Arc::new(RecordingTransport::default());
+        let configured = recording_jeff_config(Arc::clone(&recording));
+        assert!(
+            configured.has_jeff(),
+            "the missing-corpus case needs a configured classifier"
+        );
+        let target = DiagnoseTarget::Corpus(missing.clone());
+        let plain = render_diagnostic_digest(&target).expect("the zero-run digest renders");
+        let enriched = render_enriched_diagnostic_digest(&target, &configured)
+            .expect("the enriched zero-run digest renders");
+
+        assert_eq!(
+            enriched, plain,
+            "a missing corpus renders the plain zero-run digest byte for byte"
+        );
+        assert!(
+            has_line(&enriched, "- No sessions found."),
+            "the missing corpus states that no session exists: {enriched}"
+        );
+        assert_eq!(
+            recorded_requests(&recording),
+            Vec::<String>::new(),
+            "a missing corpus sends the classifier no request"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Boundary: a deterministic render that fails keeps its own error, even
+    /// when a classifier is configured, rather than becoming a fallback
+    /// document.
+    #[test]
+    fn when_corpus_diagnosed_given_unreadable_session_path_then_propagates_plain_digest_error_unchanged()
+     {
+        let root = scratch_dir("enriched-plain-error");
+        let file = root.join("not-a-directory.md");
+        fs::write(&file, "# not a session\n").expect("the regular file should persist");
+        let missing = root.join("missing-session");
+
+        let recording = Arc::new(RecordingTransport::default());
+        let config = recording_jeff_config(Arc::clone(&recording));
+
+        for path in [&file, &missing] {
+            let expected = fs::read_dir(path).expect_err("the session path cannot be listed");
+            let plain_error = render_diagnostic_digest(&DiagnoseTarget::Session(path.clone()))
+                .expect_err("the plain digest cannot render");
+            let error =
+                render_enriched_diagnostic_digest(&DiagnoseTarget::Session(path.clone()), &config)
+                    .expect_err("the enriched digest cannot render");
+
+            assert_eq!(
+                error.kind(),
+                expected.kind(),
+                "the unreadable path's own error kind is propagated unchanged"
+            );
+            assert_eq!(
+                error.to_string(),
+                expected.to_string(),
+                "the unreadable path's own error text is propagated unchanged"
+            );
+            assert_eq!(
+                error.kind(),
+                plain_error.kind(),
+                "the plain digest's error kind is propagated unchanged"
+            );
+            assert_eq!(
+                error.to_string(),
+                plain_error.to_string(),
+                "the plain digest's error text is propagated unchanged"
+            );
+        }
+        assert_eq!(
+            recorded_requests(&recording),
+            Vec::<String>::new(),
+            "a failed plain render sends the classifier no request"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Regression: a corpus that already existed before the enriched entry
+    /// point still renders the exact same plain document -- the same analyzed
+    /// and skipped preamble, the same known mode row, the same session table
+    /// and the same newest-session expansion.
+    #[test]
+    fn when_plain_digest_rendered_given_preexisting_corpus_then_output_remains_unchanged() {
+        let root = scratch_dir("plain-digest-regression");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 2);
+
+        let digest = render_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()))
+            .expect("the plain corpus digest renders");
+
+        assert!(
+            digest.starts_with(
+                "2 runs analyzed, 0 metrics files skipped\n\n# ejaj Execution Metrics\n"
+            ),
+            "the scorecard preamble and heading are unchanged: {digest}"
+        );
+        assert!(
+            has_line(&digest, "| implement | 2 | 2 | 100.0% |"),
+            "the known mode row is unchanged: {digest}"
+        );
+        assert_eq!(
+            table_section(&digest),
+            concat!(
+                "## Recent & Incomplete Sessions\n",
+                "\n",
+                "| Session | Outcome | Steps | Tool Failures | Compactions |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| session-01 | complete | 0 | 0 | 0 |\n",
+                "| session-02 | complete | 0 | 0 | 0 |\n",
+            ),
+            "the session table is unchanged: {digest}"
+        );
+        assert!(
+            digest.ends_with(concat!(
+                "\n\n# Session Digest\n",
+                "\n",
+                "## Handoff Artifacts\n",
+                "\n",
+                "- None present.\n",
+                "\n",
+                "## Terminal State\n",
+                "\n",
+                "- Terminal outcome: complete\n",
+                "- Elapsed: 1500 ms\n",
+                "- Spec: not reached\n",
+                "- Tickets: not reached\n",
+                "- Triage: not reached\n",
+                "- Review: not reached\n",
+                "- Summary: not reached\n",
+                "\n",
+                "## Queue Status\n",
+                "\n",
+                "- Queue status: absent (tickets/queue-status.json).\n",
+                "\n",
+                "## Trajectories\n",
+                "\n",
+                "- None recorded.\n",
+                "\n",
+                "## Error Samples\n",
+                "\n",
+                "- None recorded.\n",
+                "\n",
+                "## Spill Inventory\n",
+                "\n",
+                "- None recorded.\n",
+            )),
+            "the newest-session expansion is unchanged: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the plain digest still ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// One session's scripted classifier answer: silent-defect probability,
+    /// failure locus, diagnostic value and Jeff input tokens.
+    type ScriptedClassification = (f64, &'static str, f64, u64);
+
+    /// A script of literal per-session answers that becomes a scripted
+    /// classifier transport.
+    #[derive(Clone)]
+    struct ScriptedAnswerSet {
+        transport: Arc<ScriptedClassifierTransport>,
+    }
+
+    impl ScriptedAnswerSet {
+        /// Every request this script's transport received, in send order.
+        fn requests(&self) -> Vec<RecordedClassifierRequest> {
+            self.transport.requests()
+        }
+    }
+
+    impl IntoScriptedTransport for ScriptedAnswerSet {
+        fn into_transport(self) -> Arc<ScriptedClassifierTransport> {
+            self.transport
+        }
+    }
+
+    /// A script of arbitrary per-session responses that becomes a scripted
+    /// classifier transport.
+    #[derive(Clone)]
+    struct ScriptedResponder {
+        transport: Arc<ScriptedClassifierTransport>,
+    }
+
+    impl IntoScriptedTransport for ScriptedResponder {
+        fn into_transport(self) -> Arc<ScriptedClassifierTransport> {
+            self.transport
+        }
+    }
+
+    /// A script that can become the shared transport of a Jeff configuration.
+    trait IntoScriptedTransport {
+        fn into_transport(self) -> Arc<ScriptedClassifierTransport>;
+    }
+
+    /// The three well-formed classifier answers for one session.
+    fn classification_answers(
+        silent_defect: f64,
+        failure_locus: &str,
+        diagnostic_value: f64,
+    ) -> BTreeMap<String, crate::llm::decisions::DecisionAnswer> {
+        BTreeMap::from([
+            (
+                "silent_defect".to_string(),
+                crate::llm::decisions::DecisionAnswer::Bool {
+                    probability: silent_defect,
+                },
+            ),
+            (
+                "failure_locus".to_string(),
+                crate::llm::decisions::DecisionAnswer::Choice {
+                    choice: failure_locus.to_string(),
+                    confidence: 1.0,
+                    probabilities: BTreeMap::new(),
+                },
+            ),
+            (
+                "diagnostic_value".to_string(),
+                crate::llm::decisions::DecisionAnswer::Score {
+                    score: diagnostic_value,
+                    confidence: 1.0,
+                },
+            ),
+        ])
+    }
+
+    /// Build a scripted classifier from literal per-session answers.
+    fn scripted_classifier(answers: &[(&str, ScriptedClassification)]) -> ScriptedAnswerSet {
+        let converted: Vec<(&str, ScriptedAnswer)> = answers
+            .iter()
+            .map(
+                |(name, (silent_defect, failure_locus, diagnostic_value, input_tokens))| {
+                    (
+                        *name,
+                        ScriptedAnswer {
+                            silent_defect: *silent_defect,
+                            failure_locus,
+                            diagnostic_value: *diagnostic_value,
+                            input_tokens: *input_tokens,
+                        },
+                    )
+                },
+            )
+            .collect();
+        ScriptedAnswerSet {
+            transport: scripted_answers_transport(&converted),
+        }
+    }
+
+    /// Wrap an arbitrary per-session answer closure at the external decisions
+    /// boundary, encoding each returned response as its decisions wire body.
+    fn scripted_responder(
+        respond: impl Fn(&str) -> Result<crate::llm::decisions::DecisionResponse, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> ScriptedResponder {
+        let transport = scripted_classifier_transport(move |name| match respond(name) {
+            Ok(response) => Ok(crate::api::RawResponse {
+                status: 200,
+                body: decisions_response_body(&response),
+            }),
+            Err(message) => Err(crate::api::CallError::Transport(message)),
+        });
+        ScriptedResponder { transport }
+    }
+
+    /// Encode one decoded decisions response as the wire body that would carry
+    /// it, so a scripted responder exercises the real decoder.
+    fn decisions_response_body(response: &crate::llm::decisions::DecisionResponse) -> String {
+        let answers: Vec<serde_json::Value> = response
+            .answers
+            .iter()
+            .map(|(name, answer)| match answer {
+                crate::llm::decisions::DecisionAnswer::Bool { probability } => {
+                    serde_json::json!({
+                        "name": name,
+                        "type": "predicate",
+                        "probability": probability,
+                    })
+                }
+                crate::llm::decisions::DecisionAnswer::Choice {
+                    choice,
+                    confidence,
+                    probabilities,
+                } => serde_json::json!({
+                    "name": name,
+                    "type": "choice",
+                    "choice": choice,
+                    "confidence": confidence,
+                    "probabilities": probabilities,
+                }),
+                crate::llm::decisions::DecisionAnswer::Score { score, confidence } => {
+                    serde_json::json!({
+                        "name": name,
+                        "type": "score",
+                        "score": score,
+                        "confidence": confidence,
+                    })
+                }
+            })
+            .collect();
+        serde_json::json!({
+            "answers": answers,
+            "usage": { "input_tokens": response.usage.input_tokens },
+        })
+        .to_string()
+    }
+
+    /// A configuration whose Jeff transport is the scripted classifier,
+    /// optionally carrying the given per-million input rate.
+    fn scripted_classifier_config(
+        script: impl IntoScriptedTransport,
+        rate: Option<&str>,
+    ) -> Config {
+        match rate {
+            Some(rate) => priced_scripted_jeff_config(script.into_transport(), rate),
+            None => scripted_jeff_config(script.into_transport()),
+        }
+    }
+
+    /// One answer a scripted classifier transport serves for a named session.
+    #[derive(Clone, Copy)]
+    struct ScriptedAnswer {
+        silent_defect: f64,
+        failure_locus: &'static str,
+        diagnostic_value: f64,
+        input_tokens: u64,
+    }
+
+    /// One decisions request the scripted transport received: the compact
+    /// state and the questions exactly as they crossed the external boundary.
+    #[derive(Clone)]
+    struct RecordedClassifierRequest {
+        state: serde_json::Value,
+        questions: serde_json::Value,
+    }
+
+    /// A transport double at the external HTTP boundary: it serves one
+    /// decisions response per compact state from a scripted per-session answer,
+    /// so the real batch runner and decoder run end-to-end without a network.
+    type ClassifierResponder =
+        dyn Fn(&str) -> Result<crate::api::RawResponse, crate::api::CallError> + Send + Sync;
+
+    struct ScriptedClassifierTransport {
+        requests: std::sync::Mutex<Vec<RecordedClassifierRequest>>,
+        answer: Box<ClassifierResponder>,
+    }
+
+    impl ScriptedClassifierTransport {
+        /// Every request the transport received, in send order.
+        fn requests(&self) -> Vec<RecordedClassifierRequest> {
+            self.requests
+                .lock()
+                .expect("the scripted classifier transport is never poisoned")
+                .clone()
+        }
+    }
+
+    impl crate::api::Transport for ScriptedClassifierTransport {
+        fn send(
+            &self,
+            outgoing: &crate::api::Outgoing,
+        ) -> Result<crate::api::RawResponse, crate::api::CallError> {
+            let encoded = outgoing
+                .body
+                .get("input")
+                .and_then(serde_json::Value::as_str)
+                .expect("a decisions request carries its encoded state");
+            let state: serde_json::Value =
+                serde_json::from_str(encoded).expect("a decisions request carries a JSON state");
+            let questions = outgoing
+                .body
+                .get("questions")
+                .cloned()
+                .expect("a decisions request carries its questions");
+            let name = state
+                .get("session")
+                .and_then(serde_json::Value::as_str)
+                .expect("every classifier state carries its session name")
+                .to_string();
+            self.requests
+                .lock()
+                .expect("the scripted classifier transport is never poisoned")
+                .push(RecordedClassifierRequest { state, questions });
+            (self.answer)(&name)
+        }
+    }
+
+    /// Build a scripted classifier transport from an arbitrary per-session
+    /// responder.
+    fn scripted_classifier_transport(
+        answer: impl Fn(&str) -> Result<crate::api::RawResponse, crate::api::CallError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Arc<ScriptedClassifierTransport> {
+        Arc::new(ScriptedClassifierTransport {
+            requests: std::sync::Mutex::new(Vec::new()),
+            answer: Box::new(answer),
+        })
+    }
+
+    /// The decisions wire body a well-formed answer crosses the boundary as.
+    fn scripted_answer_body(answer: ScriptedAnswer) -> String {
+        serde_json::json!({
+            "answers": [
+                {
+                    "name": "silent_defect",
+                    "type": "predicate",
+                    "probability": answer.silent_defect,
+                },
+                {
+                    "name": "failure_locus",
+                    "type": "choice",
+                    "choice": answer.failure_locus,
+                    "confidence": 1.0,
+                    "probabilities": {},
+                },
+                {
+                    "name": "diagnostic_value",
+                    "type": "score",
+                    "score": answer.diagnostic_value,
+                    "confidence": 1.0,
+                },
+            ],
+            "usage": { "input_tokens": answer.input_tokens },
+        })
+        .to_string()
+    }
+
+    /// Build a scripted transport whose per-session answer is fixed.
+    fn scripted_answers_transport(
+        answers: &[(&str, ScriptedAnswer)],
+    ) -> Arc<ScriptedClassifierTransport> {
+        let answers: BTreeMap<String, ScriptedAnswer> = answers
+            .iter()
+            .map(|(name, answer)| ((*name).to_string(), *answer))
+            .collect();
+        scripted_classifier_transport(move |name| {
+            let answer = answers
+                .get(name)
+                .unwrap_or_else(|| panic!("the fixture scripts an answer for {name}"));
+            Ok(crate::api::RawResponse {
+                status: 200,
+                body: scripted_answer_body(*answer),
+            })
+        })
+    }
+
+    /// A Jeff configuration whose shared transport is the scripted classifier.
+    fn scripted_jeff_config(transport: Arc<ScriptedClassifierTransport>) -> Config {
+        let transport: Arc<dyn crate::api::Transport> = transport;
+        Config::new("http://mid.test/v1/chat/completions", "mid-model", None)
+            .with_jeff("http://jeff.test/v1/decisions", "jeff-model", None)
+            .with_transport(transport)
+    }
+
+    /// A resolved Jeff configuration carrying a per-million input price, with
+    /// the scripted classifier as its shared transport.
+    fn priced_scripted_jeff_config(
+        transport: Arc<ScriptedClassifierTransport>,
+        rate: &str,
+    ) -> Config {
+        let values = [
+            ("LLM_MID_URL", "http://mid.test/v1/chat/completions"),
+            ("LLM_MID_MODEL", "mid-model"),
+            ("LLM_SMOLL_MODEL", "smoll-model"),
+            ("LLM_SMOLL_API_KEY", "sk-smoll"),
+            ("LLM_JEFF_URL", "http://jeff.test/v1/decisions"),
+            ("LLM_JEFF_MODEL", "jeff-model"),
+            ("LLM_JEFF_INPUT_PRICE_PER_MILLION_USD", rate),
+        ];
+        let environment = |name: &str| {
+            values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        };
+        let transport: Arc<dyn crate::api::Transport> = transport;
+        Config::from_environment(&environment)
+            .expect("the priced scripted classifier configuration resolves")
+            .with_transport(transport)
+    }
+
+    /// The session names each recorded request carried, in send order.
+    fn recorded_state_names(requests: &[RecordedClassifierRequest]) -> Vec<String> {
+        requests
+            .iter()
+            .map(|request| {
+                request.state["session"]
+                    .as_str()
+                    .expect("every recorded state carries its session name")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The session names each recorded request carried, sorted ascending so a
+    /// concurrent batch can be compared without depending on send order.
+    fn sorted_recorded_state_names(requests: &[RecordedClassifierRequest]) -> Vec<String> {
+        let mut names = recorded_state_names(requests);
+        names.sort();
+        names
+    }
+
+    /// The scripted short intro line that precedes every verbatim exemplar
+    /// expansion.
+    const EXEMPLAR_INTRO: &str = "The following sessions carry the highest diagnostic value across distinct failure loci and are expanded verbatim below.";
+
+    /// Write one analyzed session per literal name and outcome.
+    fn write_classified_sessions(corpus: &Path, sessions: &[(&str, TerminalOutcome)]) {
+        for (name, outcome) in sessions {
+            write_session_metrics(corpus, name, &base_session("implement", *outcome, 1_500));
+        }
+    }
+
+    /// The text from one semantic heading up to the next level-two heading, or
+    /// the end of the document for the final section.
+    fn semantic_section<'a>(digest: &'a str, heading: &str) -> &'a str {
+        let start = digest
+            .find(heading)
+            .unwrap_or_else(|| panic!("the digest must contain {heading}"));
+        let content = start + heading.len();
+        let end = digest[content..]
+            .find("\n## ")
+            .map(|offset| content + offset + 1)
+            .unwrap_or(digest.len());
+        &digest[start..end]
+    }
+
+    /// Core entry-point behavior: a classified corpus renders the deterministic
+    /// digest unchanged as its prefix, then a triage section whose per-locus
+    /// counts sum to the eight classified sessions and whose token line sums
+    /// Core entry-point behavior: a classified corpus renders the deterministic
+    /// digest unchanged as its prefix, then a triage section listing one line
+    /// per non-zero failure locus and summing every response's Jeff input
+    /// tokens.
+    #[test]
+    fn when_corpus_diagnosed_given_classified_sessions_then_starts_with_plain_digest_and_reports_locus_counts_and_token_sum()
+     {
+        let root = scratch_dir("semantic-triage-counts");
+        let corpus = root.join("corpus");
+        write_classified_sessions(
+            &corpus,
+            &[
+                ("session-01", TerminalOutcome::Complete),
+                ("session-02", TerminalOutcome::Complete),
+                ("session-03", TerminalOutcome::Complete),
+                ("session-04", TerminalOutcome::Complete),
+                ("session-05", TerminalOutcome::Complete),
+                ("session-06", TerminalOutcome::Complete),
+                ("session-07", TerminalOutcome::Complete),
+                ("session-08", TerminalOutcome::Complete),
+            ],
+        );
+        let transport = scripted_answers_transport(&[
+            (
+                "session-01",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 3.0,
+                    input_tokens: 100,
+                },
+            ),
+            (
+                "session-02",
+                ScriptedAnswer {
+                    silent_defect: 0.20,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 200,
+                },
+            ),
+            (
+                "session-03",
+                ScriptedAnswer {
+                    silent_defect: 0.30,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 5.0,
+                    input_tokens: 300,
+                },
+            ),
+            (
+                "session-04",
+                ScriptedAnswer {
+                    silent_defect: 0.40,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 2.0,
+                    input_tokens: 400,
+                },
+            ),
+            (
+                "session-05",
+                ScriptedAnswer {
+                    silent_defect: 0.50,
+                    failure_locus: "ticket_slicing",
+                    diagnostic_value: 4.0,
+                    input_tokens: 500,
+                },
+            ),
+            (
+                "session-06",
+                ScriptedAnswer {
+                    silent_defect: 0.60,
+                    failure_locus: "code_gate",
+                    diagnostic_value: 4.5,
+                    input_tokens: 600,
+                },
+            ),
+            (
+                "session-07",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "context_compaction",
+                    diagnostic_value: 1.5,
+                    input_tokens: 700,
+                },
+            ),
+            (
+                "session-08",
+                ScriptedAnswer {
+                    silent_defect: 0.20,
+                    failure_locus: "provider_tool",
+                    diagnostic_value: 2.5,
+                    input_tokens: 800,
+                },
+            ),
+        ]);
+        let config = scripted_jeff_config(Arc::clone(&transport));
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+
+        let plain = render_diagnostic_digest(&target).expect("the plain digest renders");
+        let digest = render_enriched_diagnostic_digest(&target, &config)
+            .expect("the enriched digest renders");
+
+        assert!(
+            digest.starts_with(&plain),
+            "the deterministic digest is the exact prefix: {digest}"
+        );
+        assert!(
+            digest[plain.len()..].starts_with("\n## Semantic Corpus Triage\n"),
+            "semantic triage follows the deterministic digest after a blank line: {digest}"
+        );
+        let triage = semantic_section(&digest, "## Semantic Corpus Triage");
+        assert!(
+            has_line(triage, "- Classified sessions: 8"),
+            "all eight sessions are classified: {triage}"
+        );
+        for (locus, count) in [
+            ("healthy", 2),
+            ("plan_scope", 2),
+            ("ticket_slicing", 1),
+            ("code_gate", 1),
+            ("context_compaction", 1),
+            ("provider_tool", 1),
+        ] {
+            assert!(
+                has_line(triage, &format!("- {locus}: {count}")),
+                "the {locus} count is {count}: {triage}"
+            );
+        }
+        assert!(
+            has_line(triage, "- Jeff input tokens: 3600"),
+            "the token line sums every response's input tokens: {triage}"
+        );
+        assert!(
+            !triage.contains("Estimated cost"),
+            "an unpriced classifier reports only tokens: {triage}"
+        );
+        assert_eq!(
+            recorded_state_names(&transport.requests()).len(),
+            8,
+            "every classified session crosses the real transport exactly once"
+        );
+        let flagged = semantic_section(&digest, "## Flagged False-Green Sessions");
+        assert!(
+            has_line(flagged, "- None flagged."),
+            "a corpus below the threshold flags no session: {flagged}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: a priced classifier reports the six-decimal estimated
+    /// cost of the summed input tokens at the configured rate, while an
+    /// Edge-case table: a priced classifier reports the six-decimal estimated
+    /// cost of the summed input tokens at the configured rate, while an
+    /// unpriced classifier reports only the tokens.
+    #[test]
+    fn when_triage_rendered_given_priced_classifier_then_shows_six_decimal_cost_and_given_unpriced_then_omits_cost()
+     {
+        let root = scratch_dir("semantic-triage-cost");
+        let corpus = root.join("corpus");
+        write_classified_sessions(
+            &corpus,
+            &[
+                ("session-01", TerminalOutcome::Complete),
+                ("session-02", TerminalOutcome::Complete),
+                ("session-03", TerminalOutcome::Complete),
+                ("session-04", TerminalOutcome::Complete),
+                ("session-05", TerminalOutcome::Complete),
+                ("session-06", TerminalOutcome::Complete),
+                ("session-07", TerminalOutcome::Complete),
+                ("session-08", TerminalOutcome::Complete),
+            ],
+        );
+        let answers = [
+            (
+                "session-01",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10_000,
+                },
+            ),
+            (
+                "session-02",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 20_000,
+                },
+            ),
+            (
+                "session-03",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 30_000,
+                },
+            ),
+            (
+                "session-04",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 63_456,
+                },
+            ),
+            (
+                "session-05",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 0,
+                },
+            ),
+            (
+                "session-06",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 0,
+                },
+            ),
+            (
+                "session-07",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 0,
+                },
+            ),
+            (
+                "session-08",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 0,
+                },
+            ),
+        ];
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+
+        let priced = priced_scripted_jeff_config(scripted_answers_transport(&answers), "4.25");
+        assert_eq!(priced.jeff_input_price(), Some(4.25));
+        let priced_digest = render_enriched_diagnostic_digest(&target, &priced)
+            .expect("the priced enriched digest renders");
+        let priced_triage = semantic_section(&priced_digest, "## Semantic Corpus Triage");
+        assert!(
+            has_line(priced_triage, "- Jeff input tokens: 123456"),
+            "the priced triage sums the tokens: {priced_triage}"
+        );
+        assert!(
+            has_line(priced_triage, "- Estimated cost: $0.524688"),
+            "123456 tokens at 4.25 per million is $0.524688: {priced_triage}"
+        );
+
+        let unpriced = scripted_jeff_config(scripted_answers_transport(&answers));
+        assert_eq!(unpriced.jeff_input_price(), None);
+        let unpriced_digest = render_enriched_diagnostic_digest(&target, &unpriced)
+            .expect("the unpriced enriched digest renders");
+        let unpriced_triage = semantic_section(&unpriced_digest, "## Semantic Corpus Triage");
+        assert!(
+            has_line(unpriced_triage, "- Jeff input tokens: 123456"),
+            "the unpriced triage reports the tokens: {unpriced_triage}"
+        );
+        assert!(
+            !unpriced_triage.contains("Estimated cost"),
+            "an unpriced classifier omits the cost line: {unpriced_triage}"
+        );
+        let unpriced_exemplars = semantic_tail(&unpriced_digest, "## Semantic Exemplars");
+        assert!(
+            has_line(unpriced_exemplars, "- None selected."),
+            "a healthy-only corpus selects no exemplar: {unpriced_exemplars}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The text from one semantic heading through the end of the document,
+    /// used for the final exemplar section whose expansions carry their own
+    /// level-two headings.
+    fn semantic_tail<'a>(digest: &'a str, heading: &str) -> &'a str {
+        let start = digest
+            .find(heading)
+            .unwrap_or_else(|| panic!("the digest must contain {heading}"));
+        &digest[start..]
+    }
+
+    /// The level-three exemplar labels in document order.
+    fn exemplar_labels(section: &str) -> Vec<&str> {
+        section
+            .lines()
+            .filter(|line| line.starts_with("### "))
+            .collect()
+    }
+
+    /// Boundary: the false-green flag fires at exactly 0.70 for a nominally
+    /// complete session, not at 0.69, and never for a non-complete session
+    /// Boundary: the false-green flag fires at exactly 0.70 for a nominally
+    /// complete session, not at 0.69, and never for a non-complete session
+    /// however high its silent-defect probability.
+    #[test]
+    fn when_false_green_checked_given_probabilities_around_threshold_then_flags_only_nominally_complete_at_or_above_point_seven_zero()
+     {
+        let root = scratch_dir("semantic-false-green-threshold");
+        let corpus = root.join("corpus");
+        write_classified_sessions(
+            &corpus,
+            &[
+                ("session-01", TerminalOutcome::Complete),
+                ("session-02", TerminalOutcome::Complete),
+                ("session-03", TerminalOutcome::Complete),
+                ("session-04", TerminalOutcome::Retry),
+                ("session-05", TerminalOutcome::Complete),
+                ("session-06", TerminalOutcome::Complete),
+                ("session-07", TerminalOutcome::Complete),
+                ("session-08", TerminalOutcome::Complete),
+            ],
+        );
+        let transport = scripted_answers_transport(&[
+            (
+                "session-01",
+                ScriptedAnswer {
+                    silent_defect: 0.70,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 3.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-02",
+                ScriptedAnswer {
+                    silent_defect: 0.69,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 2.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-03",
+                ScriptedAnswer {
+                    silent_defect: 0.95,
+                    failure_locus: "code_gate",
+                    diagnostic_value: 5.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-04",
+                ScriptedAnswer {
+                    silent_defect: 0.95,
+                    failure_locus: "provider_tool",
+                    diagnostic_value: 4.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-05",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-06",
+                ScriptedAnswer {
+                    silent_defect: 0.95,
+                    failure_locus: "provider_tool",
+                    diagnostic_value: 4.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-07",
+                ScriptedAnswer {
+                    silent_defect: 0.30,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-08",
+                ScriptedAnswer {
+                    silent_defect: 0.40,
+                    failure_locus: "healthy",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                },
+            ),
+        ]);
+        let config = scripted_jeff_config(Arc::clone(&transport));
+        let digest =
+            render_enriched_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()), &config)
+                .expect("the enriched digest renders");
+
+        let flagged = semantic_section(&digest, "## Flagged False-Green Sessions");
+        assert_eq!(
+            flagged,
+            concat!(
+                "## Flagged False-Green Sessions\n",
+                "\n",
+                "- session-03: silent-defect probability 0.95\n",
+                "- session-06: silent-defect probability 0.95\n",
+                "- session-01: silent-defect probability 0.70\n",
+                "\n",
+            ),
+            "only the complete sessions at or above 0.70 are flagged, highest first: {flagged}"
+        );
+        assert!(
+            !flagged.contains("session-02"),
+            "0.69 stays below the flag threshold: {flagged}"
+        );
+        assert!(
+            !flagged.contains("session-04"),
+            "a non-complete session is never flagged false-green: {flagged}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core behavior: exemplars take one session per non-healthy cluster, order
+    /// equal scores by ascending session name, expand neither a healthy session
+    /// nor any session twice, and append the top flagged false-green session
+    /// Core behavior: exemplars take one session per non-healthy cluster, order
+    /// equal scores by ascending session name, expand neither a healthy session
+    /// nor any session twice, and append the top flagged false-green session
+    /// when it is not already chosen. A short intro line precedes the first
+    /// verbatim expansion.
+    #[test]
+    fn when_exemplars_chosen_given_equal_scores_and_few_clusters_then_applies_name_order_and_never_expands_healthy_or_twice()
+     {
+        let root = scratch_dir("semantic-exemplar-tie");
+        let corpus = root.join("corpus");
+        write_classified_sessions(
+            &corpus,
+            &[
+                ("session-01", TerminalOutcome::Complete),
+                ("session-02", TerminalOutcome::Complete),
+                ("session-03", TerminalOutcome::Complete),
+                ("session-04", TerminalOutcome::Complete),
+                ("session-05", TerminalOutcome::Complete),
+                ("session-06", TerminalOutcome::Complete),
+                ("session-07", TerminalOutcome::Complete),
+                ("session-08", TerminalOutcome::Complete),
+            ],
+        );
+        let transport = scripted_answers_transport(&[
+            (
+                "session-01",
+                ScriptedAnswer {
+                    silent_defect: 0.71,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 1.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-02",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "code_gate",
+                    diagnostic_value: 4.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-03",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 2.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-04",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 5.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-05",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 4.9,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-06",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 4.8,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-07",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "plan_scope",
+                    diagnostic_value: 4.0,
+                    input_tokens: 10,
+                },
+            ),
+            (
+                "session-08",
+                ScriptedAnswer {
+                    silent_defect: 0.10,
+                    failure_locus: "healthy",
+                    diagnostic_value: 5.0,
+                    input_tokens: 10,
+                },
+            ),
+        ]);
+        let config = scripted_jeff_config(Arc::clone(&transport));
+        let digest =
+            render_enriched_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()), &config)
+                .expect("the enriched digest renders");
+
+        let exemplars = semantic_tail(&digest, "## Semantic Exemplars");
+        assert!(
+            exemplars.starts_with(&format!(
+                "## Semantic Exemplars\n\n{EXEMPLAR_INTRO}\n\n### session-02"
+            )),
+            "a short intro line precedes the first verbatim expansion: {exemplars}"
+        );
+        assert_eq!(
+            exemplar_labels(exemplars),
+            vec![
+                "### session-02 (code_gate, diagnostic_value 4.00)",
+                "### session-07 (plan_scope, diagnostic_value 4.00)",
+                "### session-01 (plan_scope, diagnostic_value 1.00)",
+            ],
+            "only the two available non-healthy clusters and the flagged session expand: {exemplars}"
+        );
+        assert_eq!(
+            exemplars.matches("# Session Digest").count(),
+            3,
+            "each chosen session is expanded exactly once: {exemplars}"
+        );
+        for healthy in ["session-04", "session-05", "session-06", "session-08"] {
+            assert!(
+                !exemplars.contains(&format!("### {healthy} (")),
+                "healthy session {healthy} is never an exemplar: {exemplars}"
+            );
+        }
+        for label in exemplar_labels(exemplars) {
+            assert_eq!(
+                exemplars.matches(label).count(),
+                1,
+                "the exemplar {label} is expanded once: {exemplars}"
+            );
+        }
+        assert!(
+            !exemplars.contains("(healthy,"),
+            "healthy is never an exemplar cluster: {exemplars}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Boundary: three non-healthy clusters plus one separate flagged session
+    /// expand four sessions at most, while a flagged session already among the
+    /// three clusters is never expanded a second time.
+    #[test]
+    fn when_exemplars_chosen_given_three_clusters_and_a_flagged_session_then_caps_expansions_at_four_without_duplicates()
+     {
+        let root = scratch_dir("semantic-exemplar-budget");
+        let corpus = root.join("corpus");
+        write_classified_sessions(
+            &corpus,
+            &[
+                ("session-01", TerminalOutcome::Complete),
+                ("session-02", TerminalOutcome::Complete),
+                ("session-03", TerminalOutcome::Complete),
+                ("session-04", TerminalOutcome::Complete),
+                ("session-05", TerminalOutcome::Complete),
+                ("session-06", TerminalOutcome::Complete),
+                ("session-07", TerminalOutcome::Complete),
+                ("session-08", TerminalOutcome::Complete),
+            ],
+        );
+        let answers = [
+            ("session-01", (0.10, "plan_scope", 5.0, 10)),
+            ("session-02", (0.10, "code_gate", 4.0, 10)),
+            ("session-03", (0.10, "provider_tool", 3.0, 10)),
+            ("session-04", (0.80, "context_compaction", 2.0, 10)),
+            ("session-05", (0.10, "healthy", 4.9, 10)),
+            ("session-06", (0.10, "healthy", 4.8, 10)),
+            ("session-07", (0.10, "healthy", 4.7, 10)),
+            ("session-08", (0.10, "healthy", 4.6, 10)),
+        ];
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+
+        let extra = scripted_classifier_config(scripted_classifier(&answers), None);
+        let digest = render_enriched_diagnostic_digest(&target, &extra)
+            .expect("the enriched digest renders");
+        let exemplars = semantic_tail(&digest, "## Semantic Exemplars");
+        assert_eq!(
+            exemplar_labels(exemplars),
+            vec![
+                "### session-01 (plan_scope, diagnostic_value 5.00)",
+                "### session-02 (code_gate, diagnostic_value 4.00)",
+                "### session-03 (provider_tool, diagnostic_value 3.00)",
+                "### session-04 (context_compaction, diagnostic_value 2.00)",
+            ],
+            "three cluster exemplars plus the separate flagged session are expanded: {exemplars}"
+        );
+        assert_eq!(
+            exemplars.matches("# Session Digest").count(),
+            4,
+            "the exemplar expansion is capped at four: {exemplars}"
+        );
+
+        let mut already_chosen = answers;
+        already_chosen[0] = ("session-01", (0.80, "plan_scope", 5.0, 10));
+        let overlap = scripted_classifier_config(scripted_classifier(&already_chosen), None);
+        let digest = render_enriched_diagnostic_digest(&target, &overlap)
+            .expect("the overlapping enriched digest renders");
+        let exemplars = semantic_tail(&digest, "## Semantic Exemplars");
+        assert_eq!(
+            exemplar_labels(exemplars),
+            vec![
+                "### session-01 (plan_scope, diagnostic_value 5.00)",
+                "### session-02 (code_gate, diagnostic_value 4.00)",
+                "### session-03 (provider_tool, diagnostic_value 3.00)",
+            ],
+            "a flagged session already among the cluster exemplars is not repeated: {exemplars}"
+        );
+        assert_eq!(
+            exemplars.matches("# Session Digest").count(),
+            3,
+            "no session is expanded twice: {exemplars}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Contract: the three semantic sections follow the deterministic digest in
+    /// their fixed order and the whole document ends with one trailing newline.
+    #[test]
+    fn when_semantic_sections_rendered_given_classified_corpus_then_keeps_fixed_section_order_and_single_trailing_newline()
+     {
+        let root = scratch_dir("semantic-section-order");
+        let corpus = root.join("corpus");
+        write_classified_sessions(
+            &corpus,
+            &[
+                ("session-01", TerminalOutcome::Complete),
+                ("session-02", TerminalOutcome::Complete),
+                ("session-03", TerminalOutcome::Complete),
+                ("session-04", TerminalOutcome::Complete),
+                ("session-05", TerminalOutcome::Complete),
+                ("session-06", TerminalOutcome::Complete),
+                ("session-07", TerminalOutcome::Complete),
+                ("session-08", TerminalOutcome::Complete),
+            ],
+        );
+        let runner = scripted_classifier(&[
+            ("session-01", (0.75, "plan_scope", 5.0, 10)),
+            ("session-02", (0.10, "code_gate", 4.0, 10)),
+            ("session-03", (0.10, "provider_tool", 3.0, 10)),
+            ("session-04", (0.10, "healthy", 2.0, 10)),
+            ("session-05", (0.10, "healthy", 2.0, 10)),
+            ("session-06", (0.10, "healthy", 2.0, 10)),
+            ("session-07", (0.10, "healthy", 2.0, 10)),
+            ("session-08", (0.10, "healthy", 2.0, 10)),
+        ]);
+        let config = scripted_classifier_config(runner, None);
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+        let plain = render_diagnostic_digest(&target).expect("the plain digest renders");
+        let digest = render_enriched_diagnostic_digest(&target, &config)
+            .expect("the enriched digest renders");
+
+        let triage = digest
+            .find("## Semantic Corpus Triage")
+            .expect("the triage section renders");
+        let flagged = digest
+            .find("## Flagged False-Green Sessions")
+            .expect("the flagged section renders");
+        let exemplars = digest
+            .find("## Semantic Exemplars")
+            .expect("the exemplar section renders");
+        assert!(
+            plain.len() < triage && triage < flagged && flagged < exemplars,
+            "the semantic sections follow the plain digest in fixed order: {digest}"
+        );
+        for heading in [
+            "## Semantic Corpus Triage",
+            "## Flagged False-Green Sessions",
+            "## Semantic Exemplars",
+        ] {
+            assert_eq!(
+                digest.matches(heading).count(),
+                1,
+                "the {heading} section renders exactly once: {digest}"
+            );
+        }
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the enriched digest ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: a response missing answers, a wrong-kind boolean, a
+    /// wrong-kind score and an unknown failure locus all contribute no
+    /// classification to the triage counts.
+    #[test]
+    fn when_answers_interpreted_given_missing_wrong_kind_and_unknown_locus_then_excludes_those_sessions_from_triage()
+     {
+        let root = scratch_dir("semantic-answer-validation");
+        let corpus = root.join("corpus");
+        write_classified_sessions(
+            &corpus,
+            &[
+                ("session-01", TerminalOutcome::Complete),
+                ("session-02", TerminalOutcome::Complete),
+                ("session-03", TerminalOutcome::Complete),
+                ("session-04", TerminalOutcome::Complete),
+                ("session-05", TerminalOutcome::Complete),
+                ("session-06", TerminalOutcome::Complete),
+                ("session-07", TerminalOutcome::Complete),
+                ("session-08", TerminalOutcome::Complete),
+            ],
+        );
+        let runner = scripted_responder(|name| {
+            let (answers, input_tokens) = match name {
+                "session-01" => (classification_answers(0.10, "healthy", 1.0), 10),
+                "session-02" => (BTreeMap::new(), 0),
+                "session-03" => {
+                    let mut answers = classification_answers(0.10, "plan_scope", 1.0);
+                    answers.insert(
+                        "silent_defect".to_string(),
+                        crate::llm::decisions::DecisionAnswer::Choice {
+                            choice: "healthy".to_string(),
+                            confidence: 1.0,
+                            probabilities: BTreeMap::new(),
+                        },
+                    );
+                    (answers, 0)
+                }
+                "session-04" => (classification_answers(0.10, "mystery_locus", 1.0), 0),
+                "session-05" => {
+                    let mut answers = classification_answers(0.10, "plan_scope", 1.0);
+                    answers.insert(
+                        "diagnostic_value".to_string(),
+                        crate::llm::decisions::DecisionAnswer::Bool { probability: 0.5 },
+                    );
+                    (answers, 0)
+                }
+                "session-06" => (classification_answers(0.10, "plan_scope", 4.0), 10),
+                "session-07" => (classification_answers(0.10, "code_gate", 4.0), 10),
+                "session-08" => (classification_answers(0.10, "provider_tool", 4.0), 10),
+                other => panic!("the fixture scripts an answer for {other}"),
+            };
+            Ok(crate::llm::decisions::DecisionResponse {
+                answers,
+                usage: TokenUsage {
+                    input_tokens,
+                    ..TokenUsage::default()
+                },
+            })
+        });
+        let config = scripted_classifier_config(runner, None);
+        let digest =
+            render_enriched_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()), &config)
+                .expect("malformed answers never abort the enriched digest");
+
+        let triage = semantic_section(&digest, "## Semantic Corpus Triage");
+        assert!(
+            has_line(triage, "- Classified sessions: 4"),
+            "only the four well-formed responses are classified: {triage}"
+        );
+        for (locus, count) in [
+            ("healthy", 1),
+            ("plan_scope", 1),
+            ("code_gate", 1),
+            ("provider_tool", 1),
+        ] {
+            assert!(
+                has_line(triage, &format!("- {locus}: {count}")),
+                "the {locus} count includes only valid classifications: {triage}"
+            );
+        }
+        assert!(
+            has_line(triage, "- Jeff input tokens: 40"),
+            "the token sum covers the four classified responses: {triage}"
+        );
+        assert!(
+            !triage.contains("mystery_locus"),
+            "an unknown locus is never reported as a cluster: {triage}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Maximum limit: summing every response's greatest input-token count
+    /// saturates instead of overflowing or panicking.
+    #[test]
+    fn when_triage_rendered_given_maximum_input_tokens_then_saturates_the_summed_tokens() {
+        let root = scratch_dir("semantic-token-saturation");
+        let corpus = root.join("corpus");
+        write_classified_sessions(
+            &corpus,
+            &[
+                ("session-01", TerminalOutcome::Complete),
+                ("session-02", TerminalOutcome::Complete),
+                ("session-03", TerminalOutcome::Complete),
+                ("session-04", TerminalOutcome::Complete),
+                ("session-05", TerminalOutcome::Complete),
+                ("session-06", TerminalOutcome::Complete),
+                ("session-07", TerminalOutcome::Complete),
+                ("session-08", TerminalOutcome::Complete),
+            ],
+        );
+        let runner = scripted_classifier(&[
+            ("session-01", (0.10, "healthy", 1.0, u64::MAX)),
+            ("session-02", (0.10, "healthy", 1.0, u64::MAX)),
+            ("session-03", (0.10, "healthy", 1.0, u64::MAX)),
+            ("session-04", (0.10, "healthy", 1.0, u64::MAX)),
+            ("session-05", (0.10, "healthy", 1.0, u64::MAX)),
+            ("session-06", (0.10, "healthy", 1.0, u64::MAX)),
+            ("session-07", (0.10, "healthy", 1.0, u64::MAX)),
+            ("session-08", (0.10, "healthy", 1.0, u64::MAX)),
+        ]);
+        let config = scripted_classifier_config(runner, None);
+        let digest =
+            render_enriched_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()), &config)
+                .expect("maximum tokens never abort the enriched digest");
+
+        let triage = semantic_section(&digest, "## Semantic Corpus Triage");
+        assert!(
+            has_line(triage, "- Jeff input tokens: 18446744073709551615"),
+            "the token sum saturates at the u64 maximum: {triage}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The marker a child copy of a classifier test sees when the parent is
+    /// capturing the process-boundary warnings the real run wrote.
+    const CLASSIFIER_WARNING_CHILD: &str = "EJAJ_METRICS_CLASSIFIER_WARNING_CHILD";
+
+    /// Run one classifier test in a child copy of the test binary under its own
+    /// exact name and return only the child's stderr, so a test can count the
+    /// [WARN] lines that reached the real process boundary.
+    fn classifier_warning_child_stderr(name: &str) -> String {
+        let exe = std::env::current_exe().expect("the test binary path is known");
+        let filter = format!("metrics::tests::{name}");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                filter.as_str(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CLASSIFIER_WARNING_CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("the child test process starts and is waited for");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            output.status.success(),
+            "the child classifier run failed ({}):\n{stderr}",
+            output.status
+        );
+        stderr
+    }
+
+    /// The [WARN] lines in one captured stderr stream, in order.
+    fn warning_lines(stderr: &str) -> Vec<&str> {
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("[WARN]"))
+            .collect()
+    }
+
+    /// Core failure behavior: when every batch item returns Err, the enriched
+    /// digest returns the deterministic digest byte for byte, emits exactly one
+    /// [WARN] through the process-wide status coordinator, and returns Ok.
+    #[test]
+    fn when_classifier_batch_fails_given_every_item_errors_then_returns_plain_digest_with_single_warning_and_no_error()
+     {
+        const NAME: &str = "when_classifier_batch_fails_given_every_item_errors_then_returns_plain_digest_with_single_warning_and_no_error";
+
+        if std::env::var_os(CLASSIFIER_WARNING_CHILD).is_some() {
+            let root = scratch_dir("classifier-total-transport-failure");
+            let corpus = root.join("corpus");
+            write_complete_sessions(&corpus, 8);
+            let runner = scripted_responder(|name| Err(format!("transport error for {name}")));
+            let config = scripted_classifier_config(runner, None);
+            let target = DiagnoseTarget::Corpus(corpus.clone());
+
+            let plain = render_diagnostic_digest(&target).expect("the plain digest renders");
+            let digest = render_enriched_diagnostic_digest(&target, &config)
+                .expect("a total classifier failure returns without a caller error");
+            assert_eq!(
+                digest, plain,
+                "a total classifier failure returns the deterministic digest byte for byte"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let stderr = classifier_warning_child_stderr(NAME);
+        let warnings = warning_lines(&stderr);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "a total classifier failure emits exactly one warning line: {stderr}"
+        );
+    }
+
+    /// Edge-case table: an HTTP error status (504) from every item degrades the
+    /// Edge-case table: an HTTP error status (504) from every item degrades the
+    /// same way a transport failure does, with the plain digest and one warning.
+    #[test]
+    fn when_batch_fails_given_http_error_status_then_degrades_like_transport_failure() {
+        const NAME: &str =
+            "when_batch_fails_given_http_error_status_then_degrades_like_transport_failure";
+
+        if std::env::var_os(CLASSIFIER_WARNING_CHILD).is_some() {
+            let root = scratch_dir("classifier-total-http-failure");
+            let corpus = root.join("corpus");
+            write_complete_sessions(&corpus, 8);
+            let transport = scripted_classifier_transport(|_| {
+                Ok(crate::api::RawResponse {
+                    status: 504,
+                    body: "{\"error\":{\"message\":\"gateway timeout\"}}".to_string(),
+                })
+            });
+            let config = scripted_jeff_config(Arc::clone(&transport));
+            assert!(config.has_jeff(), "the HTTP-failure case needs Jeff");
+            let target = DiagnoseTarget::Corpus(corpus.clone());
+
+            let plain = render_diagnostic_digest(&target).expect("the plain digest renders");
+            let digest = render_enriched_diagnostic_digest(&target, &config)
+                .expect("an HTTP error status on every item returns without a caller error");
+            assert_eq!(
+                digest, plain,
+                "an HTTP error status on every item degrades to the deterministic digest"
+            );
+            assert_eq!(
+                transport.requests().len(),
+                8,
+                "the whole batch is attempted exactly once before degrading"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let stderr = classifier_warning_child_stderr(NAME);
+        let warnings = warning_lines(&stderr);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "an HTTP error status on every item emits exactly one warning line: {stderr}"
+        );
+    }
+
+    /// One successful classifier response carrying these answers and Jeff input
+    /// tokens, at the external decision seam.
+    fn classified_response(
+        answers: BTreeMap<String, crate::llm::decisions::DecisionAnswer>,
+        input_tokens: u64,
+    ) -> Result<crate::llm::decisions::DecisionResponse, String> {
+        Ok(crate::llm::decisions::DecisionResponse {
+            answers,
+            usage: TokenUsage {
+                input_tokens,
+                ..TokenUsage::default()
+            },
+        })
+    }
+
+    /// Failure tolerance: when only some batch items return Err, the semantic
+    /// sections cover the successful sessions alone, the failed names appear
+    /// nowhere in them, and no warning is emitted.
+    #[test]
+    fn when_classifier_batch_partly_fails_given_some_items_error_then_reports_only_successful_sessions_without_warning()
+     {
+        const NAME: &str = "when_classifier_batch_partly_fails_given_some_items_error_then_reports_only_successful_sessions_without_warning";
+
+        if std::env::var_os(CLASSIFIER_WARNING_CHILD).is_some() {
+            let root = scratch_dir("classifier-partial-failure");
+            let corpus = root.join("corpus");
+            write_complete_sessions(&corpus, 8);
+            let runner = scripted_responder(|name| match name {
+                "session-01" | "session-02" | "session-03" => {
+                    Err(format!("transport error for {name}"))
+                }
+                "session-04" => {
+                    classified_response(classification_answers(0.10, "healthy", 1.0), 10)
+                }
+                "session-05" => {
+                    classified_response(classification_answers(0.10, "plan_scope", 5.0), 10)
+                }
+                "session-06" => {
+                    classified_response(classification_answers(0.10, "code_gate", 4.0), 10)
+                }
+                "session-07" => {
+                    classified_response(classification_answers(0.10, "provider_tool", 3.0), 10)
+                }
+                "session-08" => {
+                    classified_response(classification_answers(0.10, "context_compaction", 2.0), 10)
+                }
+                other => panic!("the fixture scripts an answer for {other}"),
+            });
+            let config = scripted_classifier_config(runner, None);
+            let target = DiagnoseTarget::Corpus(corpus.clone());
+
+            let plain = render_diagnostic_digest(&target).expect("the plain digest renders");
+            let digest = render_enriched_diagnostic_digest(&target, &config)
+                .expect("a partial classifier failure returns without a caller error");
+            assert!(
+                digest.starts_with(&plain),
+                "the successful subset still renders the deterministic prefix: {digest}"
+            );
+
+            let triage = semantic_section(&digest, "## Semantic Corpus Triage");
+            assert!(
+                has_line(triage, "- Classified sessions: 5"),
+                "only the five successful items are counted: {triage}"
+            );
+            for (locus, count) in [
+                ("healthy", 1),
+                ("plan_scope", 1),
+                ("code_gate", 1),
+                ("provider_tool", 1),
+                ("context_compaction", 1),
+            ] {
+                assert!(
+                    has_line(triage, &format!("- {locus}: {count}")),
+                    "the {locus} count covers the successful subset only: {triage}"
+                );
+            }
+            assert!(
+                !has_line(triage, "- ticket_slicing: 0"),
+                "a zero-count locus never gets its own line: {triage}"
+            );
+            assert!(
+                has_line(triage, "- Jeff input tokens: 50"),
+                "the token sum covers the successful responses only: {triage}"
+            );
+
+            let semantic = semantic_tail(&digest, "## Semantic Corpus Triage");
+            for failed in ["session-01", "session-02", "session-03"] {
+                assert!(
+                    !semantic.contains(failed),
+                    "the failed session {failed} appears nowhere in the semantic sections: {semantic}"
+                );
+            }
+
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let stderr = classifier_warning_child_stderr(NAME);
+        let warnings = warning_lines(&stderr);
+        assert!(
+            warnings.is_empty(),
+            "a partial classifier failure emits no warning line: {stderr}"
+        );
+    }
+
+    /// Edge-case table: an otherwise successful item missing one question
+    /// answer, or carrying the wrong answer kind, is excluded like an Err item;
+    /// no locus or score is defaulted and classification continues.
+    #[test]
+    fn when_answer_missing_or_wrong_kind_given_otherwise_successful_item_then_excludes_that_session_without_defaulting()
+     {
+        let root = scratch_dir("classifier-malformed-answers");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 8);
+        let runner = scripted_responder(|name| match name {
+            "session-01" => {
+                let mut answers = classification_answers(0.10, "plan_scope", 5.0);
+                answers.remove("failure_locus");
+                classified_response(answers, 10)
+            }
+            "session-02" => {
+                let mut answers = classification_answers(0.10, "code_gate", 5.0);
+                answers.insert(
+                    "diagnostic_value".to_string(),
+                    crate::llm::decisions::DecisionAnswer::Bool { probability: 0.5 },
+                );
+                classified_response(answers, 10)
+            }
+            "session-03" => {
+                let mut answers = classification_answers(0.10, "provider_tool", 5.0);
+                answers.insert(
+                    "failure_locus".to_string(),
+                    crate::llm::decisions::DecisionAnswer::Score {
+                        score: 3.0,
+                        confidence: 1.0,
+                    },
+                );
+                classified_response(answers, 10)
+            }
+            "session-04" => classified_response(classification_answers(0.10, "healthy", 1.0), 10),
+            "session-05" => {
+                classified_response(classification_answers(0.10, "plan_scope", 5.0), 10)
+            }
+            "session-06" => classified_response(classification_answers(0.10, "code_gate", 4.0), 10),
+            "session-07" => {
+                classified_response(classification_answers(0.10, "provider_tool", 3.0), 10)
+            }
+            "session-08" => {
+                classified_response(classification_answers(0.10, "context_compaction", 2.0), 10)
+            }
+            other => panic!("the fixture scripts an answer for {other}"),
+        });
+        let config = scripted_classifier_config(runner, None);
+        let digest =
+            render_enriched_diagnostic_digest(&DiagnoseTarget::Corpus(corpus.clone()), &config)
+                .expect("malformed answers never abort the enriched digest");
+
+        let triage = semantic_section(&digest, "## Semantic Corpus Triage");
+        assert!(
+            has_line(triage, "- Classified sessions: 5"),
+            "the three malformed responses are excluded, not defaulted: {triage}"
+        );
+        assert!(
+            has_line(triage, "- healthy: 1"),
+            "a missing locus is not defaulted to healthy: {triage}"
+        );
+        for (locus, count) in [
+            ("plan_scope", 1),
+            ("code_gate", 1),
+            ("provider_tool", 1),
+            ("context_compaction", 1),
+        ] {
+            assert!(
+                has_line(triage, &format!("- {locus}: {count}")),
+                "the {locus} count excludes the malformed responses: {triage}"
+            );
+        }
+        assert!(
+            !has_line(triage, "- ticket_slicing: 0"),
+            "a zero-count locus never gets its own line: {triage}"
+        );
+        assert!(
+            has_line(triage, "- Jeff input tokens: 50"),
+            "the malformed responses contribute no tokens: {triage}"
+        );
+
+        let semantic = semantic_tail(&digest, "## Semantic Corpus Triage");
+        for excluded in ["session-01", "session-02", "session-03"] {
+            assert!(
+                !semantic.contains(excluded),
+                "the excluded session {excluded} appears nowhere in the semantic sections: {semantic}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Boundary: when every session's state cannot be built there is no batch
+    /// to fail, so the deterministic digest renders with zero requests and no
+    /// warning.
+    #[test]
+    fn when_no_session_state_can_be_built_given_all_corrupt_then_returns_plain_digest_with_no_requests_and_no_warning()
+     {
+        const NAME: &str = "when_no_session_state_can_be_built_given_all_corrupt_then_returns_plain_digest_with_no_requests_and_no_warning";
+
+        if std::env::var_os(CLASSIFIER_WARNING_CHILD).is_some() {
+            let root = scratch_dir("classifier-zero-states");
+            let corpus = root.join("corpus");
+            for index in 1..=8 {
+                let session = corpus.join(format!("session-{index:02}"));
+                fs::create_dir_all(&session).expect("the corrupt session should be creatable");
+                fs::write(session.join(METRICS_FILE_NAME), b"{ not valid json")
+                    .expect("the corrupt metrics document should persist");
+            }
+            let transport = scripted_classifier_transport(|_| {
+                panic!("a corpus with no classifiable state must never be sent")
+            });
+            let config = scripted_jeff_config(Arc::clone(&transport));
+            let target = DiagnoseTarget::Corpus(corpus.clone());
+
+            let plain = render_diagnostic_digest(&target).expect("the plain digest renders");
+            let digest = render_enriched_diagnostic_digest(&target, &config)
+                .expect("zero classifiable states returns without a caller error");
+            assert_eq!(
+                digest, plain,
+                "zero classifiable states returns the deterministic digest byte for byte"
+            );
+            assert!(
+                transport.requests().is_empty(),
+                "there is no batch to send when no state can be built"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let stderr = classifier_warning_child_stderr(NAME);
+        let warnings = warning_lines(&stderr);
+        assert!(
+            warnings.is_empty(),
+            "zero classifiable states emits no warning line: {stderr}"
+        );
+    }
+
+    /// One recursive snapshot of a directory tree: every entry's relative path,
+    /// with a file's exact bytes and `None` for a directory, so a test can
+    /// assert that rendering created, modified or deleted nothing.
+    fn corpus_snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(root: &Path, dir: &Path, snapshot: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .expect("the snapshot root should be readable")
+                .map(|entry| entry.expect("every snapshot entry should be readable"))
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("every snapshot entry is beneath the root")
+                    .to_path_buf();
+                if entry
+                    .file_type()
+                    .expect("the snapshot entry type should be readable")
+                    .is_dir()
+                {
+                    snapshot.insert(relative, None);
+                    walk(root, &path, snapshot);
+                } else {
+                    snapshot.insert(
+                        relative,
+                        Some(fs::read(&path).expect("every snapshot file should be readable")),
+                    );
+                }
+            }
+        }
+
+        let mut snapshot = BTreeMap::new();
+        walk(root, root, &mut snapshot);
+        snapshot
+    }
+
+    /// Core entry-point behavior and invariant: enrichment over a corpus on
+    /// disk is read-only, whether every classifier item succeeds, only some do,
+    /// or every one fails, and it leaves application state alone too.
+    #[test]
+    fn when_corpus_enriched_given_success_partial_or_total_classifier_failure_then_leaves_every_corpus_file_unchanged()
+     {
+        let root = scratch_dir("enrichment-read-only");
+        let corpus = root.join("corpus");
+        write_classified_sessions(
+            &corpus,
+            &[
+                ("session-01", TerminalOutcome::Complete),
+                ("session-02", TerminalOutcome::Complete),
+                ("session-03", TerminalOutcome::Complete),
+                ("session-04", TerminalOutcome::Complete),
+                ("session-05", TerminalOutcome::Complete),
+                ("session-06", TerminalOutcome::Complete),
+                ("session-07", TerminalOutcome::Complete),
+                ("session-08", TerminalOutcome::Complete),
+            ],
+        );
+        fs::write(corpus.join("session-01").join("plan.md"), "# Plan\n")
+            .expect("the handoff artifact should persist");
+        let state = root.join(".ejaj").join("current");
+        fs::create_dir_all(&state).expect("the application state should be creatable");
+        fs::write(state.join("state.json"), "{\"kept\":true}")
+            .expect("the application state should persist");
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+        let before = corpus_snapshot(&root);
+
+        let success = scripted_classifier_config(
+            scripted_classifier(&[
+                ("session-01", (0.10, "healthy", 1.0, 10)),
+                ("session-02", (0.10, "healthy", 1.0, 10)),
+                ("session-03", (0.10, "healthy", 1.0, 10)),
+                ("session-04", (0.10, "healthy", 1.0, 10)),
+                ("session-05", (0.10, "healthy", 1.0, 10)),
+                ("session-06", (0.10, "healthy", 1.0, 10)),
+                ("session-07", (0.10, "healthy", 1.0, 10)),
+                ("session-08", (0.10, "healthy", 1.0, 10)),
+            ]),
+            None,
+        );
+        let successful = render_enriched_diagnostic_digest(&target, &success)
+            .expect("the successful classifier renders");
+        assert!(
+            successful.contains("## Semantic Corpus Triage"),
+            "a successful batch enriches the digest: {successful}"
+        );
+        assert_eq!(
+            corpus_snapshot(&root),
+            before,
+            "a successful enrichment leaves every corpus and application-state entry unchanged"
+        );
+
+        let partial = scripted_classifier_config(
+            scripted_responder(|name| {
+                if name < "session-05" {
+                    Err("the classifier refused this session".to_string())
+                } else {
+                    classified_response(classification_answers(0.10, "plan_scope", 4.0), 10)
+                }
+            }),
+            None,
+        );
+        let partly = render_enriched_diagnostic_digest(&target, &partial)
+            .expect("a partly failing classifier renders");
+        assert!(
+            has_line(
+                semantic_section(&partly, "## Semantic Corpus Triage"),
+                "- Classified sessions: 4"
+            ),
+            "only the successful half is classified: {partly}"
+        );
+        assert_eq!(
+            corpus_snapshot(&root),
+            before,
+            "a partly failing enrichment leaves every corpus and application-state entry unchanged"
+        );
+
+        let total = scripted_classifier_config(
+            scripted_responder(|_| Err("the classifier refused every session".to_string())),
+            None,
+        );
+        let degraded = render_enriched_diagnostic_digest(&target, &total)
+            .expect("a totally failing classifier still renders");
+        assert!(
+            !degraded.contains("## Semantic Corpus Triage"),
+            "a total classifier failure degrades to the deterministic digest: {degraded}"
+        );
+        assert_eq!(
+            corpus_snapshot(&root),
+            before,
+            "a totally failing enrichment leaves every corpus and application-state entry unchanged"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: a session whose metrics document carries a schema
+    /// version other than the current one is unusable exactly as the
+    /// deterministic path treats it, while the production writer still stamps
+    /// version two.
+    #[test]
+    fn when_session_carries_other_schema_version_given_enrichment_then_skips_session_and_keeps_written_version_at_two()
+     {
+        let root = scratch_dir("enrichment-other-schema");
+        let corpus = root.join("corpus");
+        write_classified_sessions(
+            &corpus,
+            &[
+                ("session-01", TerminalOutcome::Complete),
+                ("session-02", TerminalOutcome::Complete),
+                ("session-03", TerminalOutcome::Complete),
+                ("session-04", TerminalOutcome::Complete),
+                ("session-05", TerminalOutcome::Complete),
+                ("session-06", TerminalOutcome::Complete),
+                ("session-07", TerminalOutcome::Complete),
+                ("session-08", TerminalOutcome::Complete),
+            ],
+        );
+        let mut other_schema = base_session("implement", TerminalOutcome::Complete, 1_500);
+        other_schema.schema_version = 1;
+        write_session_metrics(&corpus, "session-03", &other_schema);
+
+        let config = scripted_classifier_config(
+            scripted_responder(|name| {
+                assert_ne!(
+                    name, "session-03",
+                    "a session with another schema version never reaches the classifier"
+                );
+                classified_response(classification_answers(0.10, "plan_scope", 4.0), 10)
+            }),
+            None,
+        );
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+        let digest = render_enriched_diagnostic_digest(&target, &config)
+            .expect("an unusable session never aborts enrichment");
+        let triage = semantic_section(&digest, "## Semantic Corpus Triage");
+        assert!(
+            has_line(triage, "- Classified sessions: 7"),
+            "the other-schema session is skipped: {digest}"
+        );
+        assert!(
+            !triage.contains("session-03"),
+            "the skipped session appears nowhere in the semantic triage: {digest}"
+        );
+        assert!(
+            has_line(
+                table_section(&digest),
+                "| session-03 | unusable | 0 | 0 | 0 |"
+            ),
+            "the deterministic table treats the other-schema session as unusable: {digest}"
+        );
+
+        assert_eq!(
+            METRICS_SCHEMA_VERSION, 2,
+            "the metrics schema contract remains version two"
+        );
+        let written_dir = root.join(".ejaj").join("written");
+        let metrics = RunMetrics {
+            schema_version: METRICS_SCHEMA_VERSION,
+            mode: "implement".to_string(),
+            terminal_outcome: TerminalOutcome::Complete,
+            elapsed_ms: 1_500,
+            ..RunMetrics::default()
+        };
+        assert!(
+            persist_run_metrics(&root, Path::new(".ejaj/written"), &metrics)
+                .expect("the metrics writer succeeds"),
+            "the metrics writer persists beneath the exact .ejaj component"
+        );
+        let written = fs::read(written_dir.join(METRICS_FILE_NAME))
+            .expect("the written metrics document is readable");
+        let value: serde_json::Value =
+            serde_json::from_slice(&written).expect("the written metrics document is JSON");
+        assert_eq!(
+            value["schema_version"], 2,
+            "the written metrics schema version remains two"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Regression: rendering the diagnostic document over a preexisting small
+    /// corpus still produces the unchanged deterministic output, with no
+    /// semantic sections and one trailing newline.
+    #[test]
+    fn when_diagnose_digest_rendered_given_preexisting_corpus_then_output_remains_unchanged() {
+        let root = scratch_dir("diagnose-digest-regression");
+        let corpus = root.join("corpus");
+        write_complete_sessions(&corpus, 2);
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+        let config = scripted_classifier_config(
+            scripted_responder(|_| {
+                panic!("a corpus below the batch floor must never reach the classifier")
+            }),
+            None,
+        );
+
+        let digest = render_enriched_diagnostic_digest(&target, &config)
+            .expect("the preexisting small corpus digest renders");
+
+        assert!(
+            digest.starts_with(
+                "2 runs analyzed, 0 metrics files skipped\n\n# ejaj Execution Metrics\n"
+            ),
+            "the scorecard preamble and heading are unchanged: {digest}"
+        );
+        assert!(
+            has_line(&digest, "| implement | 2 | 2 | 100.0% |"),
+            "the known mode row is unchanged: {digest}"
+        );
+        assert_eq!(
+            table_section(&digest),
+            concat!(
+                "## Recent & Incomplete Sessions\n",
+                "\n",
+                "| Session | Outcome | Steps | Tool Failures | Compactions |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| session-01 | complete | 0 | 0 | 0 |\n",
+                "| session-02 | complete | 0 | 0 | 0 |\n",
+            ),
+            "the session table is unchanged: {digest}"
+        );
+        assert!(
+            !digest.contains("## Semantic Corpus Triage"),
+            "a corpus below the batch floor carries no semantic sections: {digest}"
+        );
+        assert_eq!(
+            trailing_newline_count(&digest),
+            1,
+            "the unchanged digest still ends with exactly one trailing newline: {digest}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn when_corpus_report_rendered_given_every_summary_rejection_category_then_counts_each_wire_label()
+     {
+        let root = scratch_dir("summary-rejection-labels");
+        let corpus = root.join("corpus");
+        let mut metrics = base_session("mid", TerminalOutcome::Complete, 900);
+        metrics.summary = Some(SummaryMetrics {
+            outcome: SummaryOutcome::Accepted,
+            candidates_generated: 10,
+            accepted: true,
+            rejected_candidates: vec![
+                SummaryRejectionCategory::Empty,
+                SummaryRejectionCategory::MarkdownFence,
+                SummaryRejectionCategory::GeneratedTicketId,
+                SummaryRejectionCategory::RefsFooter,
+                SummaryRejectionCategory::EmptyBody,
+                SummaryRejectionCategory::InvalidFooter,
+                SummaryRejectionCategory::MissingBlankLine,
+                SummaryRejectionCategory::LineOverLimit,
+                SummaryRejectionCategory::InvalidHeaderOrPreamble,
+            ],
+            elapsed_ms: 50,
+        });
+        write_session_metrics(&corpus, "session-01", &metrics);
+
+        let report = render_corpus_report(&corpus).expect("the corpus report renders");
+        for label in [
+            "empty",
+            "markdown_fence",
+            "generated_ticket_id",
+            "refs_footer",
+            "empty_body",
+            "invalid_footer",
+            "missing_blank_line",
+            "line_over_limit",
+            "invalid_header_or_preamble",
+        ] {
+            assert!(
+                has_line(&report, &format!("| {label} | 1 |")),
+                "expected summary rejection row for {label}: {report}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

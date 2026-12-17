@@ -1,4 +1,6 @@
 use ejaj::Config;
+use ejaj::loops::diagnose::{Outcome, Session};
+use ejaj::metrics::DiagnoseTarget;
 use ejaj::pipeline::{Pipeline, Step};
 use ejaj::status;
 use rustyline::error::ReadlineError;
@@ -339,10 +341,13 @@ fn run_repl(rl: &mut DefaultEditor, pipeline: &mut Pipeline) {
 }
 
 /// The one usage line printed for any unsupported command-line form.
-const CLI_USAGE: &str = "Usage: ejaj [--metrics [ejaj-dir]]";
+const CLI_USAGE: &str = "Usage: ejaj [--metrics [ejaj-dir]] [--diagnose [path]]";
 
-/// The one accepted command-line flag: the offline metrics request.
+/// The accepted command-line flag for the offline metrics request.
 const METRICS_FLAG: &str = "--metrics";
+
+/// The accepted command-line flag for the read-only diagnostic request.
+const DIAGNOSE_FLAG: &str = "--diagnose";
 
 /// What the command line asks the process to do.
 #[derive(Debug, PartialEq, Eq)]
@@ -352,6 +357,9 @@ enum CliAction {
     /// An offline metrics request. The optional directory is the corpus to
     /// scan; no directory selects the project's own `.ejaj` directory.
     Metrics(Option<PathBuf>),
+    /// A read-only diagnostic request. The optional path is the session or
+    /// corpus to diagnose; no path selects the project's own `.ejaj` corpus.
+    Diagnose(Option<PathBuf>),
 }
 
 /// The reason a command line is rejected: every unsupported form carries the
@@ -369,16 +377,21 @@ impl CliUsageError {
 /// Classify the process arguments without reading the environment, loading
 /// `.env`, resolving the project root or changing the working directory.
 ///
-/// Exactly three forms are accepted: no arguments, `--metrics`, and
-/// `--metrics <dir>`. A directory is used as supplied -- relative paths stay
-/// relative to the process working directory -- and is never required to be
-/// UTF-8. Anything else is a usage error.
+/// Exactly five forms are accepted: no arguments, `--metrics`,
+/// `--metrics <dir>`, `--diagnose`, and `--diagnose <path>`. A directory or
+/// path is used as supplied -- relative paths stay relative to the process
+/// working directory -- and is never required to be UTF-8. Anything else is a
+/// usage error.
 fn parse_cli_args(args: &[OsString]) -> Result<CliAction, CliUsageError> {
     match args {
         [] => Ok(CliAction::Interactive),
         [flag] if flag == OsStr::new(METRICS_FLAG) => Ok(CliAction::Metrics(None)),
         [flag, directory] if flag == OsStr::new(METRICS_FLAG) && !is_flag(directory) => {
             Ok(CliAction::Metrics(Some(PathBuf::from(directory))))
+        }
+        [flag] if flag == OsStr::new(DIAGNOSE_FLAG) => Ok(CliAction::Diagnose(None)),
+        [flag, path] if flag == OsStr::new(DIAGNOSE_FLAG) && !is_flag(path) => {
+            Ok(CliAction::Diagnose(Some(PathBuf::from(path))))
         }
         _ => Err(CliUsageError),
     }
@@ -413,11 +426,193 @@ fn run_metrics(directory: Option<PathBuf>) {
     }
 }
 
+/// The explicit diagnostic target resolved from the directory the process is
+/// working in at validation time. An absolute path is already final.
+fn absolute_diagnose_target(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    env::current_dir().map_or_else(|_| path.to_path_buf(), |directory| directory.join(path))
+}
+
+/// Validate an explicit diagnostic target before any dotenv load or provider
+/// configuration. The supplied path is reported exactly as typed even though
+/// the resolved absolute path is what gets checked and later re-resolved after
+/// the project root is entered. No explicit path has nothing to validate.
+fn validate_diagnose_target(path: Option<&Path>) -> Option<PathBuf> {
+    let supplied = path?;
+    let absolute = absolute_diagnose_target(supplied);
+    if let Err(error) = ejaj::metrics::resolve_diagnose_target(Some(&absolute)) {
+        let _ = status::shared().stderr_log(&format!(
+            "[ERROR] Could not diagnose the target at {}: {}",
+            supplied.display(),
+            error
+        ));
+        exit(1);
+    }
+    Some(absolute)
+}
+
+/// Open the diagnostic session at the project root, or leave with the one
+/// Git preflight diagnostic when the root cannot host a session.
+fn open_diagnose_session(config: &Config, root: &str, scope: &str) -> Session {
+    match Session::open_session(config, Path::new(root), scope) {
+        Ok(session) => session,
+        Err(reason) => {
+            let _ = status::shared().stderr_log(&format!(
+                "[ERROR] Cannot start the diagnose session: Git preflight failed: {reason}"
+            ));
+            exit(1);
+        }
+    }
+}
+
+/// Resolve the target the first turn inspects after the project root is in
+/// effect: an explicit path is re-resolved from its absolute form, while no
+/// path selects the project root's own `.ejaj` corpus. A target that became
+/// unreadable after validation keeps the pre-configuration diagnostic shape.
+fn resolve_entered_diagnose_target(
+    supplied: Option<&Path>,
+    absolute: Option<&Path>,
+) -> DiagnoseTarget {
+    match ejaj::metrics::resolve_diagnose_target(absolute) {
+        Ok(target) => target,
+        Err(error) => {
+            let label = supplied.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            let _ = status::shared().stderr_log(&format!(
+                "[ERROR] Could not diagnose the target at {}: {}",
+                label.display(),
+                error
+            ));
+            exit(1);
+        }
+    }
+}
+
+/// Render the diagnostic digest the startup kickoff embeds, enriching it with
+/// semantic corpus triage when the resolved classifier can pay off, or leave
+/// with the one pinned diagnostic naming the target path that could not be
+/// rendered.
+fn render_diagnose_digest(target: &DiagnoseTarget, config: &Config) -> String {
+    match ejaj::metrics::render_enriched_diagnostic_digest(target, config) {
+        Ok(digest) => digest,
+        Err(error) => {
+            let _ = status::shared().stderr_log(&format!(
+                "[ERROR] Could not render the diagnostic digest for {}: {}",
+                target.path().display(),
+                error
+            ));
+            exit(1);
+        }
+    }
+}
+
+/// Send the diagnostic kickoff as the session's first turn. The digest is
+/// embedded verbatim and in full; only the model's own turn ending continues
+/// startup, while a failed turn leaves with the shared failure label.
+fn run_first_diagnose_turn(session: &mut Session, label: &str, digest: &str) {
+    match session.ask(&ejaj::prompts::diagnostic_kickoff(label, digest)) {
+        Outcome::TurnEnd => {}
+        Outcome::Failed(kind) => {
+            let _ = status::shared()
+                .stderr_log(&format!("[ERROR] Diagnose turn failed: {}", kind.label()));
+            exit(1);
+        }
+    }
+}
+
+/// The prompt every follow-up diagnostic turn reads at.
+const DIAGNOSE_PROMPT: &str = "diagnose>> ";
+
+/// The action and optional warning one follow-up diagnostic turn asks for.
+/// A failed turn keeps the prompt and reports exactly one warning naming the
+/// failure label; a turn that ended normally continues silently.
+fn diagnose_turn_result(outcome: Outcome) -> (ReplAction, Option<String>) {
+    match outcome {
+        Outcome::TurnEnd => (ReplAction::Continue, None),
+        Outcome::Failed(kind) => (
+            ReplAction::Continue,
+            Some(format!(
+                "[WARN] Diagnose turn failed: {}; the diagnose>> prompt remains available.",
+                kind.label()
+            )),
+        ),
+    }
+}
+
+/// One diagnose prompt cycle: a submitted line is handled at the diagnose>>
+/// seam, an interruption keeps the prompt, and end of input or any other
+/// readline failure ends the loop without a fatal line.
+fn diagnose_repl_action<F>(read: ReplRead, rl: &mut DefaultEditor, ask: F) -> ReplAction
+where
+    F: FnOnce(&str) -> Outcome,
+{
+    match read {
+        ReplRead::Line(line) => handle_diagnose_line(rl, &line, ask),
+        ReplRead::Interrupted => ReplAction::Continue,
+        ReplRead::Eof | ReplRead::Failed(_) => ReplAction::Exit,
+    }
+}
+
+/// Add one nonblank trimmed line to history and send it as one follow-up
+/// diagnostic turn. A blank line never reaches the ask path; a failed turn
+/// warns and keeps the prompt.
+fn handle_diagnose_line<F>(rl: &mut DefaultEditor, line: &str, ask: F) -> ReplAction
+where
+    F: FnOnce(&str) -> Outcome,
+{
+    let Some(input) = normalized_input(line) else {
+        return ReplAction::Continue;
+    };
+    let _ = rl.add_history_entry(input);
+    let (action, warning) = diagnose_turn_result(ask(input));
+    if let Some(warning) = warning {
+        let _ = status::shared().stderr_log(&warning);
+    }
+    action
+}
+
+/// The diagnose follow-up loop: every cycle reads at the diagnose>> prompt
+/// until end of input or another readline failure ends it.
+fn run_diagnose_repl(rl: &mut DefaultEditor, session: &mut Session) {
+    loop {
+        let read = classify_readline(rl.readline(DIAGNOSE_PROMPT));
+        if diagnose_repl_action(read, rl, |input| session.ask(input)) == ReplAction::Exit {
+            break;
+        }
+    }
+}
+
+/// The read-only diagnostic startup, after an explicit target has been
+/// validated: load dotenv, resolve and report provider configuration, enter the
+/// project root, open the diagnostic session, re-resolve the target beneath
+/// that root, render its digest and send the first diagnostic turn. On a
+/// successful turn the live session remains owned here for the REPL.
+fn run_diagnose(path: Option<PathBuf>) {
+    let absolute = validate_diagnose_target(path.as_deref());
+
+    load_dotenv();
+    let config = configured();
+    let root = enter_project_root();
+    let scope = scope_notice(&root);
+    let mut session = open_diagnose_session(&config, &root, &scope);
+
+    let target = resolve_entered_diagnose_target(path.as_deref(), absolute.as_deref());
+    let digest = render_diagnose_digest(&target, &config);
+    let label = target.path().display().to_string();
+    run_first_diagnose_turn(&mut session, &label, &digest);
+
+    let mut rl = line_editor();
+    bind_repl_keys(&mut rl);
+    run_diagnose_repl(&mut rl, &mut session);
+}
+
 fn main() {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     match parse_cli_args(&args) {
         Ok(CliAction::Interactive) => start_interactive(),
         Ok(CliAction::Metrics(directory)) => run_metrics(directory),
+        Ok(CliAction::Diagnose(path)) => run_diagnose(path),
         Err(error) => {
             let _ = status::shared().stderr_log(&format!("[ERROR] {}", error.message()));
             exit(1);
@@ -477,6 +672,8 @@ fn start_interactive() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ejaj::loops::FailureKind;
+    use std::fs;
     use std::io;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
@@ -716,6 +913,156 @@ mod tests {
     }
 
     #[test]
+    fn when_cli_arguments_are_parsed_given_diagnose_forms_then_selects_diagnose_action() {
+        assert_eq!(
+            parse_cli_args(&[OsString::from("--diagnose")]),
+            Ok(CliAction::Diagnose(None)),
+            "bare --diagnose selects the default diagnostic target"
+        );
+
+        assert_eq!(
+            parse_cli_args(&[
+                OsString::from("--diagnose"),
+                OsString::from("relative/corpus")
+            ]),
+            Ok(CliAction::Diagnose(Some(PathBuf::from("relative/corpus")))),
+            "an explicit relative diagnostic path is kept as given"
+        );
+
+        assert_eq!(
+            parse_cli_args(&[
+                OsString::from("--diagnose"),
+                OsString::from("/var/tmp/corpus")
+            ]),
+            Ok(CliAction::Diagnose(Some(PathBuf::from("/var/tmp/corpus")))),
+            "an explicit absolute diagnostic path is kept as given"
+        );
+
+        #[cfg(unix)]
+        {
+            let non_utf8 =
+                OsString::from_vec(vec![b'd', b'i', b'a', b'g', b'n', b'o', b's', b'e', 0xff]);
+            assert_eq!(
+                parse_cli_args(&[OsString::from("--diagnose"), non_utf8.clone()]),
+                Ok(CliAction::Diagnose(Some(PathBuf::from(non_utf8)))),
+                "a non-UTF-8 explicit diagnostic path survives as a path"
+            );
+        }
+    }
+
+    #[test]
+    fn when_cli_arguments_are_parsed_given_rejected_diagnose_forms_then_returns_combined_usage_error()
+     {
+        let invalid: &[&[&str]] = &[
+            &["--diagnose", "--verbose"],
+            &["--diagnose", "-"],
+            &["--diagnose", "corpus", "extra"],
+            &["--diagnose", "--metrics"],
+            &["--diagnose", "--diagnose"],
+            &["--metrics", "--diagnose"],
+            &["--diagnose", "one", "two", "three"],
+        ];
+
+        for &arguments in invalid {
+            let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+            match parse_cli_args(&arguments) {
+                Ok(action) => panic!("{arguments:?} must be rejected, got {action:?}"),
+                Err(error) => assert_eq!(
+                    error.message(),
+                    "Usage: ejaj [--metrics [ejaj-dir]] [--diagnose [path]]",
+                    "{arguments:?} must carry the combined usage line"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn when_diagnose_prompt_cycle_given_blank_line_then_ignores_without_asking() {
+        let mut editor = DefaultEditor::new().expect("the test line editor is created");
+
+        for line in ["", "   ", "\t\n "] {
+            let action =
+                diagnose_repl_action(ReplRead::Line(line.to_string()), &mut editor, |_| {
+                    panic!("blank input {line:?} must never reach the ask path")
+                });
+
+            assert_eq!(
+                action,
+                ReplAction::Continue,
+                "blank input {line:?} keeps the diagnose>> prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn when_diagnose_prompt_cycle_given_successful_follow_up_then_continues_loop() {
+        let mut editor = DefaultEditor::new().expect("the test line editor is created");
+        let mut asked: Vec<String> = Vec::new();
+
+        let action = diagnose_repl_action(
+            ReplRead::Line("  explain the last run  \n".to_string()),
+            &mut editor,
+            |input| {
+                asked.push(input.to_string());
+                Outcome::TurnEnd
+            },
+        );
+
+        assert_eq!(
+            action,
+            ReplAction::Continue,
+            "a successful follow-up keeps the diagnose>> prompt"
+        );
+        assert_eq!(
+            asked,
+            vec!["explain the last run".to_string()],
+            "the trimmed line is the one sent as the follow-up"
+        );
+    }
+
+    #[test]
+    fn when_diagnose_prompt_cycle_given_failed_follow_up_then_warns_and_continues_loop() {
+        let (action, warning) = diagnose_turn_result(Outcome::Failed(FailureKind::Transport));
+
+        assert_eq!(
+            action,
+            ReplAction::Continue,
+            "a failed follow-up keeps the diagnose>> prompt"
+        );
+        assert_eq!(
+            warning.as_deref(),
+            Some(
+                "[WARN] Diagnose turn failed: transport error; the diagnose>> prompt remains \
+                 available."
+            ),
+            "a failed follow-up reports exactly the warning naming its cause"
+        );
+    }
+
+    #[test]
+    fn when_diagnose_prompt_cycle_given_readline_outcome_then_selects_continue_or_exit() {
+        let mut editor = DefaultEditor::new().expect("the test line editor is created");
+        let cases = [
+            (ReplRead::Interrupted, ReplAction::Continue),
+            (ReplRead::Eof, ReplAction::Exit),
+            (
+                ReplRead::Failed(ReadlineError::Io(io::Error::other("broken pipe"))),
+                ReplAction::Exit,
+            ),
+        ];
+
+        for (read, expected) in cases {
+            let action = diagnose_repl_action(read, &mut editor, |_| {
+                panic!("a readline outcome must not reach the ask path")
+            });
+            assert_eq!(
+                action, expected,
+                "the diagnose>> cycle must act on the readline outcome"
+            );
+        }
+    }
+
+    #[test]
     fn when_cli_arguments_are_parsed_given_invalid_forms_then_returns_usage_error() {
         let invalid: &[&[&str]] = &[
             &["prompt.md"],
@@ -734,10 +1081,105 @@ mod tests {
                 Ok(action) => panic!("{arguments:?} must be rejected, got {action:?}"),
                 Err(error) => assert_eq!(
                     error.message(),
-                    "Usage: ejaj [--metrics [ejaj-dir]]",
-                    "{arguments:?} must carry the one usage line"
+                    "Usage: ejaj [--metrics [ejaj-dir]] [--diagnose [path]]",
+                    "{arguments:?} must carry the combined usage line"
                 ),
             }
         }
+    }
+
+    /// A fresh scratch directory for one main-startup test, unique to the
+    /// process and case.
+    fn main_test_scratch_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the test clock runs after the epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ejaj-main-test-{}-{nanos}-{label}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("the scratch directory should be creatable");
+        dir
+    }
+
+    /// Write `count` direct child session directories, each holding one
+    /// analyzed complete run with a schema-version-2 metrics document.
+    fn write_complete_corpus_sessions(corpus: &Path, count: usize) {
+        for index in 1..=count {
+            let dir = corpus.join(format!("session-{index:02}"));
+            fs::create_dir_all(&dir).expect("the session directory should be creatable");
+            let metrics = ejaj::metrics::RunMetrics {
+                schema_version: ejaj::metrics::METRICS_SCHEMA_VERSION,
+                mode: "implement".to_string(),
+                terminal_outcome: ejaj::metrics::TerminalOutcome::Complete,
+                elapsed_ms: 1_500,
+                ..Default::default()
+            };
+            fs::write(
+                dir.join("metrics.json"),
+                serde_json::to_vec_pretty(&metrics).expect("the run metrics should serialize"),
+            )
+            .expect("the run metrics should persist");
+        }
+    }
+
+    /// Core entry-point behavior: with a configured classifier and a corpus of
+    /// at least eight sessions, the startup routing renders the enriched digest
+    /// and the first-turn kickoff carries its semantic sections.
+    #[test]
+    fn when_diagnose_startup_given_configured_classifier_and_large_corpus_then_kickoff_digest_carries_semantic_sections()
+     {
+        struct DecisionTransport;
+
+        impl ejaj::api::Transport for DecisionTransport {
+            fn send(
+                &self,
+                _outgoing: &ejaj::api::Outgoing,
+            ) -> Result<ejaj::api::RawResponse, ejaj::api::CallError> {
+                Ok(ejaj::api::RawResponse {
+                    status: 200,
+                    body: concat!(
+                        r#"{"answers":["#,
+                        r#"{"name":"silent_defect","type":"predicate","probability":0.10},"#,
+                        r#"{"name":"failure_locus","type":"choice","choice":"plan_scope","confidence":1.0,"probabilities":{}},"#,
+                        r#"{"name":"diagnostic_value","type":"score","score":4.0,"confidence":1.0}"#,
+                        r#"],"usage":{"input_tokens":10}}"#,
+                    )
+                    .to_string(),
+                })
+            }
+        }
+
+        let root = main_test_scratch_dir("diagnose-enriched-kickoff");
+        let corpus = root.join("corpus");
+        write_complete_corpus_sessions(&corpus, 8);
+        let target = DiagnoseTarget::Corpus(corpus.clone());
+        let config = Config::new("http://mid.test/v1/chat/completions", "mid-model", None)
+            .with_jeff("http://jeff.test/v1/decisions", "jeff-model", None)
+            .with_transport(std::sync::Arc::new(DecisionTransport));
+
+        let digest = render_diagnose_digest(&target, &config);
+        let kickoff = ejaj::prompts::diagnostic_kickoff("corpus", &digest);
+
+        assert!(
+            kickoff.contains("## Semantic Corpus Triage"),
+            "the startup kickoff carries the semantic triage section: {kickoff}"
+        );
+        assert!(
+            kickoff.contains("- Classified sessions: 8"),
+            "the startup kickoff classifies the whole corpus: {kickoff}"
+        );
+        assert!(
+            kickoff.contains("## Flagged False-Green Sessions"),
+            "the startup kickoff carries the false-green section: {kickoff}"
+        );
+        assert!(
+            kickoff.contains("## Semantic Exemplars"),
+            "the startup kickoff carries the exemplar section: {kickoff}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -18,7 +18,9 @@ function or trait contract, shared state, or an existing test seam), using `tool
 startLine?, endLine?)`, `tools.list(glob?)`, or `tools.grep(pattern, glob?)`; never follow links or \
 read unchanged files without such a named risk, and never perform a general repository-wide \
 unchanged-file audit. Batch related reads and searches into one script call. Never write, build or \
-test during review inspection.
+test during review inspection. Also check the full diff and, for a large test-file diff, the scoped \
+diff of that test file for deleted test cases in modified test files; deletion of an existing \
+behavioural test outside the removed scope is a blocking regression.
 2. **Complete the Pre-Flight Audit Scorecard (`scorecard`):** every field is required and non-blank:
    - `keeper_coverage`: verify coverage across the 4 Keeper Categories. Audit executable source-code behavior only; never emit findings or fix tickets that request unit tests for documentation, `README.md`, `TODO.md`, changelogs, `.plan/`/`.plans/` tracker files, or other human-facing prose:
      1. Core Entry-Point Behaviors (real caller journeys via CLI, API, or public interface).
@@ -575,6 +577,83 @@ mod tests {
             assert!(
                 REVIEW_SYSTEM_PROMPT.contains(needle),
                 "REVIEW_SYSTEM_PROMPT must contain `{needle}`"
+            );
+        }
+    }
+
+    /// The exact sentence workflow item 1 must close with: the full-diff and
+    /// large-test-file scoped-diff audit of deleted test cases, including the
+    /// blocking consequence for deletions outside the removed scope.
+    const TEST_DELETION_AUDIT_SENTENCE: &str = "Also check the full diff and, for a large test-file diff, the scoped diff of that test file for deleted test cases in modified test files; deletion of an existing behavioural test outside the removed scope is a blocking regression.";
+
+    /// The numbered workflow items that follow item 1, pinned literally: their
+    /// numbers and opening clauses must survive untouched.
+    const PINNED_FOLLOWING_WORKFLOW_ITEMS: &[&str] = &[
+        "2. **Complete the Pre-Flight Audit Scorecard (`scorecard`):** every field is required and non-blank:",
+        "3. **Verify caller-intent test naming:**",
+        "4. **Decide the verdict and hand over with `finish_review`:**",
+    ];
+
+    /// Core entry-point behavior: workflow item 1 closes by naming the
+    /// test-deletion audit — the full diff, plus the scoped diff of a large
+    /// test-file diff — and the blocking consequence of deleting a behavioural
+    /// test outside the removed scope.
+    #[test]
+    fn when_review_prompt_given_workflow_item_one_then_requires_full_and_scoped_diff_check() {
+        assert_contains_all(
+            "REVIEW_SYSTEM_PROMPT",
+            REVIEW_SYSTEM_PROMPT,
+            &[
+                TEST_DELETION_AUDIT_SENTENCE,
+                "Never write, build or test during review inspection. Also check the full diff",
+                "start from `tools.diff()` as your primary view of the change set",
+            ],
+        );
+
+        let boundary = format!(
+            "{TEST_DELETION_AUDIT_SENTENCE}\n{}",
+            PINNED_FOLLOWING_WORKFLOW_ITEMS[0]
+        );
+        assert!(
+            REVIEW_SYSTEM_PROMPT.contains(&boundary),
+            "the test-deletion audit must close workflow item 1 and still lead straight into item 2"
+        );
+        assert_eq!(
+            REVIEW_SYSTEM_PROMPT
+                .matches(TEST_DELETION_AUDIT_SENTENCE)
+                .count(),
+            1,
+            "the test-deletion audit sentence must appear exactly once"
+        );
+    }
+
+    /// Contract and invariant check: appending to workflow item 1 leaves every
+    /// following numbered item byte-identical and unrenumbered.
+    #[test]
+    fn when_review_prompt_given_existing_workflow_then_preserves_following_items() {
+        let numbered_items: Vec<&str> = REVIEW_SYSTEM_PROMPT
+            .lines()
+            .filter(|line| {
+                line.starts_with(|ch: char| ch.is_ascii_digit()) && line.contains(". **")
+            })
+            .collect();
+
+        let expected_items: Vec<&str> =
+            std::iter::once("1. **Inspect the repository (read-only) with `execute_script`:**")
+                .chain(PINNED_FOLLOWING_WORKFLOW_ITEMS.iter().copied())
+                .collect();
+
+        assert_eq!(
+            numbered_items.len(),
+            expected_items.len(),
+            "the workflow must keep exactly {} numbered items, found {:?}",
+            expected_items.len(),
+            numbered_items
+        );
+        for (found, expected) in numbered_items.iter().zip(expected_items.iter()) {
+            assert!(
+                found.starts_with(expected),
+                "workflow item must remain byte-identical and unrenumbered: expected `{expected}`, found `{found}`"
             );
         }
     }

@@ -20,7 +20,7 @@ pub const TRIAGE_SYSTEM_PROMPT: &str = r#"Classify the draft ticket set below an
 
 1. **Inspect the repository (read-only) with execute_script:** tools.list(glob?) lists the files, tools.grep(pattern, glob?) finds the seams a ticket names, tools.read(path, startLine?, endLine?) reads the code a ticket would change, and tools.diff() shows the change set already in the tree. Batch related reads and searches into one script call. This pass is read-only: it exposes no write and no replace binding and no bash tool, so never try to modify, build, test, stage, commit or stash anything.
 
-2. **Audit every draft ticket against what you found:** the draft set itself, the specification it was sliced from, and the repository. For every ticket with `blocked_by` dependencies, check each consumer ticket's `prerequisites_assumed` against the `scope_of_changes` of every ticket in its `blocked_by` list, including the files, types, and function signatures each side names: the files, types, and function signatures a consumer assumes must match what each producer's `scope_of_changes` declares. Check that each ticket's `scope_of_changes`, `test_expectations`, and `verification_gate` agree with one another and with the specification: the scope must name the behavior the tests exercise, the gate must run those tests, and every claim must match the specification. Check that each ticket's own `verification_gate` runs every BDD test named in that same ticket's own `test_expectations`: a named test the gate never runs is an omission, and report every omission as an inconsistency in that ticket. A gate that selects the touched module or one focused test target is narrow rather than incomplete: do not flag it merely because the specification describes broader tests or lint that the transition gate and the review phase own. A disagreement among scope, tests, gate and specification is a finding. One overlap is not a finding: when a specification story is shared across multiple draft tickets, a ticket carries a sibling ticket's verbatim criterion from that shared story, and that ticket's own `scope_of_changes`, `test_expectations`, and `verification_gate` define a self-contained slice of the specification, narrow that ticket's `acceptance_criteria` in its Agent Brief to the criteria its own scope implements, record in the classification notes the audited overlap and that narrowing as evidence, and keep the classification `ready-for-agent` instead of marking it `needs-info` over that overlap. Every other ticket, repository and specification inconsistency remains a finding, classified by the existing rules below. Narrow no criteria when any of those conditions is missing: when the story is not shared, the criterion is the ticket's own rather than a sibling's, or the ticket's own `scope_of_changes`, `test_expectations` and `verification_gate` do not define a self-contained slice, no criteria are narrowed and that disagreement stays an inconsistency in the ticket. The notes of a classification are evidence: each note says what was audited and what that showed -- a file, a seam, a consumer/producer signature check, an existing implementation, a missing definition, an inconsistency in the ticket. At least one note must be non-blank, and a restatement of the title or the objective is not evidence.
+2. **Audit every draft ticket against what you found:** the draft set itself, the specification it was sliced from, and the repository. For every ticket with `blocked_by` dependencies, check each consumer ticket's `prerequisites_assumed` against the `scope_of_changes` of every ticket in its `blocked_by` list, including the files, types, and function signatures each side names: the files, types, and function signatures a consumer assumes must match what each producer's `scope_of_changes` declares. Audit each consumer's assumed prerequisites against the direct blockers and their recursively reachable blocker ancestors: follow every `blocked_by` chain to its end, and compare an ancestor producer's declared `scope_of_changes` with the assumed types, fields, or function signatures. An ancestor whose declared producer scope supplies an assumed contract is audited evidence -- because the queue completes every ticket on a `blocked_by` chain before the consumer runs -- so record in the notes the audited producer chain and what contract its scope supplies. The absence of a redundant direct `blocked_by` edge to that ancestor supplier is not a finding by itself: never mark the ticket `ready-for-human` or `needs-info` only because that direct edge is absent. When neither the repository nor any direct or transitive `blocked_by` producer supplies an assumed prerequisite, that missing prerequisite is a finding under the existing classification rules. Whatever the ancestry audit shows, the ready Agent Brief keeps the draft ticket's `blocked_by` list unchanged: no dependency is added, removed, reordered, or duplicated. Check that each ticket's `scope_of_changes`, `test_expectations`, and `verification_gate` agree with one another and with the specification: the scope must name the behavior the tests exercise, the gate must run those tests, and every claim must match the specification. Check that each ticket's own `verification_gate` runs every BDD test named in that same ticket's own `test_expectations`: a named test the gate never runs is an omission, and report every omission as an inconsistency in that ticket. A gate that selects the touched module or one focused test target is narrow rather than incomplete: do not flag it merely because the specification describes broader tests or lint that the transition gate and the review phase own. A disagreement among scope, tests, gate and specification is a finding. One overlap is not a finding: when a specification story is shared across multiple draft tickets, a ticket carries a sibling ticket's verbatim criterion from that shared story, and that ticket's own `scope_of_changes`, `test_expectations`, and `verification_gate` define a self-contained slice of the specification, narrow that ticket's `acceptance_criteria` in its Agent Brief to the criteria its own scope implements, record in the classification notes the audited overlap and that narrowing as evidence, and keep the classification `ready-for-agent` instead of marking it `needs-info` over that overlap. Every other ticket, repository and specification inconsistency remains a finding, classified by the existing rules below. Narrow no criteria when any of those conditions is missing: when the story is not shared, the criterion is the ticket's own rather than a sibling's, or the ticket's own `scope_of_changes`, `test_expectations` and `verification_gate` do not define a self-contained slice, no criteria are narrowed and that disagreement stays an inconsistency in the ticket. The notes of a classification are evidence: each note says what was audited and what that showed -- a file, a seam, a consumer/producer signature check, an existing implementation, a missing definition, an inconsistency in the ticket. At least one note must be non-blank, and a restatement of the title or the objective is not evidence. For every symbol, selector, attribute, route, or suite title removed or renamed by the specification or a draft ticket, search the whole repository including test suites with tools.grep; a test file that references a removed or renamed contract while no draft ticket includes that file in its scope_of_changes is a concrete broken-consumer omission, classified needs-info by default and naming the exact orphaned file and line in blocker_explanation and notes, reserving ready-for-human for a missing product decision; when an earlier ticket gates one test target while a later ticket removes or renames content in a file that the earlier target directly references without re-verifying or updating the earlier target in the later ticket, report that cross-ticket ordering omission with file-and-line evidence, distinguishing it from a legitimate narrow gate.
 
 3. **Classify each draft ticket** as exactly one category and exactly one state (both below), and write the state-specific payload that state requires.
 
@@ -392,5 +392,197 @@ mod tests {
                 "TRIAGE_KICKOFF_PROMPT must name {needle}"
             );
         }
+    }
+
+    /// Edge case: an orphaned test consumer still referencing a removed or
+    /// renamed contract with no owning draft ticket scope is a needs-info
+    /// finding carrying its file and line as evidence, while ready-for-human
+    /// stays reserved for a missing product decision.
+    #[test]
+    fn when_auditing_tickets_given_orphaned_test_consumer_then_prompt_requires_needs_info_with_file_and_line_evidence()
+     {
+        assert_names(
+            TRIAGE_SYSTEM_PROMPT,
+            &[
+                "For every symbol, selector, attribute, route, or suite title removed or renamed by the specification or a draft ticket",
+                "search the whole repository including test suites with tools.grep",
+                "a test file that references a removed or renamed contract while no draft ticket includes that file in its scope_of_changes is a concrete broken-consumer omission",
+                "classified needs-info by default",
+                "naming the exact orphaned file and line in blocker_explanation and notes",
+                "reserving ready-for-human for a missing product decision",
+            ],
+        );
+
+        let states = states_section(TRIAGE_SYSTEM_PROMPT);
+        let needs_info = bullet(states, "- needs-info:");
+        assert!(needs_info.contains("under-specified and needs an answer from a human"));
+        assert!(needs_info.contains("blocker_explanation"));
+        assert!(needs_info.contains("no Agent Brief"));
+
+        let ready_for_human = bullet(states, "- ready-for-human:");
+        assert!(
+            ready_for_human
+                .contains("needs a human decision or human work before an agent can run it")
+        );
+        assert!(ready_for_human.contains("blocker_explanation"));
+        assert!(ready_for_human.contains("no Agent Brief"));
+
+        let rules = output_rules(TRIAGE_SYSTEM_PROMPT);
+        assert!(rules.contains(
+            "the blocker_explanation is assigned to done, ready-for-human, needs-info and wontfix only"
+        ));
+        assert!(rules.contains(
+            "Every classification records at least one non-blank note that says what was audited"
+        ));
+        assert_eq!(
+            TRIAGE_SYSTEM_PROMPT
+                .matches("classified needs-info by default")
+                .count(),
+            1,
+            "the orphaned-consumer default must be stated once"
+        );
+    }
+
+    /// Edge case: an earlier gated test target invalidated by a later edit is a
+    /// cross-ticket ordering omission with file-and-line evidence, never a
+    /// legitimate narrow gate.
+    #[test]
+    fn when_auditing_tickets_given_later_edit_invalidates_earlier_gate_then_prompt_reports_cross_ticket_ordering_omission()
+     {
+        assert_names(
+            TRIAGE_SYSTEM_PROMPT,
+            &[
+                "when an earlier ticket gates one test target while a later ticket removes or renames content in a file that the earlier target directly references without re-verifying or updating the earlier target in the later ticket",
+                "report that cross-ticket ordering omission with file-and-line evidence",
+                "distinguishing it from a legitimate narrow gate",
+                "A gate that selects the touched module or one focused test target is narrow rather than incomplete",
+            ],
+        );
+        assert_eq!(
+            TRIAGE_SYSTEM_PROMPT
+                .matches("report that cross-ticket ordering omission with file-and-line evidence")
+                .count(),
+            1,
+            "the cross-ticket ordering omission must be reported once"
+        );
+        assert!(
+            !TRIAGE_SYSTEM_PROMPT
+                .contains("report every narrow gate as a cross-ticket ordering omission"),
+            "a legitimate narrow gate must never become an unconditional ordering finding"
+        );
+    }
+
+    /// Contract: the legacy ticket-audit needles, the shared-story narrowing
+    /// wording, the narrow-gate acceptance sentence, the five wire states, the
+    /// kickoff prompt and the dependency-preservation rules stay unchanged.
+    #[test]
+    fn when_auditing_tickets_given_existing_triage_contract_then_legacy_narrowing_and_wire_states_stay_unchanged()
+     {
+        assert_names(
+            TRIAGE_SYSTEM_PROMPT,
+            &[
+                "A disagreement among scope, tests, gate and specification is a finding",
+                "inconsistency in the ticket",
+                "The notes of a classification are evidence",
+                "restatement of the title or the objective is not evidence",
+                "A gate that selects the touched module or one focused test target is narrow rather than incomplete",
+                "do not flag it merely because the specification describes broader tests or lint that the transition gate and the review phase own",
+                "the draft ticket's own dependency ids from its YAML front matter under ## Original Tickets, unchanged",
+                "Never add a dependency, never drop one, never repeat one",
+            ],
+        );
+
+        let narrowing = "narrow that ticket's `acceptance_criteria` in its Agent Brief to the criteria its own scope implements";
+        assert_eq!(
+            TRIAGE_SYSTEM_PROMPT.matches(narrowing).count(),
+            1,
+            "the shared-story narrowing wording must appear exactly once"
+        );
+        for unconditional in [
+            "Always narrow",
+            "always narrow",
+            "narrow every ticket's `acceptance_criteria`",
+        ] {
+            assert!(
+                !TRIAGE_SYSTEM_PROMPT.contains(unconditional),
+                "the narrowing directive must stay conditional, never {unconditional}"
+            );
+        }
+
+        let states = states_section(TRIAGE_SYSTEM_PROMPT);
+        for state in [
+            "ready-for-agent",
+            "ready-for-human",
+            "needs-info",
+            "done",
+            "wontfix",
+        ] {
+            assert!(
+                states.contains(state),
+                "the states section must name {state}"
+            );
+        }
+        for retired in [
+            "needs-clarification",
+            "not-actionable",
+            "ready_for_agent",
+            "ready_for_human",
+            "needs_info",
+        ] {
+            assert!(
+                !TRIAGE_SYSTEM_PROMPT.contains(retired),
+                "TRIAGE_SYSTEM_PROMPT must not name the retired wire value {retired}"
+            );
+        }
+
+        let rules = output_rules(TRIAGE_SYSTEM_PROMPT);
+        assert!(rules.contains("The Agent Brief is assigned to ready-for-agent only"));
+        assert!(rules.contains(
+            "the blocker_explanation is assigned to done, ready-for-human, needs-info and wontfix only"
+        ));
+
+        assert_names(
+            TRIAGE_KICKOFF_PROMPT,
+            &[
+                "The tickets agent has handed over the draft ticket set, and no ticket has run yet.",
+                "Inspect the repository read-only with execute_script",
+                "Never ask the user anything, and never end your turn without the handoff.",
+            ],
+        );
+        assert!(
+            !TRIAGE_KICKOFF_PROMPT.contains("broken-consumer omission"),
+            "the kickoff prompt must stay unchanged by the consumer audit"
+        );
+    }
+
+    /// Regression: the pre-existing triage prompt contracts -- required
+    /// needles, the four workflow steps and the kickoff wording -- keep holding
+    /// after the consumer audit sentence is appended.
+    #[test]
+    fn when_auditing_tickets_given_existing_prompt_contracts_then_all_pre_existing_tests_still_pass()
+     {
+        assert_names(TRIAGE_SYSTEM_PROMPT, REQUIRED_NEEDLES);
+        assert_names(
+            TRIAGE_SYSTEM_PROMPT,
+            &[
+                "1. **Inspect the repository (read-only) with execute_script:**",
+                "2. **Audit every draft ticket against what you found:**",
+                "3. **Classify each draft ticket** as exactly one category and exactly one state",
+                "4. **Hand the whole report over with finish_triage:**",
+            ],
+        );
+        assert!(
+            !TRIAGE_SYSTEM_PROMPT.contains("\n5. **"),
+            "the triage prompt must not gain a fifth workflow step"
+        );
+        assert_names(
+            TRIAGE_KICKOFF_PROMPT,
+            &[
+                "specification",
+                "draft ticket",
+                "execute_script",
+                "finish_triage",
+            ],
+        );
     }
 }

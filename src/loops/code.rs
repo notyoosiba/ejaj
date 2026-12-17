@@ -45,6 +45,8 @@ pub struct Attempt {
     pub tool_activity: Option<String>,
     /// The invocation's accumulated telemetry.
     pub telemetry: LoopTelemetry,
+    /// Whether the stop was a failure no further attempt can fix.
+    pub permanent_failure: bool,
 }
 
 impl Attempt {
@@ -55,6 +57,7 @@ impl Attempt {
             narration: None,
             tool_activity: None,
             telemetry: LoopTelemetry::default(),
+            permanent_failure: false,
         }
     }
 }
@@ -139,7 +142,12 @@ impl Session {
         invocation: InvocationContext<'_>,
     ) -> Attempt {
         let mut messages = vec![
-            Message::system(format!("{}{}", prompts::CODE_SYSTEM_PROMPT, self.scope)),
+            Message::system(format!(
+                "{}{}{}",
+                prompts::CODE_SYSTEM_PROMPT,
+                self.scope,
+                prompts::decision_guidance(Phase::Code, self.config.has_jeff())
+            )),
             Message::user(prompts::ticket_kickoff(ticket)),
         ];
         if let Some(handover) = handover {
@@ -173,6 +181,158 @@ impl Session {
             narration: run.narration,
             tool_activity: run.tool_activity,
             telemetry: run.telemetry,
+            permanent_failure: run.permanent_failure,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{CallError, Outgoing, RawResponse, Transport};
+    use crate::loops::test_support::JEFF_GUIDANCE;
+    use std::sync::{Arc, Mutex};
+
+    /// A transport that serves canned chat-completions replies in order and
+    /// records every request body it saw.
+    struct Script {
+        bodies: Mutex<Vec<String>>,
+        requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl Script {
+        fn new(bodies: Vec<String>) -> Arc<Script> {
+            Arc::new(Script {
+                bodies: Mutex::new(bodies),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<serde_json::Value> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Transport for Script {
+        fn send(&self, outgoing: &Outgoing) -> Result<RawResponse, CallError> {
+            self.requests.lock().unwrap().push(outgoing.body.clone());
+            let mut bodies = self.bodies.lock().unwrap();
+            assert!(
+                !bodies.is_empty(),
+                "the code pass made an unexpected extra request"
+            );
+            Ok(RawResponse {
+                status: 200,
+                body: bodies.remove(0),
+            })
+        }
+    }
+
+    fn answer(text: &str) -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": text,
+                    "tool_calls": [],
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    fn config(script: Arc<Script>) -> Config {
+        Config::new(
+            "http://script.test/v1/chat/completions",
+            "test-model",
+            Some("test-key".to_string()),
+        )
+        .with_transport(script)
+    }
+
+    /// The per-attempt system message the code pass sends is the unchanged code
+    /// prompt, then the stored scope, then the code phase's guidance, in that
+    /// order.
+    #[test]
+    fn when_session_started_given_jeff_configured_then_first_message_is_prompt_scope_and_guidance_in_order()
+     {
+        let script = Script::new(vec![answer("ready for the ticket")]);
+        let config = config(script.clone()).with_jeff(
+            "http://jeff.test/v1/chat/completions",
+            "jeff-model",
+            Some("jeff-key".to_string()),
+        );
+        let scope = "# the approved code scope";
+        let session = Session::new(&config, scope);
+
+        assert!(matches!(
+            session.run_ticket("# 1-first: Implement the slice"),
+            Outcome::TurnEnd
+        ));
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 1, "the code pass sent one request");
+        let first = requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("the first request carries a system message");
+        assert_eq!(
+            first,
+            format!("{}{}{}", prompts::CODE_SYSTEM_PROMPT, scope, JEFF_GUIDANCE),
+            "the code system prompt, stored scope and code guidance keep their order"
+        );
+    }
+
+    /// Empty/zero/nil boundary: without Jeff configured the appended guidance is
+    /// empty, so the per-attempt system message is exactly the prompt followed
+    /// by the stored scope, byte for byte.
+    #[test]
+    fn when_session_started_given_jeff_not_configured_then_first_message_is_byte_identical_to_before()
+     {
+        let script = Script::new(vec![answer("ready for the ticket")]);
+        let config = config(script.clone());
+        let scope = "# the approved code scope";
+        let session = Session::new(&config, scope);
+
+        assert!(matches!(
+            session.run_ticket("# 1-first: Implement the slice"),
+            Outcome::TurnEnd
+        ));
+
+        let requests = script.requests();
+        let first = requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("the first request carries a system message");
+        assert_eq!(
+            first,
+            format!("{}{}", prompts::CODE_SYSTEM_PROMPT, scope),
+            "no guidance is appended while Jeff is not configured"
+        );
+        assert!(
+            !first.contains("tools.decide"),
+            "the disabled first message carries no decision guidance"
+        );
+    }
+
+    /// Contract: an outcome-only attempt is never marked permanent, whether it
+    /// is built directly or converted from the outcome.
+    #[test]
+    fn when_constructing_code_attempt_given_outcome_then_defaults_to_non_permanent() {
+        let from_new = Attempt::new(Outcome::Failed(FailureKind::Api));
+        assert!(
+            !from_new.permanent_failure,
+            "Attempt::new defaults to a non-permanent failure"
+        );
+
+        let from_conversion = Attempt::from(Outcome::Complete);
+        assert!(
+            !from_conversion.permanent_failure,
+            "From<Outcome> defaults to a non-permanent attempt"
+        );
+
+        let into_attempt: Attempt = Outcome::TurnEnd.into();
+        assert!(
+            !into_attempt.permanent_failure,
+            "Into<Attempt> defaults to a non-permanent attempt"
+        );
     }
 }

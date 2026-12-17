@@ -167,6 +167,14 @@ pub enum Step {
 /// the whole process; each spec pass and each tickets pass is fresh, the code
 /// agent is driven only by the queue -- one ticket per fresh transcript -- and
 /// the summary pass runs once, in its own transcript, after the queue.
+/// A needs-info triage stop whose clarification turn is owed after the run
+/// finalizes: the plan, the full report and the draft set it gates.
+struct TriageClarification {
+    plan: Plan,
+    report: TriageReport,
+    set: TicketSet,
+}
+
 pub struct Pipeline {
     config: Config,
     scope: String,
@@ -180,6 +188,11 @@ pub struct Pipeline {
     /// queue and returned `Step::Retry` without committing its working-tree
     /// changes.
     dirty_from_retry: bool,
+    /// The one successful typed specification handoff retained for a later
+    /// exactly-equal plan on an eligible clean retry, together with the plan
+    /// that produced it. Private to this pipeline instance: it is never
+    /// persisted or shared.
+    specification_cache: Option<(Plan, Specification)>,
     /// The monotonic source every measured run interval reads.
     clock: Box<dyn Clock>,
     /// The first plan ask's clock reading after preflight, or `None` when no
@@ -207,6 +220,7 @@ pub struct Pipeline {
     summary_metrics: Option<SummaryMetrics>,
     /// The phase that explains the current run's retry terminal outcome.
     run_terminal_detail: Option<String>,
+    pending_clarification: Option<TriageClarification>,
 }
 
 /// Finish one measured queue round: report the existing total and residual
@@ -265,6 +279,7 @@ impl Pipeline {
             root: root.as_ref().to_path_buf(),
             plan_agent: plan::Session::new(config, scope),
             dirty_from_retry: false,
+            specification_cache: None,
             clock,
             run_started: None,
             plan_elapsed: Duration::ZERO,
@@ -277,6 +292,7 @@ impl Pipeline {
             transition_gate_metrics: TransitionGateMetrics::default(),
             summary_metrics: None,
             run_terminal_detail: None,
+            pending_clarification: None,
         }
     }
 
@@ -326,7 +342,11 @@ impl Pipeline {
         self.plan_agent.accept_handoff(&plan);
 
         let step = self.run_after_handoff(&plan, dir);
-        self.finalize_run(dir, step)
+        let step = self.finalize_run(dir, step);
+        match self.pending_clarification.take() {
+            Some(pending) => self.run_triage_clarification(pending, dir),
+            None => step,
+        }
     }
 
     /// Drive every phase after a validated plan handoff to its terminal Step.
@@ -342,6 +362,7 @@ impl Pipeline {
         self.transition_gate_metrics = TransitionGateMetrics::default();
         self.summary_metrics = None;
         self.run_terminal_detail = None;
+        self.pending_clarification = None;
 
         // The plan is rendered from the object the plan agent handed over --
         // never the model's raw text -- so `plan.md` parses back into the same
@@ -372,9 +393,38 @@ impl Pipeline {
             return step;
         }
 
-        let report = match self.triage_pass(plan, &specification, &set, dir) {
+        let initial_report = match self.triage_pass(plan, &specification, &set, dir) {
             Ok(report) => report,
             Err(step) => return step,
+        };
+
+        // One valid initial report decides everything that follows. When every
+        // classification already authorizes the queue, the original set runs
+        // unchanged and no repair is attempted. A report with at least one
+        // ready-for-human finding and no needs-info or wontfix finding is the
+        // one repairable shape: the tickets agent gets exactly one chance to
+        // correct the set against the same specification, the Markdown ticket
+        // artifacts are replaced with that complete set, and one follow-up
+        // audit decides whether the repaired set may run. Every other valid
+        // report keeps the existing blocked-report retry, and a missing or
+        // invalid report keeps the existing no-report retry: neither starts a
+        // repair.
+        let (set, report) = if authorizes_queue(&initial_report) {
+            (set, initial_report)
+        } else if repair_eligible(&initial_report) {
+            match self.repair_and_audit(
+                plan,
+                &specification,
+                set,
+                &initial_report,
+                &tickets_dir,
+                dir,
+            ) {
+                Ok(repaired) => repaired,
+                Err(step) => return step,
+            }
+        } else {
+            return self.blocked_triage_retry(plan, &initial_report, &set);
         };
 
         let run = match self.queue_and_review(&specification, set, &report, &tickets_dir, dir) {
@@ -537,8 +587,44 @@ impl Pipeline {
         }
     }
 
+    /// The cached specification to reuse for this invocation, if any.
+    ///
+    /// Reuse is eligible only on a clean retry whose typed plan is exactly the
+    /// plan that produced the retained handoff. A dirty retry could have
+    /// changed the tree the specification describes, and a different plan
+    /// needs a fresh pass, so either case discards the single-entry cache
+    /// before the caller runs the ordinary fresh pass. A fresh handoff replaces
+    /// the pair only after its artifact is written.
+    fn reusable_specification(&mut self, plan: &Plan) -> Option<Specification> {
+        let eligible = !self.dirty_from_retry
+            && self
+                .specification_cache
+                .as_ref()
+                .is_some_and(|(cached_plan, _)| cached_plan == plan);
+        if !eligible {
+            self.specification_cache = None;
+            return None;
+        }
+        self.specification_cache
+            .as_ref()
+            .map(|(_, specification)| specification.clone())
+    }
+
     /// Run the one fresh specification pass and write its artifact.
     fn spec_pass(&mut self, plan: &Plan, dir: &Path) -> Result<Specification, Step> {
+        if let Some(specification) = self.reusable_specification(plan) {
+            // A reuse is not a spec pass: no model request, no metrics record
+            // and no trajectory. It still writes this run's canonical artifact
+            // through the same writer a fresh handoff uses.
+            write_artifact(
+                dir,
+                "spec.md",
+                &specification.to_markdown(),
+                "spec",
+                "spec written to",
+            )?;
+            return Ok(specification);
+        }
         let invocation = InvocationContext::new(&self.root, dir);
         // Unattended, once, in its own transcript: the spec agent turns the plan
         // the user just confirmed into a self-contained technical specification.
@@ -588,6 +674,10 @@ impl Pipeline {
                     "spec",
                     "spec written to",
                 )?;
+                // Only a fresh handoff whose artifact was written becomes the
+                // reusable pair; a write failure cannot leave a specification
+                // no run ever recorded.
+                self.specification_cache = Some((plan.clone(), specification.clone()));
                 Ok(specification)
             }
             // No specification was produced, so there is nothing to slice: the
@@ -696,8 +786,10 @@ impl Pipeline {
         }
     }
 
-    /// Run the one fresh read-only triage pass, write its report and decide
-    /// whether the whole draft set may be queued.
+    /// Run one fresh read-only triage pass, write its validated report and
+    /// return it. The caller decides whether the report authorizes the queue,
+    /// starts the one eligible repair, or takes the existing blocked-report
+    /// retry; this pass itself never repairs or queues.
     fn triage_pass(
         &mut self,
         plan: &Plan,
@@ -776,13 +868,6 @@ impl Pipeline {
                     "triage report written to",
                 )?;
 
-                if !authorized {
-                    let _ = status::shared().stdout_log(&report.to_markdown(set));
-                    let _ = status::shared().stderr_log(
-                        "[WARN] Triage did not mark every draft ticket ready-for-agent, so no ticket ran; the findings above say what blocks each one. The run is incomplete and retryable: no subset of the draft set executes, and no answer is waited for. Deal with the blockers and call `finish_plan` again to start a new run.",
-                    );
-                    return Err(self.downstream_retry(plan, "triage", triage_blockers(&report)));
-                }
                 report
             }
             // No report exists, so the draft set was not audited and the queue
@@ -822,6 +907,166 @@ impl Pipeline {
         };
 
         Ok(report)
+    }
+
+    /// Take the existing blocked-report retry: log the valid report's findings
+    /// and return to the plan REPL with the blocker detail. The report on disk
+    /// stays the authority; no ticket runs.
+    fn contains_needs_info(report: &TriageReport) -> bool {
+        report
+            .tickets
+            .iter()
+            .any(|c| c.state == TriageState::NeedsInfo)
+    }
+
+    fn run_triage_clarification(&mut self, pending: TriageClarification, dir: &Path) -> Step {
+        let kickoff = crate::prompts::clarification_kickoff(&pending.report, &pending.set);
+        let _ = status::shared().stdout_log("\n=== Plan agent ===\n");
+        let clarification_started = self.clock.now();
+        let (outcome, elapsed) = measured_with(&*self.clock, || {
+            self.plan_agent
+                .ask_clarification_in(&kickoff, InvocationContext::new(&self.root, dir))
+        });
+        match outcome {
+            plan::ClarificationOutcome::Asked => {
+                self.run_started = Some(clarification_started);
+                self.plan_elapsed = elapsed;
+                Step::Retry
+            }
+            plan::ClarificationOutcome::Unanswered => {
+                let _ = status::shared().stderr_log(
+                    "[WARN] The clarification turn ended: no clarifying question was produced.",
+                );
+                self.plan_agent.record_downstream_retry(
+                    &pending.plan,
+                    "triage",
+                    &triage_blockers(&pending.report),
+                );
+                Step::Retry
+            }
+            plan::ClarificationOutcome::Failed(kind) => {
+                let _ = status::shared().stderr_log(&format!(
+                    "[WARN] The clarification turn failed ({}).",
+                    kind.label()
+                ));
+                self.plan_agent.record_downstream_retry(
+                    &pending.plan,
+                    "triage",
+                    &triage_blockers(&pending.report),
+                );
+                Step::Retry
+            }
+        }
+    }
+
+    fn blocked_triage_retry(
+        &mut self,
+        plan: &Plan,
+        report: &TriageReport,
+        set: &TicketSet,
+    ) -> Step {
+        if Self::contains_needs_info(report) {
+            let _ = status::shared().stdout_log(&report.to_blocked_markdown(set));
+            let _ = status::shared().stderr_log("[WARN] Triage stopped on needs-info, so no subset of the draft set executed. Returning to the Plan agent to gather user input before the next run.");
+            let step = self.downstream_retry(plan, "triage", triage_blockers(report));
+            self.pending_clarification = Some(TriageClarification {
+                plan: plan.clone(),
+                report: report.clone(),
+                set: set.clone(),
+            });
+            return step;
+        }
+        let _ = status::shared().stdout_log(&report.to_markdown(set));
+        let _ = status::shared().stderr_log(
+            "[WARN] Triage did not mark every draft ticket ready-for-agent, so no ticket ran; the findings above say what blocks each one. The run is incomplete and retryable: no subset of the draft set executes, and no answer is waited for. Deal with the blockers and call `finish_plan` again to start a new run.",
+        );
+        self.downstream_retry(plan, "triage", triage_blockers(report))
+    }
+
+    /// Run the one eligible repair and its one follow-up audit. The repair is
+    /// invoked exactly once with the unchanged specification, the original set
+    /// and the initial report. A valid handoff replaces the Markdown ticket
+    /// artifacts with the complete repaired set before one fresh audit of that
+    /// set runs; only an authorizing follow-up report reaches the queue.
+    fn repair_and_audit(
+        &mut self,
+        plan: &Plan,
+        specification: &Specification,
+        prior: TicketSet,
+        initial_report: &TriageReport,
+        tickets_dir: &Path,
+        dir: &Path,
+    ) -> Result<(TicketSet, TriageReport), Step> {
+        self.record_repair_metrics(true, false);
+        let repaired = self.repair_pass(plan, specification, &prior, initial_report, dir)?;
+        // The replacement comes before the follow-up audit: the audit reads the
+        // typed repaired set, and the artifacts must already describe exactly
+        // that set so no stale Markdown file survives a removed or renamed id.
+        replace_tickets(tickets_dir, &repaired.tickets)?;
+        let report = match self.triage_pass(plan, specification, &repaired, dir) {
+            Ok(report) => report,
+            Err(step) => {
+                self.record_repair_metrics(true, false);
+                return Err(step);
+            }
+        };
+        if !authorizes_queue(&report) {
+            self.record_repair_metrics(true, false);
+            return Err(self.blocked_triage_retry(plan, &report, &repaired));
+        }
+        self.record_repair_metrics(true, true);
+        Ok((repaired, report))
+    }
+
+    /// Invoke the tickets-phase repair producer exactly once. The pass keeps the
+    /// same provider route the tickets phase already uses, and a missing or
+    /// failed handoff returns to the plan REPL without a second repair attempt.
+    fn repair_pass(
+        &mut self,
+        plan: &Plan,
+        specification: &Specification,
+        prior: &TicketSet,
+        triage_report: &TriageReport,
+        dir: &Path,
+    ) -> Result<TicketSet, Step> {
+        let invocation = InvocationContext::new(&self.root, dir);
+        let _ = status::shared().stdout_log("\n=== Tickets repair agent ===\n");
+        match tickets::repair_tickets_in(
+            &self.config,
+            &self.scope,
+            specification,
+            prior,
+            triage_report,
+            invocation,
+        ) {
+            tickets::Outcome::Handoff(repaired) => Ok(repaired),
+            tickets::Outcome::TurnEnd => {
+                let _ = status::shared().stderr_log(
+                    "[INFO] Tickets repair agent ended its turn without handing over a repaired set; no repaired ticket ran. The run is incomplete and retryable: back at plan>>. Call `finish_plan` again to start a new run.",
+                );
+                // A failed handoff produced no replacement set: the initial
+                // report remains the authority and its blockers are the retry
+                // guidance, exactly as they were before the repair attempt.
+                Err(self.blocked_triage_retry(plan, triage_report, prior))
+            }
+            tickets::Outcome::Failed(kind) => {
+                let _ = status::shared().stderr_log(&format!(
+                    "[WARN] Tickets repair agent ended early ({}); no repaired ticket ran. The run is incomplete and retryable: back at plan>>. Call `finish_plan` again to start a new run.",
+                    kind.label()
+                ));
+                Err(self.blocked_triage_retry(plan, triage_report, prior))
+            }
+        }
+    }
+
+    /// Record whether the one repair was attempted and whether its follow-up
+    /// audit authorized the queue.
+    fn record_repair_metrics(&mut self, attempted: bool, succeeded: bool) {
+        let metrics = self
+            .triage_metrics
+            .get_or_insert_with(TriageMetrics::default);
+        metrics.repair_attempted = Some(attempted);
+        metrics.repair_succeeded = Some(succeeded);
     }
 
     /// Drive the bounded queue-and-review loop to its termination, keeping the
@@ -1311,15 +1556,31 @@ impl Pipeline {
     fn finish(&mut self, run: RunReview, plan: &Plan, text: &str) -> Step {
         let _ = emit_summary(&mut status::shared(), text);
 
+        // A completed run ends the cached handoff's lifetime: a later ask on
+        // this same pipeline must start a fresh specification pass for its own
+        // plan rather than reuse the specification the completed run used.
         if matches!(
             &run.termination,
             RunTermination::Queue(orchestrator::Outcome::Resolved)
         ) {
             self.dirty_from_retry = false;
+            self.specification_cache = None;
             return Step::Complete;
         }
 
-        self.dirty_from_retry = true;
+        // A downstream retry is dirty only when the run left uncommitted
+        // working-tree changes: those changes are what the cached
+        // specification no longer describes. A retry that left the tree clean
+        // keeps the retained pair -- and clean-retry eligibility, so the next
+        // ask still requires the stricter clean-tree preflight -- whereas a
+        // dirty retry discards the pair and only requires a readable
+        // repository for the next ask.
+        if git::preflight(&self.root).is_ok() {
+            self.dirty_from_retry = false;
+        } else {
+            self.dirty_from_retry = true;
+            self.specification_cache = None;
+        }
         let (phase, detail) = retry_termination_detail(&run.termination, &run.report);
         self.downstream_retry(plan, phase, detail)
     }
@@ -1399,6 +1660,7 @@ fn triage_metrics(
         done_count: Some(done),
         blocked_count: Some(blocked),
         queue_authorized: Some(authorized_queue),
+        ..TriageMetrics::default()
     }
 }
 
@@ -1598,6 +1860,24 @@ fn authorizes_queue(report: &TriageReport) -> bool {
             .tickets
             .iter()
             .all(|classification| classification.state.authorizes_queue())
+}
+
+/// Whether one valid report admits exactly one automated repair: it carries at
+/// least one ready-for-human finding and no classification that only new
+/// information or a human scope decision can resolve. A report with no
+/// ready-for-human finding, or one carrying needs-info or wontfix, keeps the
+/// existing blocked-report retry and never starts a repair.
+fn repair_eligible(report: &TriageReport) -> bool {
+    report
+        .tickets
+        .iter()
+        .any(|classification| classification.state == TriageState::ReadyForHuman)
+        && report.tickets.iter().all(|classification| {
+            matches!(
+                classification.state,
+                TriageState::ReadyForAgent | TriageState::Done | TriageState::ReadyForHuman
+            )
+        })
 }
 
 /// How the bounded queue-and-review loop ended.
@@ -2087,6 +2367,52 @@ fn write_tickets(tickets_dir: &Path, tickets: &[Ticket]) -> Result<(), Step> {
             "ticket",
             "ticket written to",
         )?;
+    }
+    Ok(())
+}
+
+/// Replace the ticket artifacts with the complete repaired set: remove every
+/// existing regular Markdown ticket file first -- including the files of ids a
+/// rename or removal left behind -- then write one rendered file per repaired
+/// ticket. Non-Markdown files and directories in the ticket directory are not
+/// ticket artifacts and are preserved.
+fn replace_tickets(tickets_dir: &Path, tickets: &[Ticket]) -> Result<(), Step> {
+    remove_markdown_tickets(tickets_dir)?;
+    write_tickets(tickets_dir, tickets)
+}
+
+/// Remove the regular files with an exact `.md` extension from the ticket
+/// directory. A directory or a non-Markdown file is left exactly where it is.
+fn remove_markdown_tickets(tickets_dir: &Path) -> Result<(), Step> {
+    let entries = match fs::read_dir(tickets_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(Step::WriteFailed {
+                artifact: "ticket",
+                error,
+            });
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| Step::WriteFailed {
+            artifact: "ticket",
+            error,
+        })?;
+        let file_type = entry.file_type().map_err(|error| Step::WriteFailed {
+            artifact: "ticket",
+            error,
+        })?;
+        let is_markdown = entry
+            .path()
+            .extension()
+            .is_some_and(|extension| extension == "md");
+        if file_type.is_file() && is_markdown {
+            fs::remove_file(entry.path()).map_err(|error| Step::WriteFailed {
+                artifact: "ticket",
+                error,
+            })?;
+        }
     }
     Ok(())
 }

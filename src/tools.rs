@@ -102,16 +102,17 @@ impl Default for ToolContext {
     }
 }
 
-/// Which agent is talking to the model. The five agents are offered different
+/// Which agent is talking to the model. The eight phases are offered different
 /// tools: only the plan agent can hand off the plan, only the spec agent can
 /// hand over the specification, only the tickets agent can hand over a ticket
-/// set, and only the code agent can declare a ticket complete. The summary
-/// agent is offered no control tool at all: that pass ends when the model stops
-/// calling tools and its final text is the summary. The phase is the single
-/// source of truth for both [`Tool::definitions`] and [`Tool::parse`], so a tool
-/// the model was never offered cannot silently succeed either. `Phase::Triage`
-/// and `Phase::Summary` are read-only inspection passes: they are offered
-/// `execute_script` and never `bash`.
+/// set, and only the code agent can declare a ticket complete. The summary and
+/// diagnose agents are offered no control tool at all: those passes end when
+/// the model stops calling tools, and the summary's final text is the summary.
+/// The phase is the single source of truth for both [`Tool::definitions`] and
+/// [`Tool::parse`], so a tool the model was never offered cannot silently
+/// succeed either. `Phase::Triage`, `Phase::Summary` and `Phase::Diagnose` are
+/// read-only inspection passes: they are offered `execute_script` and never
+/// `bash`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Plan,
@@ -128,13 +129,18 @@ pub enum Phase {
     /// `execute_script` and ends by writing the summary itself, so it offers no
     /// tool that could complete, hand off or ask anything.
     Summary,
+    /// The read-only diagnostic inspection pass. It inspects the repository
+    /// through `execute_script` on demand and ends when the model stops
+    /// calling tools, so it offers no tool that could complete, hand off or ask
+    /// anything.
+    Diagnose,
 }
 
 impl Phase {
     /// The canonical lowercase label a report names this phase by:
-    /// `plan`, `spec`, `tickets`, `triage`, `code`, `review` or
-    /// `summary`. It is deliberately independent of the enum's debug spelling,
-    /// so no Rust identifier reaches a user-visible report.
+    /// `plan`, `spec`, `tickets`, `triage`, `code`, `review`, `summary` or
+    /// `diagnose`. It is deliberately independent of the enum's debug
+    /// spelling, so no Rust identifier reaches a user-visible report.
     pub fn label(self) -> &'static str {
         match self {
             Phase::Plan => "plan",
@@ -144,6 +150,7 @@ impl Phase {
             Phase::Code => "code",
             Phase::Review => "review",
             Phase::Summary => "summary",
+            Phase::Diagnose => "diagnose",
         }
     }
 }
@@ -302,8 +309,9 @@ impl Tool {
     ///
     /// [`Phase::Summary`] is offered `execute_script` and nothing else: it is
     /// a read-only inspection pass, so it has nothing to complete, nothing to
-    /// hand over, and no `bash` to run. [`Phase::Triage`] is the other
-    /// read-only pass: it is offered `execute_script` and its own
+    /// hand over, and no `bash` to run. [`Phase::Diagnose`] is the same
+    /// read-only shape: an inspection script and no control tool. [`Phase::Triage`]
+    /// is the other read-only pass: it is offered `execute_script` and its own
     /// `finish_triage` handoff, and no `bash` either.
     pub fn definitions(phase: Phase) -> Vec<ToolDefinition> {
         let bash = ToolDefinition {
@@ -433,9 +441,10 @@ impl Tool {
                     },
                 },
             ],
-            // The summary pass is read-only and ends with its own text, so it
-            // is offered the inspection tool and no control tool at all.
-            Phase::Summary => vec![execute_script],
+            // The summary and diagnose passes are read-only and end with
+            // their own text, so they are offered the inspection tool and no
+            // control tool at all.
+            Phase::Summary | Phase::Diagnose => vec![execute_script],
             Phase::Code => vec![
                 bash,
                 execute_script,
@@ -680,53 +689,37 @@ impl Tool {
     /// The agent loop uses [`Tool::run_with_context`] so an oversized Bash log
     /// is named for the step and call that produced it.
     pub fn run(&self, phase: Phase) -> Result<String, String> {
-        self.run_with_context(phase, ToolContext::default())
+        self.run_with_decisions(None, phase, ToolContext::default(), None, None)
     }
 
-    /// The same dispatch anchored to an explicit project root and an explicit
-    /// optional invocation session directory. A script runs with the phase's
-    /// capabilities rooted at this project, so a caller that runs from a
-    /// directory other than the project root still reads and writes the project
-    /// it selected. Bash runs in this root and resolves an oversized log's
-    /// destination against it, so the reported spill path is root-relative. The
-    /// session directory stays a separate argument so the public [`ToolContext`]
-    /// remains context-free and `Copy`.
-    pub(crate) fn run_with_context_in(
+    /// The decisions-aware dispatch every other entry point delegates to.
+    ///
+    /// `root` is optional only as routing: a supplied root is the project Bash
+    /// runs in and the project a script is confined to, while no root falls
+    /// back to the process working directory exactly as the context-free entry
+    /// points always did, so both reach the same script path. `session_dir`
+    /// stays a separate argument so the public [`ToolContext`] remains
+    /// context-free and `Copy`. `decision_handle` is attached to the phase
+    /// capabilities the script engine runs with; `None` leaves `tools.decide`
+    /// absent entirely, which is what keeps the legacy entry points
+    /// byte-identical to their behavior before decisions existed.
+    pub(crate) fn run_with_decisions(
         &self,
-        root: &Path,
+        root: Option<&Path>,
         phase: Phase,
         context: ToolContext,
         session_dir: Option<&Path>,
+        decision_handle: Option<crate::llm::decisions::DecisionHandle>,
     ) -> Result<String, String> {
+        let effective_root = root
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         match self {
-            Tool::Bash(args) => bash_in(root, args, context, session_dir),
+            Tool::Bash(args) => bash_in(&effective_root, args, context, session_dir),
             Tool::ExecuteScript(args) => {
-                let caps = Capabilities::for_phase(phase).with_root(root);
-                QuickJsEngine::new()
-                    .run(&args.code, &caps)
-                    .map_err(format_script_error)
-            }
-            _ => self.run_with_context(phase, context),
-        }
-    }
-
-    /// Run the tool at the one-based model step and Bash-call index of the
-    /// dispatch. `execute_script` runs against the production
-    /// [`QuickJsEngine`] with the capabilities of `phase`. This context-free
-    /// entry point carries no invocation session directory, so an oversized
-    /// Bash result is reported as a save failure rather than written to a
-    /// project-global location. A session-aware caller passes the directory
-    /// separately through [`Tool::run_with_context_in`]. There is no
-    /// injectable engine, so the dispatch a unit test exercises is exactly the
-    /// dispatch the agent loop runs.
-    pub fn run_with_context(&self, phase: Phase, context: ToolContext) -> Result<String, String> {
-        match self {
-            Tool::Bash(args) => {
-                let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                bash_in(&root, args, context, None)
-            }
-            Tool::ExecuteScript(args) => {
-                let caps = Capabilities::for_phase(phase);
+                let caps = Capabilities::for_phase(phase)
+                    .with_root(&effective_root)
+                    .with_decision_handle(decision_handle);
                 QuickJsEngine::new()
                     .run(&args.code, &caps)
                     .map_err(format_script_error)
@@ -766,6 +759,43 @@ impl Tool {
                     .to_string(),
             ),
         }
+    }
+
+    /// The same dispatch anchored to an explicit project root and an explicit
+    /// optional invocation session directory. A script runs with the phase's
+    /// capabilities rooted at this project, so a caller that runs from a
+    /// directory other than the project root still reads and writes the project
+    /// it selected. Bash runs in this root and resolves an oversized log's
+    /// destination against it, so the reported spill path is root-relative. The
+    /// session directory stays a separate argument so the public [`ToolContext`]
+    /// remains context-free and `Copy`. No decision handle is attached, so this
+    /// entry point behaves exactly as it did before decisions existed.
+    // The agent loop no longer takes this path -- it dispatches through the
+    // decisions-aware entry point with its own root -- so only the tests that
+    // pin the pre-decisions entry points still call it.
+    #[allow(dead_code)]
+    pub(crate) fn run_with_context_in(
+        &self,
+        root: &Path,
+        phase: Phase,
+        context: ToolContext,
+        session_dir: Option<&Path>,
+    ) -> Result<String, String> {
+        self.run_with_decisions(Some(root), phase, context, session_dir, None)
+    }
+
+    /// Run the tool at the one-based model step and Bash-call index of the
+    /// dispatch. `execute_script` runs against the production
+    /// [`QuickJsEngine`] with the capabilities of `phase`. This context-free
+    /// entry point carries no invocation session directory, so an oversized
+    /// Bash result is reported as a save failure rather than written to a
+    /// project-global location. A session-aware caller passes the directory
+    /// separately through [`Tool::run_with_context_in`]. There is no
+    /// injectable engine, so the dispatch a unit test exercises is exactly the
+    /// dispatch the agent loop runs. No decision handle is attached, so this
+    /// entry point behaves exactly as it did before decisions existed.
+    pub fn run_with_context(&self, phase: Phase, context: ToolContext) -> Result<String, String> {
+        self.run_with_decisions(None, phase, context, None, None)
     }
 }
 
@@ -3365,6 +3395,7 @@ mod tests {
             Phase::Triage,
             Phase::Review,
             Phase::Summary,
+            Phase::Diagnose,
         ] {
             let error = match Tool::parse("bash", r#"{"command":"echo hi"}"#, phase, Source::None) {
                 Err(error) => error,
@@ -3956,17 +3987,75 @@ None.
             .collect()
     }
 
+    /// Regression: the seven pipeline phases keep exactly the surfaces and
+    /// accept/reject outcomes they had before the diagnostic pass existed. The
+    /// assertions are literal tables, not a re-derivation from the phase, so a
+    /// changed name or a newly accepted foreign control tool fails here.
     #[test]
-    fn each_phase_gets_only_its_own_control_tool() {
+    fn when_existing_phases_are_offered_given_seven_phases_then_names_unchanged() {
         assert_eq!(names(Phase::Plan), ["execute_script", "finish_plan"]);
         assert_eq!(names(Phase::Spec), ["execute_script", "finish_spec"]);
         assert_eq!(names(Phase::Tickets), ["execute_script", "finish_tickets"]);
-        assert_eq!(names(Phase::Review), ["execute_script", "finish_review"]);
-        assert_eq!(names(Phase::Summary), ["execute_script"]);
+        assert_eq!(names(Phase::Triage), ["execute_script", "finish_triage"]);
         assert_eq!(
             names(Phase::Code),
             ["bash", "execute_script", "task_complete"]
         );
+        assert_eq!(names(Phase::Review), ["execute_script", "finish_review"]);
+        assert_eq!(names(Phase::Summary), ["execute_script"]);
+
+        // Each phase still runs the inspection script, still accepts its own
+        // control tool as its own (a malformed payload is a different error),
+        // and still rejects every foreign control tool as a phase error.
+        for (phase, own) in [
+            (Phase::Plan, "finish_plan"),
+            (Phase::Spec, "finish_spec"),
+            (Phase::Tickets, "finish_tickets"),
+            (Phase::Triage, "finish_triage"),
+            (Phase::Code, "task_complete"),
+            (Phase::Review, "finish_review"),
+            (Phase::Summary, ""),
+        ] {
+            assert!(
+                matches!(
+                    Tool::parse(
+                        "execute_script",
+                        r#"{"code":"return 1;"}"#,
+                        phase,
+                        Source::None
+                    ),
+                    Ok(Tool::ExecuteScript(_))
+                ),
+                "the {phase:?} phase must still parse an inspection script"
+            );
+            for name in [
+                "finish_plan",
+                "finish_spec",
+                "finish_tickets",
+                "finish_triage",
+                "finish_review",
+                "task_complete",
+            ] {
+                if name == own {
+                    assert!(
+                        !matches!(
+                            Tool::parse(name, "{}", phase, Source::None),
+                            Err(error) if error.contains("not available in this phase")
+                        ),
+                        "`{name}` belongs to the {phase:?} phase"
+                    );
+                    continue;
+                }
+                let error = match Tool::parse(name, "{}", phase, Source::None) {
+                    Err(error) => error,
+                    Ok(_) => panic!("`{name}` must be rejected in the {phase:?} phase"),
+                };
+                assert!(
+                    error.contains("not available in this phase"),
+                    "`{name}` in the {phase:?} phase: {error}"
+                );
+            }
+        }
     }
 
     /// The summary pass is a read-only inspection pass: it is offered
@@ -4013,14 +4102,120 @@ None.
         );
     }
 
+    /// Core entry-point behaviour for the diagnostic pass: it is a read-only
+    /// inspection pass, so it is offered the inspection script alone -- no
+    /// `bash`, no handoff and no completion tool.
+    #[test]
+    fn when_tools_are_offered_given_diagnose_phase_then_exposes_only_read_only_script() {
+        let definitions = Tool::definitions(Phase::Diagnose);
+        assert_eq!(
+            definitions.len(),
+            1,
+            "the diagnose phase must offer exactly one tool"
+        );
+        assert_eq!(definitions[0].function.name, "execute_script");
+
+        let offered = names(Phase::Diagnose);
+        for forbidden in [
+            "bash",
+            "finish_plan",
+            "finish_spec",
+            "finish_tickets",
+            "finish_triage",
+            "finish_review",
+            "task_complete",
+        ] {
+            assert!(
+                !offered.contains(&forbidden),
+                "the diagnose phase must not advertise `{forbidden}`: {offered:?}"
+            );
+        }
+    }
+
+    /// Edge-case table for the diagnostic pass: every forbidden tool is
+    /// rejected with the boundary it crossed, the inspection script parses a
+    /// valid payload and rejects every malformed one, and the real sandbox
+    /// exposes only the read-only bindings.
+    #[test]
+    fn when_tool_attempts_are_made_given_diagnose_phase_then_forbidden_tools_are_rejected_and_script_runs()
+     {
+        for (name, arguments, boundary) in [
+            (
+                "bash",
+                r#"{"command":"ls"}"#,
+                "only available in the code phase",
+            ),
+            ("finish_plan", "{}", "not available in this phase"),
+            ("finish_spec", "{}", "not available in this phase"),
+            ("finish_tickets", "{}", "not available in this phase"),
+            ("finish_triage", "{}", "not available in this phase"),
+            ("finish_review", "{}", "not available in this phase"),
+            ("task_complete", "{}", "not available in this phase"),
+        ] {
+            let error = match Tool::parse(name, arguments, Phase::Diagnose, Source::None) {
+                Err(error) => error,
+                Ok(_) => panic!("`{name}` must not parse in the diagnose phase"),
+            };
+            assert!(error.contains(name), "`{name}` must be named: {error}");
+            assert!(
+                error.contains(boundary),
+                "`{name}` must name its boundary: {error}"
+            );
+        }
+
+        let tool = Tool::parse(
+            "execute_script",
+            r#"{"code":"return 1 + 1;"}"#,
+            Phase::Diagnose,
+            Source::None,
+        )
+        .expect("valid execute_script arguments must parse in the diagnose phase");
+        match tool {
+            Tool::ExecuteScript(args) => assert_eq!(args.code, "return 1 + 1;"),
+            other => panic!("expected Tool::ExecuteScript, got {}", other.target()),
+        }
+
+        for bad in ["", "{}", r#"{"code":42}"#, "not json"] {
+            assert!(
+                Tool::parse("execute_script", bad, Phase::Diagnose, Source::None).is_err(),
+                "malformed payload {bad:?} must be rejected in the diagnose phase"
+            );
+        }
+        assert!(
+            Tool::parse("unknown_tool", "{}", Phase::Diagnose, Source::None).is_err(),
+            "an unknown tool must be rejected in the diagnose phase"
+        );
+
+        let caps = Capabilities::for_phase(Phase::Diagnose);
+        assert!(
+            !caps.writable,
+            "the diagnose phase must have read-only script capabilities"
+        );
+
+        let inspect = Tool::parse(
+            "execute_script",
+            r#"{"code":"return Object.keys(tools).sort().join(',');"}"#,
+            Phase::Diagnose,
+            Source::None,
+        )
+        .expect("the inspection script must parse");
+        assert_eq!(
+            inspect.run(Phase::Diagnose),
+            Ok("diff,grep,list,read".to_string()),
+            "the diagnose sandbox must expose only the read-only bindings"
+        );
+    }
+
     #[test]
     fn bash_is_rejected_outside_the_code_phase() {
         for phase in [
             Phase::Plan,
             Phase::Spec,
             Phase::Tickets,
+            Phase::Triage,
             Phase::Review,
             Phase::Summary,
+            Phase::Diagnose,
         ] {
             let err = match Tool::parse("bash", r#"{"command":"ls"}"#, phase, Source::None) {
                 Err(e) => e,
@@ -4031,6 +4226,55 @@ None.
                 "{phase:?}: {err}"
             );
             assert!(err.contains("execute_script"), "{phase:?}: {err}");
+        }
+    }
+
+    /// Regression: the every-phase surface sweep walks all eight phases, so a
+    /// newly added diagnostic pass cannot stay outside the authorization and
+    /// advertisement checks.
+    #[test]
+    fn when_phase_coverage_is_enumerated_given_all_phases_then_includes_diagnose() {
+        let phases = [
+            Phase::Plan,
+            Phase::Spec,
+            Phase::Tickets,
+            Phase::Triage,
+            Phase::Code,
+            Phase::Review,
+            Phase::Summary,
+            Phase::Diagnose,
+        ];
+        assert_eq!(phases.len(), 8);
+        assert!(phases.contains(&Phase::Diagnose));
+
+        for (index, phase) in phases.iter().enumerate() {
+            assert!(
+                !phases[..index].contains(phase),
+                "{phase:?} must appear once in the shared table"
+            );
+            assert!(
+                !Tool::definitions(*phase).is_empty(),
+                "{phase:?} must advertise at least one tool"
+            );
+            assert!(
+                Tool::parse(
+                    "execute_script",
+                    r#"{"code":"return 1;"}"#,
+                    *phase,
+                    Source::None
+                )
+                .is_ok(),
+                "{phase:?} must accept an inspection script"
+            );
+            let bash = Tool::parse("bash", r#"{"command":"ls"}"#, *phase, Source::None);
+            if *phase == Phase::Code {
+                assert!(
+                    matches!(bash, Ok(Tool::Bash(_))),
+                    "the code phase is the one phase bash is offered to"
+                );
+            } else {
+                assert!(bash.is_err(), "{phase:?} must reject bash");
+            }
         }
     }
 
@@ -4047,6 +4291,7 @@ None.
             Phase::Code,
             Phase::Review,
             Phase::Summary,
+            Phase::Diagnose,
         ] {
             for definition in Tool::definitions(phase) {
                 let schema = serde_json::to_value(&definition.function.parameters).unwrap();
@@ -4283,6 +4528,7 @@ None.
             Phase::Code,
             Phase::Review,
             Phase::Summary,
+            Phase::Diagnose,
         ] {
             for name in [
                 "finish_plan",
@@ -5199,6 +5445,7 @@ None.
             Phase::Code,
             Phase::Review,
             Phase::Summary,
+            Phase::Diagnose,
         ] {
             let tool = Tool::parse(
                 "execute_script",
@@ -5254,6 +5501,7 @@ None.
             Phase::Triage,
             Phase::Review,
             Phase::Summary,
+            Phase::Diagnose,
         ] {
             let tool = Tool::parse(
                 "execute_script",
@@ -5650,6 +5898,7 @@ None.
             Phase::Code,
             Phase::Review,
             Phase::Summary,
+            Phase::Diagnose,
         ] {
             let error = match Tool::parse("finish_triage", &arguments, phase, Source::None) {
                 Err(error) => error,
@@ -6314,9 +6563,11 @@ None.
 
     /// Every phase has one canonical lowercase label, independent of the
     /// enum's debug spelling, so reports can name the phase without leaking a
-    /// Rust identifier.
+    /// Rust identifier. The diagnostic pass joins the seven pipeline labels
+    /// without changing any of them.
     #[test]
-    fn when_phase_is_labelled_given_all_seven_variants_then_returns_canonical_lowercase_label() {
+    fn when_diagnose_phase_is_labelled_given_all_eight_variants_then_returns_canonical_lowercase_label()
+     {
         for (phase, expected) in [
             (Phase::Plan, "plan"),
             (Phase::Spec, "spec"),
@@ -6325,6 +6576,7 @@ None.
             (Phase::Code, "code"),
             (Phase::Review, "review"),
             (Phase::Summary, "summary"),
+            (Phase::Diagnose, "diagnose"),
         ] {
             let label = phase.label();
             assert_eq!(label, expected, "phase {phase:?}");
@@ -7873,6 +8125,262 @@ None.
         assert!(
             !process_cwd_path(&name).exists(),
             "the code-phase write must not land in the process directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The decisions seam's only double: the decision runner is the external
+    /// boundary (a decisions transport answers every batch), so the probe fake
+    /// answers an empty batch and nothing else. Every dispatch test observes
+    /// behavior through the script's own `tools` object, never the fake.
+    struct ProbeRunner;
+
+    impl crate::llm::decisions::DecisionRunner for ProbeRunner {
+        fn decide_batch(
+            &self,
+            _states: &[serde_json::Value],
+            _questions: &[crate::llm::decisions::DecisionQuestion],
+        ) -> Vec<Result<crate::llm::decisions::DecisionResponse, String>> {
+            Vec::new()
+        }
+    }
+
+    /// A real decision handle over the probe runner.
+    fn probe_handle() -> crate::llm::decisions::DecisionHandle {
+        crate::llm::decisions::DecisionHandle::new(std::sync::Arc::new(ProbeRunner))
+    }
+
+    /// Dispatch an `execute_script` call through the decisions-aware entry
+    /// point with the real QuickJS engine.
+    fn run_script_with_decisions(
+        root: Option<&std::path::Path>,
+        phase: Phase,
+        session_dir: Option<&std::path::Path>,
+        code: &str,
+        handle: Option<crate::llm::decisions::DecisionHandle>,
+    ) -> Result<String, String> {
+        let arguments = serde_json::json!({ "code": code }).to_string();
+        let tool = Tool::parse("execute_script", &arguments, phase, Source::None)
+            .expect("valid execute_script arguments must parse");
+        tool.run_with_decisions(root, phase, ToolContext::default(), session_dir, handle)
+    }
+
+    /// The decision-presence probe: `function` when the dispatch granted the
+    /// script a decision handle, `undefined` when it did not.
+    const DECIDE_PRESENCE_PROBE: &str = "return typeof tools.decide;";
+
+    /// Core entry-point behavior: the decisions-aware dispatch hands a supplied
+    /// handle to the script engine, so `tools.decide` is callable.
+    #[test]
+    fn when_script_probes_decision_availability_given_handle_supplied_then_decide_is_a_function() {
+        let root = scratch_dir("decisions-handle-supplied");
+
+        let result = run_script_with_decisions(
+            Some(&root),
+            Phase::Code,
+            None,
+            DECIDE_PRESENCE_PROBE,
+            Some(probe_handle()),
+        )
+        .expect("a decision-available probe must run");
+
+        assert_eq!(result, "function");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: the optional root is only a routing choice, so a
+    /// rooted and an unrooted call reach the same script path and see the same
+    /// decision presence.
+    #[test]
+    fn when_script_probed_given_rooted_or_unrooted_dispatch_then_same_decision_presence() {
+        let root = scratch_dir("decisions-rooted-unrooted");
+
+        let rooted = run_script_with_decisions(
+            Some(&root),
+            Phase::Code,
+            None,
+            DECIDE_PRESENCE_PROBE,
+            Some(probe_handle()),
+        )
+        .expect("a rooted decision-available probe must run");
+        let unrooted = run_script_with_decisions(
+            None,
+            Phase::Code,
+            None,
+            DECIDE_PRESENCE_PROBE,
+            Some(probe_handle()),
+        )
+        .expect("an unrooted decision-available probe must run");
+
+        assert_eq!(rooted, "function");
+        assert_eq!(unrooted, rooted);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: at the dispatch level the handle alone decides whether
+    /// the script sees `decide`, for the summary phase as much as for a
+    /// non-summary phase.
+    #[test]
+    fn when_script_probed_given_summary_and_non_summary_phases_then_handle_decides_decide_presence()
+    {
+        let root = scratch_dir("decisions-phase-table");
+
+        for phase in [Phase::Code, Phase::Plan, Phase::Summary, Phase::Diagnose] {
+            let present = run_script_with_decisions(
+                Some(&root),
+                phase,
+                None,
+                DECIDE_PRESENCE_PROBE,
+                Some(probe_handle()),
+            )
+            .expect("a decision-available probe must run");
+            assert_eq!(present, "function", "phase {phase:?} with a handle");
+
+            let absent =
+                run_script_with_decisions(Some(&root), phase, None, DECIDE_PRESENCE_PROBE, None)
+                    .expect("a decision-less probe must run");
+            assert_eq!(absent, "undefined", "phase {phase:?} without a handle");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression: the three established entry points supply no decision
+    /// handle, so a script they dispatch still sees no `tools.decide` -- the
+    /// delegation is behavior-preserving, not merely signature-preserving.
+    #[test]
+    fn when_script_probes_decision_availability_given_existing_entry_points_then_decide_stays_absent()
+     {
+        let root = scratch_dir("decisions-legacy-entry-points");
+        let arguments = serde_json::json!({ "code": DECIDE_PRESENCE_PROBE }).to_string();
+
+        for phase in [Phase::Code, Phase::Summary] {
+            let tool = Tool::parse("execute_script", &arguments, phase, Source::None)
+                .expect("valid execute_script arguments must parse");
+
+            let identities = [
+                ("run", tool.run(phase)),
+                (
+                    "run_with_context",
+                    tool.run_with_context(phase, ToolContext::default()),
+                ),
+                (
+                    "run_with_context_in",
+                    tool.run_with_context_in(&root, phase, ToolContext::default(), None),
+                ),
+            ];
+
+            for (entry_point, result) in identities {
+                assert_eq!(
+                    result.expect("an existing entry point must run the probe"),
+                    "undefined",
+                    "the {entry_point} entry point must not grant a decision handle"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Contract and invariant: adding the decisions-aware dispatch changes
+    /// neither the loud not-a-command errors of the handoff tools nor Bash's
+    /// root and session-directory handling, at any entry point and with or
+    /// without a decision handle.
+    #[test]
+    fn when_handoff_tool_run_as_command_given_any_entry_point_then_same_loud_error_and_bash_unchanged()
+     {
+        let root = scratch_dir("decisions-dispatch-contract");
+        let session = session_at(&root, "run");
+
+        let finish_plan = Tool::parse(
+            "finish_plan",
+            VALID_PLAN_ARGUMENTS,
+            Phase::Plan,
+            Source::None,
+        )
+        .expect("valid finish_plan arguments must parse");
+        let plan_error = "[ERROR] `finish_plan` is not a command and cannot be run; the \
+                          handoff is handled by the loop";
+        let plan_attempts = [
+            finish_plan.run(Phase::Plan),
+            finish_plan.run_with_context(Phase::Plan, ToolContext::default()),
+            finish_plan.run_with_context_in(&root, Phase::Plan, ToolContext::default(), None),
+            finish_plan.run_with_decisions(None, Phase::Plan, ToolContext::default(), None, None),
+            finish_plan.run_with_decisions(
+                Some(&root),
+                Phase::Plan,
+                ToolContext::default(),
+                None,
+                Some(probe_handle()),
+            ),
+        ];
+        for attempt in plan_attempts {
+            assert_eq!(
+                attempt.expect_err("a handoff tool must never run as a command"),
+                plan_error
+            );
+        }
+
+        let task_complete = Tool::parse("task_complete", "{}", Phase::Code, Source::None)
+            .expect("valid task_complete arguments must parse");
+        assert_eq!(
+            task_complete
+                .run_with_decisions(
+                    Some(&root),
+                    Phase::Code,
+                    ToolContext::default(),
+                    None,
+                    Some(probe_handle()),
+                )
+                .expect_err("completion is not a command"),
+            "[ERROR] `task_complete` is not a command and cannot be run; completion is handled \
+             by the loop"
+        );
+
+        let bash_arguments = serde_json::json!({ "command": "pwd" }).to_string();
+        let bash = Tool::parse("bash", &bash_arguments, Phase::Code, Source::None)
+            .expect("valid bash arguments must parse");
+        let printed = bash
+            .run_with_decisions(
+                Some(&root),
+                Phase::Code,
+                ToolContext::default(),
+                None,
+                Some(probe_handle()),
+            )
+            .expect("`pwd` should succeed");
+        assert_eq!(
+            std::fs::canonicalize(printed.trim()).expect("`pwd` must name an existing directory"),
+            std::fs::canonicalize(&root).expect("the scratch root should canonicalize"),
+            "Bash must still run in the supplied project root"
+        );
+
+        let command = repeat_command('c', crate::script::OUTPUT_LIMIT_BYTES + 1);
+        let spill_arguments = serde_json::json!({ "command": command }).to_string();
+        let oversized = Tool::parse("bash", &spill_arguments, Phase::Code, Source::None)
+            .expect("valid bash arguments must parse");
+        let digest = oversized
+            .run_with_decisions(
+                Some(&root),
+                Phase::Code,
+                ToolContext {
+                    step: 2,
+                    call_index: 3,
+                },
+                Some(&session),
+                Some(probe_handle()),
+            )
+            .expect("an oversized command should still spill");
+        assert!(
+            digest.contains(".ejaj/run/tools-output/step-2-call-3.log"),
+            "an oversized result must still name the session spill file: {digest:?}"
+        );
+        assert!(
+            session_output(&session).join("step-2-call-3.log").exists(),
+            "the complete output must still be saved under the supplied session directory"
         );
 
         let _ = std::fs::remove_dir_all(&root);

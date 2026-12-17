@@ -22,7 +22,7 @@ use ejaj::Config;
 use ejaj::api::{CallError, Outgoing, RawResponse, Transport};
 use ejaj::loops::plan::{Outcome as PlanOutcome, Session};
 use ejaj::pipeline::{Pipeline, Step};
-use ejaj::plan_document::Plan;
+use ejaj::plan_document::{Plan, PlanDecision};
 use ejaj::specification::Specification;
 use ejaj::tickets::TicketSet;
 use ejaj::triage::TriageState;
@@ -57,6 +57,187 @@ fn scratch_dir() -> PathBuf {
 /// The one ticket id the scripted pipeline produces, trimmed the way the
 /// queue names it in its elapsed and report lines.
 const GATE_TICKET_ID: &str = "1-verify-command-output";
+
+/// The known Markdown the original one-ticket set writes for its ticket,
+/// independent of the production ticket renderer.
+const ORIGINAL_TICKET_MARKDOWN_LITERAL: &str = r#"---
+id: "1-verify-command-output"
+blocked_by: []
+blocks: []
+---
+
+# 1-verify-command-output: Verify command outputs exactly 'ejaj-e2e-ok'
+
+## Objective
+
+Ensure that running `echo ejaj-e2e-ok` produces exactly 'ejaj-e2e-ok' with no additional output.
+
+## Acceptance Criteria
+
+- [Pass] The command outputs exactly "ejaj-e2e-ok" when run
+- [Fail] The command fails if the output differs from "ejaj-e2b-ok"
+
+## Context & Boundaries
+
+**Prerequisites assumed:** The command `echo ejaj-e2e-ok` exists and is available in the environment.
+
+**Out of scope for this ticket:**
+
+- No code changes required
+- No additional features to implement
+- No error handling for missing commands
+
+## Scope of Changes
+
+- Adds verification that `echo ejaj-e2e-ok` outputs exactly 'ejaj-e2e-ok'.
+
+## Test Expectations
+
+- when_running_echo_command_given_expected_argument_then_outputs_ejaj_e2e_ok confirms `echo ejaj-e2e-ok` outputs 'ejaj-e2e-ok'.
+
+## Verification Gate
+
+The exact terminal command below must exit with code 0:
+
+```bash
+if [ "$(echo 'ejaj-e2e-ok')" != 'ejaj-e2e-ok' ]; then exit 1; fi
+```
+"#;
+
+/// The known Markdown the one-ticket repair writes, independent of the
+/// production ticket renderer.
+const REPAIRED_TICKET_MARKDOWN_LITERAL: &str = r#"---
+id: "1-repaired-verify-command-output"
+blocked_by: []
+blocks: []
+---
+
+# 1-repaired-verify-command-output: Verify the repaired command output
+
+## Objective
+
+Ensure that running `echo ejaj-e2e-ok` produces exactly 'ejaj-e2e-ok' with no additional output.
+
+## Acceptance Criteria
+
+- [Pass] The command outputs exactly "ejaj-e2e-ok" when run
+- [Fail] The command fails if the output differs from "ejaj-e2b-ok"
+
+## Context & Boundaries
+
+**Prerequisites assumed:** The command `echo ejaj-e2e-ok` exists and is available in the environment.
+
+**Out of scope for this ticket:**
+
+- No code changes required
+- No additional features to implement
+- No error handling for missing commands
+
+## Scope of Changes
+
+- Adds verification that `echo ejaj-e2e-ok` outputs exactly 'ejaj-e2e-ok'.
+
+## Test Expectations
+
+- when_running_echo_command_given_expected_argument_then_outputs_ejaj_e2e_ok confirms `echo ejaj-e2e-ok` outputs 'ejaj-e2e-ok'.
+
+## Verification Gate
+
+The exact terminal command below must exit with code 0:
+
+```bash
+if [ "$(echo 'ejaj-e2e-ok')" != 'ejaj-e2e-ok' ]; then exit 1; fi
+```
+"#;
+
+/// The known Markdown the repaired multi-ticket set writes for its first,
+/// retained ticket, independent of the production ticket renderer.
+const REPAIRED_MULTI_FIRST_TICKET_MARKDOWN_LITERAL: &str = r#"---
+id: "1-verify-command-output"
+blocked_by: []
+blocks:
+  - "2-repaired-verify-command-failure"
+---
+
+# 1-verify-command-output: Verify command outputs exactly 'ejaj-e2e-ok'
+
+## Objective
+
+Ensure that running `echo ejaj-e2e-ok` produces exactly 'ejaj-e2e-ok' with no additional output.
+
+## Acceptance Criteria
+
+- [Pass] The command outputs exactly "ejaj-e2e-ok" when run
+- [Fail] The command fails if the output differs from "ejaj-e2b-ok"
+
+## Context & Boundaries
+
+**Prerequisites assumed:** The command `echo ejaj-e2e-ok` exists and is available in the environment.
+
+**Out of scope for this ticket:**
+
+- No code changes required
+
+## Scope of Changes
+
+- Adds verification that `echo ejaj-e2e-ok` outputs exactly 'ejaj-e2e-ok'.
+
+## Test Expectations
+
+- when_running_echo_command_given_expected_argument_then_outputs_ejaj_e2e_ok confirms `echo ejaj-e2e-ok` outputs 'ejaj-e2e-ok'.
+
+## Verification Gate
+
+The exact terminal command below must exit with code 0:
+
+```bash
+if [ "$(echo 'ejaj-e2e-ok')" != 'ejaj-e2e-ok' ]; then exit 1; fi
+```
+"#;
+
+/// The known Markdown the repaired multi-ticket set writes for its second,
+/// renamed ticket, independent of the production ticket renderer.
+const REPAIRED_MULTI_SECOND_TICKET_MARKDOWN_LITERAL: &str = r#"---
+id: "2-repaired-verify-command-failure"
+blocked_by:
+  - "1-verify-command-output"
+blocks: []
+---
+
+# 2-repaired-verify-command-failure: Verify the repaired command failure boundary
+
+## Objective
+
+Confirm the verification gate fails loudly when the command output is wrong.
+
+## Acceptance Criteria
+
+- [Pass] A mismatched output fails the gate
+
+## Context & Boundaries
+
+**Prerequisites assumed:** The first verification ticket completed.
+
+**Out of scope for this ticket:**
+
+- No repository file edits
+
+## Scope of Changes
+
+- Adds the failure-boundary verification.
+
+## Test Expectations
+
+- when_checking_command_given_wrong_output_then_fails_the_gate confirms the gate rejects a wrong output.
+
+## Verification Gate
+
+The exact terminal command below must exit with code 0:
+
+```bash
+if [ "$(echo 'ejaj-e2e-ok')" != 'ejaj-e2e-ok' ]; then exit 1; fi
+```
+"#;
 
 /// The ids of the tickets produced by the scripted pipeline.
 fn recorded_ticket_ids() -> Vec<String> {
@@ -1847,6 +2028,76 @@ fn multi_triage_run(
     (step, dir, transport)
 }
 
+/// The positions of every triage request the run made: the initial audit and,
+/// after an eligible repair, exactly one follow-up audit.
+fn triage_request_indices(transport: &common::ScriptedTransport) -> Vec<usize> {
+    transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.to_string().contains(common::TRIAGE_MARKER))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The positions of every tickets repair request the run made.
+fn repair_request_indices(transport: &common::ScriptedTransport) -> Vec<usize> {
+    transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.to_string().contains(common::REPAIR_MARKER))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// One scripted repair-capable run over a caller-chosen original set, prepared
+/// before the pipeline touches the scratch directory.
+fn repair_run_prepared(
+    tickets: TicketSet,
+    triage: common::TriageScript,
+    repaired: TicketSet,
+    followup_triage: common::TriageScript,
+    prepare: impl FnOnce(&Path),
+) -> (Step, PathBuf, Arc<common::ScriptedTransport>) {
+    let (config, transport) =
+        common::scripted_repair_pipeline(tickets, triage, repaired, followup_triage);
+    let dir = scratch_dir();
+    fs::create_dir_all(&dir).expect("the scratch directory is creatable");
+    let repository = common::TempRepo::at(dir.clone());
+    prepare(&dir);
+    repository.commit_baseline();
+
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &dir);
+    repository.keep();
+    (step, dir, transport)
+}
+
+/// One scripted repair-capable run over the one-ticket fixture.
+fn repair_run(
+    triage: common::TriageScript,
+    repaired: TicketSet,
+    followup_triage: common::TriageScript,
+) -> (Step, PathBuf, Arc<common::ScriptedTransport>) {
+    repair_run_prepared(
+        {
+            let value: serde_json::Value = serde_json::from_str(common::harmless_tickets_json())
+                .expect("the ticket fixture is JSON");
+            serde_json::from_value(value["tickets"].clone())
+                .expect("the ticket fixture carries a ticket set")
+        },
+        triage,
+        repaired,
+        followup_triage,
+        |_| {},
+    )
+}
+
 /// The triage report artifact, read back or reported loudly.
 fn triage_artifact(dir: &Path) -> String {
     fs::read_to_string(dir.join("ticket-triage.md"))
@@ -1974,6 +2225,714 @@ fn when_triaging_tickets_given_all_ready_then_writes_report_and_starts_queue() {
 }
 
 #[test]
+fn when_repairing_tickets_given_one_ready_human_finding_then_retriages_and_queues_repaired_set() {
+    let repaired = common::repaired_ticket_set();
+    let repaired_id = "1-repaired-verify-command-output";
+    let (step, dir, transport) = repair_run(
+        common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+        repaired.clone(),
+        common::TriageScript::AllReady,
+    );
+
+    assert!(
+        matches!(step, Step::Complete),
+        "the follow-up-authorized repaired set must run to completion: {step:?}"
+    );
+
+    // One repair between the initial audit and exactly one follow-up audit.
+    let repairs = repair_request_indices(&transport);
+    let triages = triage_request_indices(&transport);
+    assert_eq!(repairs.len(), 1, "exactly one repair pass may run");
+    assert_eq!(
+        triages.len(),
+        2,
+        "the initial report and exactly one follow-up audit must run"
+    );
+    assert!(
+        triages[0] < repairs[0] && repairs[0] < triages[1],
+        "the repair must run after the initial audit and before the follow-up audit:          triages={triages:?} repairs={repairs:?}"
+    );
+
+    // The follow-up audit and the queue both see only the repaired set.
+    let followup_request = transport.requests.lock().unwrap()[triages[1]].to_string();
+    assert!(
+        followup_request.contains(repaired_id),
+        "the follow-up audit must classify the repaired ticket: {followup_request}"
+    );
+    assert!(
+        !followup_request.contains(GATE_TICKET_ID),
+        "the original ticket must be gone from the follow-up audit: {followup_request}"
+    );
+
+    let status = queue_status(&dir);
+    assert_eq!(
+        status[repaired_id], "completed",
+        "the repaired ticket must be the one that ran: {status}"
+    );
+    assert!(
+        status.get(GATE_TICKET_ID).is_none(),
+        "the original ticket must never run after repair: {status}"
+    );
+
+    // The repaired artifact is the known repaired Markdown, not a value
+    // re-rendered by the production ticket renderer.
+    let repaired_path = dir.join("tickets").join(format!("{repaired_id}.md"));
+    assert_eq!(
+        fs::read_to_string(&repaired_path)
+            .unwrap_or_else(|e| common::failed("the repaired ticket artifact", &e.to_string())),
+        REPAIRED_TICKET_MARKDOWN_LITERAL
+    );
+    assert_eq!(ticket_files(&dir), vec![repaired_path]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn when_triaging_tickets_given_authorized_initial_report_then_queues_original_set_without_repair() {
+    let (step, dir, transport) = triage_run(common::TriageScript::AllReady);
+
+    assert!(
+        matches!(step, Step::Complete),
+        "an all-ready initial report must use the existing direct queue path: {step:?}"
+    );
+    assert!(
+        repair_request_indices(&transport).is_empty(),
+        "an authorizing initial report must not start a repair"
+    );
+    assert_eq!(
+        triage_request_indices(&transport),
+        vec![3],
+        "the direct path must run exactly the one initial audit"
+    );
+
+    // The original ticket is still the one that ran, and its artifact is the
+    // known original Markdown, not a value re-rendered by the production renderer.
+    let status = queue_status(&dir);
+    assert_eq!(status[GATE_TICKET_ID], "completed", "{status}");
+    assert_eq!(status.as_object().map(serde_json::Map::len), Some(1));
+    let original_path = dir.join("tickets").join(format!("{GATE_TICKET_ID}.md"));
+    assert_eq!(ticket_files(&dir), vec![original_path.clone()]);
+    assert_eq!(
+        fs::read_to_string(&original_path)
+            .unwrap_or_else(|e| common::failed("the original ticket artifact", &e.to_string())),
+        ORIGINAL_TICKET_MARKDOWN_LITERAL
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn when_initial_triage_states_vary_given_valid_report_then_repairs_only_eligible_classifications() {
+    // At least one ready-for-human and no needs-info or wontfix is the one
+    // repairable shape. Queue-authorizing-only reports keep the direct path,
+    // and any report carrying a needs-info or wontfix finding keeps the
+    // blocked-report retry, even beside ready-for-human.
+    let cases = [
+        (
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            1,
+            true,
+        ),
+        (
+            common::TriageScript::Blocked(TriageState::ReadyForHuman),
+            1,
+            true,
+        ),
+        (common::TriageScript::AllReady, 0, true),
+        (common::TriageScript::AllDone, 0, true),
+        (
+            common::TriageScript::DoneAndBlocked(TriageState::NeedsInfo),
+            0,
+            false,
+        ),
+        (
+            common::TriageScript::DoneAndBlocked(TriageState::Wontfix),
+            0,
+            false,
+        ),
+        (
+            common::TriageScript::Blocked(TriageState::NeedsInfo),
+            0,
+            false,
+        ),
+        (
+            common::TriageScript::Blocked(TriageState::Wontfix),
+            0,
+            false,
+        ),
+    ];
+    let repaired = common::repaired_ticket_set();
+    let repaired_id = "1-repaired-verify-command-output";
+
+    for (triage, expected_repairs, expected_authorizes) in cases {
+        let (step, dir, transport) = repair_run_prepared(
+            common::multi_ticket_set(),
+            triage,
+            repaired.clone(),
+            common::TriageScript::AllReady,
+            |_| {},
+        );
+
+        let repairs = repair_request_indices(&transport);
+        assert_eq!(
+            repairs.len(),
+            expected_repairs,
+            "{triage:?}: only an eligible classification set may start a repair"
+        );
+        if expected_authorizes {
+            assert!(
+                matches!(step, Step::Complete),
+                "{triage:?}: an authorized queue must complete: {step:?}"
+            );
+        } else {
+            assert!(
+                matches!(step, Step::Retry),
+                "{triage:?}: a non-authorizing report must retry: {step:?}"
+            );
+            assert_no_queue(&dir, &transport);
+        }
+
+        if expected_repairs == 1 {
+            let status = queue_status(&dir);
+            assert_eq!(status[repaired_id], "completed", "{triage:?}: {status}");
+            assert_eq!(status.as_object().map(serde_json::Map::len), Some(1));
+        } else if expected_authorizes {
+            let status = queue_status(&dir);
+            for id in [
+                "1-verify-command-output",
+                "2-verify-command-failure",
+                "3-verify-command-empty",
+            ] {
+                assert_eq!(status[id], "completed", "{triage:?}: {status}");
+            }
+            assert!(status.get(repaired_id).is_none(), "{triage:?}: {status}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn when_initial_triage_handoff_varies_given_missing_invalid_or_unrepairable_report_then_retries_without_repair()
+ {
+    let repaired = common::repaired_ticket_set();
+    let cases = [
+        (common::TriageScript::TurnEnd, "missing report"),
+        (
+            common::TriageScript::Turns(&[
+                common::HandoffReply::Malformed,
+                common::HandoffReply::Malformed,
+            ]),
+            "invalid report",
+        ),
+        (common::TriageScript::Empty, "empty report"),
+        (
+            common::TriageScript::Blocked(TriageState::NeedsInfo),
+            "needs-info report",
+        ),
+        (
+            common::TriageScript::Blocked(TriageState::Wontfix),
+            "wontfix report",
+        ),
+    ];
+
+    for (triage, label) in cases {
+        let (step, dir, transport) =
+            repair_run(triage, repaired.clone(), common::TriageScript::AllReady);
+
+        assert!(
+            matches!(step, Step::Retry),
+            "{label}: must keep the existing retry path: {step:?}"
+        );
+        assert!(
+            repair_request_indices(&transport).is_empty(),
+            "{label}: must not start a repair"
+        );
+        assert_no_queue(&dir, &transport);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn when_repair_handoff_fails_given_initial_blockers_then_retries_with_original_findings_without_replacing_tickets()
+ {
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_tickets(harmless_ticket_set())
+            .with_triage(common::TriageScript::OneBlocked(TriageState::ReadyForHuman))
+            .with_repair(common::RepairScript::TurnEnd)
+            .with_repaired_tickets(common::repaired_ticket_set())
+            .with_followup_triage(common::TriageScript::AllReady)
+            .with_repeating_handoffs(),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let dir = scratch_dir();
+    fs::create_dir_all(&dir).expect("the scratch directory is creatable");
+    let repository = common::TempRepo::at(dir.join("repo"));
+    repository.commit_baseline();
+    let artifacts = dir.join("artifacts");
+    fs::create_dir_all(&artifacts).expect("the artifact directory is creatable");
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let step = pipeline.ask(&common::harmless_plan_request(), &artifacts);
+    assert!(
+        matches!(step, Step::Retry),
+        "a repair without a handoff must return to the plan REPL: {step:?}"
+    );
+    assert_eq!(
+        repair_request_indices(&transport).len(),
+        1,
+        "the one eligible initial report buys exactly one repair attempt"
+    );
+    assert_eq!(
+        triage_request_indices(&transport).len(),
+        1,
+        "no repaired set exists to audit, so no follow-up triage may run"
+    );
+
+    // The initial report and its blocker finding survive untouched.
+    let report = triage_artifact(&artifacts);
+    assert!(
+        report.contains("- **State:** ready-for-human"),
+        "the initial report must survive: {report}"
+    );
+    assert!(
+        report.contains("needs a human decision"),
+        "the initial blocker finding must survive: {report}"
+    );
+
+    // The failed handoff rewrites no ticket artifact.
+    let expected = artifacts
+        .join("tickets")
+        .join(format!("{GATE_TICKET_ID}.md"));
+    assert_eq!(
+        ticket_files(&artifacts),
+        vec![expected.clone()],
+        "a failed handoff must leave exactly the initial ticket artifacts"
+    );
+    assert_eq!(
+        fs::read_to_string(&expected)
+            .unwrap_or_else(|e| common::failed("the initial ticket artifact", &e.to_string())),
+        ORIGINAL_TICKET_MARKDOWN_LITERAL,
+        "the initial ticket artifact must remain the original render"
+    );
+    assert_no_queue(&artifacts, &transport);
+
+    // The plan handover carries the initial blockers, not the repair failure.
+    assert!(
+        matches!(pipeline.ask("please retry", &artifacts), Step::Retry),
+        "the resumed run remains retryable"
+    );
+    let outcome = downstream_outcome(&transport);
+    assert!(
+        outcome.contains("phase: triage"),
+        "the retry guidance comes from the initial triage report: {outcome}"
+    );
+    assert!(
+        outcome.contains(&format!("{GATE_TICKET_ID} (ready-for-human):")),
+        "the retry guidance names the initial blocked ticket: {outcome}"
+    );
+    assert!(
+        outcome.contains("needs a human decision"),
+        "the retry guidance keeps the initial blocker explanation: {outcome}"
+    );
+
+    drop(repository);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The environment variable the child copy of the follow-up-blocked test sees.
+const FOLLOWUP_BLOCKED_CHILD: &str = "EJAJ_FOLLOWUP_BLOCKED_CHILD";
+
+#[test]
+fn when_followup_triage_is_blocked_given_human_finding_then_retries_once_with_followup_blockers() {
+    // The child copy performs the run for real so its production transcript can
+    // be captured at the process boundary.
+    if std::env::var_os(FOLLOWUP_BLOCKED_CHILD).is_some() {
+        let (step, dir, _transport) = repair_run(
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            common::repaired_ticket_set(),
+            common::TriageScript::Blocked(TriageState::NeedsInfo),
+        );
+        assert!(
+            matches!(step, Step::Retry),
+            "a blocked follow-up report must return to the plan REPL: {step:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let repaired = common::repaired_ticket_set();
+    let repaired_id = "1-repaired-verify-command-output";
+
+    for state in [TriageState::ReadyForHuman, TriageState::NeedsInfo] {
+        let transport = Arc::new(
+            common::ScriptedTransport::new()
+                .with_tickets(harmless_ticket_set())
+                .with_triage(common::TriageScript::OneBlocked(TriageState::ReadyForHuman))
+                .with_repair(common::RepairScript::Handoff)
+                .with_repaired_tickets(repaired.clone())
+                .with_followup_triage(common::TriageScript::Blocked(state))
+                .with_repeating_handoffs(),
+        );
+        let config = common::scripted_pipeline_with_transport(transport.clone());
+        let dir = scratch_dir();
+        fs::create_dir_all(&dir).expect("the scratch directory is creatable");
+        let repository = common::TempRepo::at(dir.join("repo"));
+        repository.commit_baseline();
+        let artifacts = dir.join("artifacts");
+        fs::create_dir_all(&artifacts).expect("the artifact directory is creatable");
+        let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+        let step = pipeline.ask(&common::harmless_plan_request(), &artifacts);
+        assert!(
+            matches!(step, Step::Retry),
+            "{}: a blocked follow-up report must return to the plan REPL: {step:?}",
+            state.wire()
+        );
+        assert_eq!(
+            repair_request_indices(&transport).len(),
+            1,
+            "{}: a blocked follow-up report must not start another repair",
+            state.wire()
+        );
+        assert_eq!(
+            triage_request_indices(&transport).len(),
+            2,
+            "{}: the initial audit and exactly one follow-up audit must run",
+            state.wire()
+        );
+
+        // The follow-up report replaces the initial artifact and names the
+        // repaired ticket's own blocker.
+        let report = triage_artifact(&artifacts);
+        assert!(
+            report.contains(&format!("## {repaired_id}: ")),
+            "{}: the follow-up report must replace the initial artifact: {report}",
+            state.wire()
+        );
+        assert!(
+            report.contains(&format!("- **State:** {}", state.wire())),
+            "{}: the follow-up report carries its own blocker state: {report}",
+            state.wire()
+        );
+        assert!(
+            !report.contains(&format!("## {GATE_TICKET_ID}: ")),
+            "{}: the blocked follow-up report replaced the initial report: {report}",
+            state.wire()
+        );
+        assert_no_queue(&artifacts, &transport);
+
+        // The retry guidance uses the follow-up report's blockers.
+        assert!(
+            matches!(pipeline.ask("please retry", &artifacts), Step::Retry),
+            "{}: the resumed run remains retryable",
+            state.wire()
+        );
+        let outcome = downstream_outcome(&transport);
+        assert!(
+            outcome.contains("phase: triage"),
+            "{}: the retry guidance comes from the follow-up report: {outcome}",
+            state.wire()
+        );
+        assert!(
+            outcome.contains(&format!("{repaired_id} ({}):", state.wire())),
+            "{}: the retry guidance names the follow-up blocked ticket: {outcome}",
+            state.wire()
+        );
+        assert!(
+            outcome.contains("needs a human decision"),
+            "{}: the retry guidance keeps the follow-up blocker explanation: {outcome}",
+            state.wire()
+        );
+
+        drop(repository);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The existing blocked-triage warning reaches the caller.
+    let transcript = common::captured_transcript(
+        "when_followup_triage_is_blocked_given_human_finding_then_retries_once_with_followup_blockers",
+        &[(FOLLOWUP_BLOCKED_CHILD, "1")],
+    );
+    assert!(
+        transcript.contains("[WARN] Triage stopped on needs-info"),
+        "the needs-info stop notice must reach the caller: {transcript}"
+    );
+    assert!(
+        transcript.contains(repaired_id),
+        "the follow-up blocked ticket must reach the caller: {transcript}"
+    );
+    assert!(
+        transcript.contains("needs-info"),
+        "the follow-up blocker state must reach the caller: {transcript}"
+    );
+}
+
+#[test]
+fn when_followup_triage_has_no_valid_report_given_repair_was_attempted_then_retries_and_retains_initial_report()
+ {
+    let repaired = common::repaired_ticket_set();
+    let cases = [
+        (common::TriageScript::TurnEnd, "missing report"),
+        (
+            common::TriageScript::Turns(&[
+                common::HandoffReply::Malformed,
+                common::HandoffReply::Malformed,
+            ]),
+            "malformed report",
+        ),
+        (common::TriageScript::Empty, "empty report"),
+    ];
+
+    for (followup, label) in cases {
+        let (step, dir, transport) = repair_run(
+            common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+            repaired.clone(),
+            followup,
+        );
+
+        assert!(
+            matches!(step, Step::Retry),
+            "{label}: an absent follow-up report must stay retryable: {step:?}"
+        );
+        assert_eq!(
+            repair_request_indices(&transport).len(),
+            1,
+            "{label}: exactly one repair attempt may run"
+        );
+        assert!(
+            triage_request_indices(&transport).len() >= 2,
+            "{label}: the follow-up audit was attempted after the repair"
+        );
+
+        // No replacement report exists, so the initial valid report remains.
+        let report = triage_artifact(&dir);
+        assert!(
+            report.contains(&format!("## {GATE_TICKET_ID}: ")),
+            "{label}: the initial report must survive: {report}"
+        );
+        assert!(
+            report.contains("- **State:** ready-for-human"),
+            "{label}: the initial finding must survive: {report}"
+        );
+        assert!(
+            report.contains("needs a human decision"),
+            "{label}: the initial blocker explanation must survive: {report}"
+        );
+        assert_no_queue(&dir, &transport);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn when_ticket_replacement_fails_given_valid_repair_handoff_then_returns_ticket_write_failure_without_followup_or_queue()
+ {
+    let repaired = common::repaired_ticket_set();
+    let repaired_name = repaired.tickets[0].file_name();
+    let (step, dir, transport) = repair_run_prepared(
+        harmless_ticket_set(),
+        common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+        repaired.clone(),
+        common::TriageScript::AllReady,
+        |dir| {
+            fs::create_dir_all(dir.join("tickets").join(&repaired_name))
+                .expect("the repaired ticket path is plantable as a directory");
+        },
+    );
+
+    match &step {
+        Step::WriteFailed { artifact, .. } => assert_eq!(*artifact, "ticket"),
+        other => panic!("expected WriteFailed for ticket, got {other:?}"),
+    }
+    assert!(
+        dir.join("tickets").join(&repaired_name).is_dir(),
+        "the repaired ticket write must really have failed"
+    );
+    assert_eq!(
+        repair_request_indices(&transport).len(),
+        1,
+        "the valid handoff was the one repair attempt"
+    );
+    assert_eq!(
+        triage_request_indices(&transport).len(),
+        1,
+        "no follow-up triage may run on an incompletely written repaired set"
+    );
+    assert_no_queue(&dir, &transport);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn when_initial_triage_contains_human_blockers_given_needs_info_or_wontfix_then_retries_without_repair()
+ {
+    for state in [TriageState::NeedsInfo, TriageState::Wontfix] {
+        let (step, dir, transport) = repair_run(
+            common::TriageScript::Blocked(state),
+            common::repaired_ticket_set(),
+            common::TriageScript::AllReady,
+        );
+
+        assert!(
+            matches!(step, Step::Retry),
+            "{}: human blockers must return to the plan REPL: {step:?}",
+            state.wire()
+        );
+        assert!(
+            repair_request_indices(&transport).is_empty(),
+            "{}: a human blocker must not start the one repair",
+            state.wire()
+        );
+        assert_eq!(
+            triage_request_indices(&transport).len(),
+            1,
+            "{}: only the initial audit may run",
+            state.wire()
+        );
+
+        let report = triage_artifact(&dir);
+        assert!(
+            report.contains(&format!("- **State:** {}", state.wire())),
+            "{}: the initial report must survive: {report}",
+            state.wire()
+        );
+        assert!(
+            report.contains("The draft ticket is not ready for an agent"),
+            "{}: the initial blocker finding must survive: {report}",
+            state.wire()
+        );
+
+        let expected = dir.join("tickets").join(format!("{GATE_TICKET_ID}.md"));
+        assert_eq!(
+            ticket_files(&dir),
+            vec![expected.clone()],
+            "{}: no replacement ticket artifact may be written",
+            state.wire()
+        );
+        assert_eq!(
+            fs::read_to_string(&expected)
+                .unwrap_or_else(|e| common::failed("the initial ticket artifact", &e.to_string())),
+            ORIGINAL_TICKET_MARKDOWN_LITERAL,
+            "{}: the initial ticket artifact must survive",
+            state.wire()
+        );
+        assert_no_queue(&dir, &transport);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn when_repaired_ticket_set_changes_given_valid_handoff_then_replaces_markdown_artifacts_before_followup_audit()
+ {
+    let repaired = common::repaired_multi_ticket_set();
+    let (step, dir, transport) = repair_run_prepared(
+        common::multi_ticket_set(),
+        common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+        repaired.clone(),
+        common::TriageScript::AllReady,
+        |dir| {
+            fs::create_dir_all(dir.join("tickets/archive"))
+                .expect("the ticket archive directory is creatable");
+            fs::write(dir.join("tickets/notes.txt"), "keep this note\n")
+                .expect("the non-Markdown file is writable");
+            fs::write(dir.join("tickets/archive/keep.txt"), "keep this archive\n")
+                .expect("the archived non-Markdown file is writable");
+        },
+    );
+
+    assert!(
+        matches!(step, Step::Complete),
+        "the repaired set must be audited and queued: {step:?}"
+    );
+
+    // Removed and renamed ids leave no stale Markdown file: exactly the two
+    // repaired ids remain, each holding its known repaired document.
+    let expected_artifacts = [
+        (
+            "1-verify-command-output",
+            REPAIRED_MULTI_FIRST_TICKET_MARKDOWN_LITERAL,
+        ),
+        (
+            "2-repaired-verify-command-failure",
+            REPAIRED_MULTI_SECOND_TICKET_MARKDOWN_LITERAL,
+        ),
+    ];
+    let expected: Vec<PathBuf> = expected_artifacts
+        .iter()
+        .map(|(id, _)| dir.join("tickets").join(format!("{id}.md")))
+        .collect();
+    assert_eq!(ticket_files(&dir), expected);
+    for (id, markdown) in expected_artifacts {
+        let path = dir.join("tickets").join(format!("{id}.md"));
+        assert_eq!(
+            fs::read_to_string(&path)
+                .unwrap_or_else(|e| common::failed("a repaired ticket artifact", &e.to_string())),
+            markdown,
+            "{id} is not the expected repaired document"
+        );
+    }
+    assert!(
+        !dir.join("tickets/2-verify-command-failure.md").exists(),
+        "the renamed id must leave no stale file"
+    );
+    assert!(
+        !dir.join("tickets/3-verify-command-empty.md").exists(),
+        "the removed id must leave no stale file"
+    );
+
+    // Non-Markdown files and directories in the ticket directory survive.
+    assert_eq!(
+        fs::read_to_string(dir.join("tickets/notes.txt")).expect("notes.txt survives"),
+        "keep this note\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("tickets/archive/keep.txt")).expect("archive survives"),
+        "keep this archive\n"
+    );
+
+    // The one follow-up audit is handed the replacement set, not the originals.
+    let triages = triage_request_indices(&transport);
+    assert_eq!(
+        triages.len(),
+        2,
+        "the initial audit and one follow-up audit"
+    );
+    let followup = transport.requests.lock().unwrap()[triages[1]].to_string();
+    for ticket in &repaired.tickets {
+        assert!(
+            followup.contains(ticket.id.trim()),
+            "the follow-up audit must classify {}: {followup}",
+            ticket.id
+        );
+    }
+    assert!(
+        !followup.contains("3-verify-command-empty"),
+        "the removed ticket must not be audited: {followup}"
+    );
+    assert!(
+        !followup.contains("2-verify-command-failure"),
+        "the renamed-away id must not be audited: {followup}"
+    );
+
+    // The queue ran exactly the repaired set.
+    let status = queue_status(&dir);
+    assert_eq!(
+        status.as_object().map(serde_json::Map::len),
+        Some(2),
+        "{status}"
+    );
+    for ticket in &repaired.tickets {
+        assert_eq!(status[ticket.id.trim()], "completed", "{status}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn when_triaging_tickets_given_needs_info_then_blocks_entire_queue() {
     // The child copy: perform the blocked run for real and return, so the
     // pipeline's own output reaches the streams the parent below captured.
@@ -2007,8 +2966,8 @@ fn when_triaging_tickets_given_needs_info_then_blocks_entire_queue() {
     assert_no_queue(&dir, &transport);
     assert_eq!(
         transport.urls_called.lock().unwrap().len(),
-        4,
-        "three handoff steps and the one triage pass, and nothing else"
+        5,
+        "three handoff steps, the one triage pass and the one clarification turn, and nothing else"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -2036,24 +2995,28 @@ fn when_triaging_tickets_given_needs_info_then_blocks_entire_queue() {
         "the blocker explanation the report carries must reach the caller: {transcript}"
     );
     assert!(
-        transcript.contains("[WARN] Triage did not mark every draft ticket ready-for-agent"),
-        "the blocked-run warning must reach the caller: {transcript}"
+        transcript.contains("[WARN] Triage stopped on needs-info, so no subset of the draft set executed. Returning to the Plan agent to gather user input before the next run."),
+        "the needs-info stop notice must reach the caller: {transcript}"
     );
     assert!(
-        transcript.contains("incomplete and retryable"),
-        "the caller must be told the run is incomplete and retryable: {transcript}"
+        !transcript.contains("no answer is waited for"),
+        "a needs-info stop must not claim no answer is waited for: {transcript}"
     );
     assert!(
-        transcript.contains("no subset of the draft set executes"),
-        "the caller must be told no ready ticket is partially executed: {transcript}"
+        !transcript.contains("incomplete and retryable"),
+        "a needs-info stop omits the straight-retry guidance: {transcript}"
     );
     assert!(
-        transcript.contains("no answer is waited for"),
-        "the caller must be told the run does not wait for interactive input: {transcript}"
+        !transcript.contains("[WARN] Triage did not mark every draft ticket ready-for-agent"),
+        "the needs-info stop omits the straight-retry warning: {transcript}"
     );
     assert!(
-        transcript.contains("call `finish_plan` again to start a new run"),
-        "the caller must be told a new run is required after the blocker: {transcript}"
+        !transcript.contains("call `finish_plan` again to start a new run"),
+        "the needs-info stop omits the new-run guidance: {transcript}"
+    );
+    assert!(
+        transcript.contains("no clarifying question was produced"),
+        "the unconfigured clarification falls back with its warning: {transcript}"
     );
 }
 
@@ -2061,13 +3024,10 @@ fn when_triaging_tickets_given_needs_info_then_blocks_entire_queue() {
 
 #[test]
 fn when_triaging_tickets_given_each_nonready_state_then_blocks_entire_queue() {
-    // The three non-agent-ready wire values are distinct, and each one blocks
-    // the whole set independently: ready-for-human, needs-info and wontfix.
-    for state in [
-        TriageState::ReadyForHuman,
-        TriageState::NeedsInfo,
-        TriageState::Wontfix,
-    ] {
+    // The two non-agent-ready wire values that cannot be repaired block the
+    // whole set independently: needs-info and wontfix. A ready-for-human
+    // finding has its own one-shot repair path and is covered there.
+    for state in [TriageState::NeedsInfo, TriageState::Wontfix] {
         let (step, dir, transport) = triage_run(common::TriageScript::Blocked(state));
 
         assert!(
@@ -2151,7 +3111,7 @@ fn when_triaging_tickets_given_one_blocked_ticket_in_multiple_then_runs_no_parti
 
     // No subset ran: no ticket, and no code-agent request.
     assert_no_queue(&dir, &transport);
-    assert_eq!(transport.urls_called.lock().unwrap().len(), 4);
+    assert_eq!(transport.urls_called.lock().unwrap().len(), 5);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2612,6 +3572,11 @@ fn downstream_outcome(transport: &common::ScriptedTransport) -> String {
     let requests = transport.requests.lock().unwrap();
     for body in requests.iter() {
         for message in body["messages"].as_array().into_iter().flatten() {
+            // The plan system prompt documents the marker too, so only the
+            // assistant handover carries the actual retry outcome.
+            if message["role"] != "assistant" {
+                continue;
+            }
             let Some(text) = message["content"].as_str() else {
                 continue;
             };
@@ -2826,11 +3791,7 @@ fn when_triaging_tickets_given_done_dependency_then_preserves_original_artifacts
 #[test]
 fn when_triaging_tickets_given_each_non_authorizing_state_beside_done_and_ready_then_retries_without_execution()
  {
-    for state in [
-        TriageState::ReadyForHuman,
-        TriageState::NeedsInfo,
-        TriageState::Wontfix,
-    ] {
+    for state in [TriageState::NeedsInfo, TriageState::Wontfix] {
         let transport = Arc::new(
             common::ScriptedTransport::new()
                 .with_tickets(multi_ticket_set())
@@ -11130,6 +12091,28 @@ fn blocked_triage_arguments(explanation: &str) -> String {
     serde_json::json!({ "triage": { "tickets": tickets } }).to_string()
 }
 
+/// The wontfix counterpart of the blocked arguments: the same one-ticket
+/// fixture gated wontfix-only, so a long outcome keeps the full report dump,
+/// the exact no-answer warning and the straight downstream retry.
+fn wontfix_triage_arguments(explanation: &str) -> String {
+    let set = harmless_ticket_set();
+    let tickets: Vec<serde_json::Value> = set
+        .tickets
+        .iter()
+        .map(|ticket| {
+            serde_json::json!({
+                "ticket_id": ticket.id.trim(),
+                "ticket_title": ticket.title.trim(),
+                "category": "bug",
+                "state": "wontfix",
+                "notes": ["Audited against the repository."],
+                "blocker_explanation": explanation,
+            })
+        })
+        .collect();
+    serde_json::json!({ "triage": { "tickets": tickets } }).to_string()
+}
+
 /// Every reply a successful queue and review need, ended by summary, plus the
 /// plan turn of the next ask.
 fn run_then_resume_replies(first: HandoverReply, summary: HandoverReply) -> Vec<HandoverReply> {
@@ -11662,7 +12645,7 @@ fn when_resuming_plan_given_long_downstream_outcome_then_preserves_both_ends_aro
     let plan = common::harmless_plan_fixture();
     let plan_markdown = plan.to_markdown();
     let explanation = format!("BEGIN-DIAGNOSTIC {} END-DIAGNOSTIC", "m".repeat(5_000));
-    let source = blocked_triage_source(&explanation);
+    let source = wontfix_triage_source(&explanation);
     let marker = "...[omitted]...";
     let expected_prefix = &source[..293];
     let expected_suffix = &source[source.len() - 292..];
@@ -11670,7 +12653,7 @@ fn when_resuming_plan_given_long_downstream_outcome_then_preserves_both_ends_aro
         finish_plan_reply(&plan_markdown),
         finish_spec_reply(),
         finish_tickets_reply(),
-        HandoverReply::tool("finish_triage", blocked_triage_arguments(&explanation)),
+        HandoverReply::tool("finish_triage", wontfix_triage_arguments(&explanation)),
         HandoverReply::silent(),
     ]);
     let HandoverRun {
@@ -11731,7 +12714,7 @@ fn when_resuming_plan_given_long_downstream_outcome_then_preserves_both_ends_aro
         "the source ending is retained: {outcome:?}"
     );
     assert!(
-        outcome.starts_with(&format!("{}BEGIN-DIAGNOSTIC", blocked_triage_source(""))),
+        outcome.starts_with(&format!("{}BEGIN-DIAGNOSTIC", wontfix_triage_source(""))),
         "the named blocker leads the bounded outcome: {outcome:?}"
     );
     assert!(
@@ -11903,6 +12886,7 @@ fn handover_outcome(handover: &str) -> &str {
 
 /// The exact downstream detail a blocked triage report produces: the draft
 /// ticket's id and state followed by the model's blocker explanation.
+#[allow(dead_code)]
 fn blocked_triage_source(explanation: &str) -> String {
     let ticket = harmless_ticket_set()
         .tickets
@@ -11912,8 +12896,20 @@ fn blocked_triage_source(explanation: &str) -> String {
     format!("{} (needs-info): {explanation}", ticket.id.trim())
 }
 
+/// The wontfix counterpart of the blocked source: the same contract line the
+/// long-outcome handover carries, with the wontfix state.
+fn wontfix_triage_source(explanation: &str) -> String {
+    let ticket = harmless_ticket_set()
+        .tickets
+        .first()
+        .cloned()
+        .expect("the harmless fixture has one ticket");
+    format!("{} (wontfix): {explanation}", ticket.id.trim())
+}
+
 /// Drive one blocked triage pass through a full plan resumption and return the
 /// resumed request's messages plus the canonical plan handover.
+#[allow(dead_code)]
 fn resume_after_blocked_triage(explanation: &str) -> (Vec<serde_json::Value>, String) {
     let plan = common::harmless_plan_fixture();
     let plan_markdown = plan.to_markdown();
@@ -11922,6 +12918,48 @@ fn resume_after_blocked_triage(explanation: &str) -> (Vec<serde_json::Value>, St
         finish_spec_reply(),
         finish_tickets_reply(),
         HandoverReply::tool("finish_triage", blocked_triage_arguments(explanation)),
+        HandoverReply::silent(),
+    ]);
+    let HandoverRun {
+        mut pipeline,
+        transport,
+        artifacts,
+        repository,
+        dir,
+    } = run;
+
+    assert!(
+        matches!(pipeline.ask("first request", &artifacts), Step::Retry),
+        "a blocked draft set is retryable"
+    );
+    assert!(
+        matches!(pipeline.ask("second request", &artifacts), Step::Retry),
+        "the resumed plan turn ends in another retry"
+    );
+
+    let requests = transport.requests();
+    assert_eq!(
+        requests.len(),
+        5,
+        "plan, spec, tickets, triage and the resumed plan"
+    );
+    let messages = sent_messages(&requests[4]).clone();
+
+    drop(repository);
+    let _ = fs::remove_dir_all(&dir);
+    (messages, plan_markdown)
+}
+
+/// The wontfix counterpart of the resumed blocked-triage drive: a wontfix-only
+/// gate keeps the straight retry, so the resumed request is request four.
+fn resume_after_wontfix_triage(explanation: &str) -> (Vec<serde_json::Value>, String) {
+    let plan = common::harmless_plan_fixture();
+    let plan_markdown = plan.to_markdown();
+    let run = handover_run(vec![
+        finish_plan_reply(&plan_markdown),
+        finish_spec_reply(),
+        finish_tickets_reply(),
+        HandoverReply::tool("finish_triage", wontfix_triage_arguments(explanation)),
         HandoverReply::silent(),
     ]);
     let HandoverRun {
@@ -12103,7 +13141,7 @@ fn when_resuming_plan_given_collapsed_outcome_at_six_hundred_bytes_then_preserve
         .first()
         .cloned()
         .expect("the harmless fixture has one ticket");
-    let prefix = format!("{} (needs-info): ", ticket.id.trim());
+    let prefix = format!("{} (wontfix): ", ticket.id.trim());
     let detail = format!("{prefix}{}", "x".repeat(600 - prefix.len()));
     assert_eq!(
         detail.len(),
@@ -12117,7 +13155,7 @@ fn when_resuming_plan_given_collapsed_outcome_at_six_hundred_bytes_then_preserve
         finish_tickets_reply(),
         HandoverReply::tool(
             "finish_triage",
-            blocked_triage_arguments(&detail[prefix.len()..]),
+            wontfix_triage_arguments(&detail[prefix.len()..]),
         ),
         HandoverReply::silent(),
     ]);
@@ -12210,10 +13248,10 @@ fn when_resuming_plan_given_empty_downstream_outcome_then_preserves_empty_collap
 #[test]
 fn when_resuming_plan_given_multibyte_outcome_over_limit_then_retains_utf8_safe_prefix_and_suffix_within_byte_cap()
  {
-    let explanation = "é".repeat(1_000);
-    let source = blocked_triage_source(&explanation);
+    let explanation = format!("x{}", "é".repeat(1_000));
+    let source = wontfix_triage_source(&explanation);
     let marker = "...[omitted]...";
-    let (messages, _plan_markdown) = resume_after_blocked_triage(&explanation);
+    let (messages, _plan_markdown) = resume_after_wontfix_triage(&explanation);
 
     assert_eq!(messages.len(), 3);
     let handover = messages[1]["content"]
@@ -12258,7 +13296,7 @@ fn when_resuming_plan_given_multibyte_outcome_over_limit_then_retains_utf8_safe_
         "the source ending is retained: {kept_suffix:?}"
     );
     assert!(
-        kept_prefix[blocked_triage_source("").len()..]
+        kept_prefix[wontfix_triage_source("x").len()..]
             .chars()
             .all(|character| character == 'é'),
         "the kept prefix is whole multibyte characters: {kept_prefix:?}"
@@ -12269,7 +13307,7 @@ fn when_resuming_plan_given_multibyte_outcome_over_limit_then_retains_utf8_safe_
     );
     assert_eq!(
         outcome.matches('é').count(),
-        127 + 146,
+        128 + 146,
         "only the retained whole characters survive"
     );
     assert!(
@@ -12284,7 +13322,7 @@ fn when_resuming_plan_given_multibyte_outcome_over_limit_then_retains_utf8_safe_
 fn when_resuming_plan_given_unicode_whitespace_and_multibyte_boundaries_then_collapses_and_truncates_without_invalid_utf8()
  {
     let messy = "DÉTAIL\u{2003}BLOQUÉ\u{00A0}\t🚀\n ".repeat(300);
-    let (messages, _plan_markdown) = resume_after_blocked_triage(&messy);
+    let (messages, _plan_markdown) = resume_after_wontfix_triage(&messy);
     let handover = messages[1]["content"]
         .as_str()
         .expect("the triage handover carries text")
@@ -12316,7 +13354,7 @@ fn when_resuming_plan_given_unicode_whitespace_and_multibyte_boundaries_then_col
         outcome.len()
     );
     assert!(
-        outcome.starts_with(&format!("{}DÉTAIL", blocked_triage_source(""))),
+        outcome.starts_with(&format!("{}DÉTAIL", wontfix_triage_source(""))),
         "the source beginning is retained: {outcome:?}"
     );
     assert!(
@@ -12339,7 +13377,7 @@ fn when_resuming_plan_given_unicode_whitespace_and_multibyte_boundaries_then_col
 fn when_resuming_plan_given_long_outcome_then_preserves_canonical_plan_phase_and_handover_field_order()
  {
     let explanation = format!("CONTRACT-START {} CONTRACT-END", "c".repeat(3_000));
-    let source = blocked_triage_source(&explanation);
+    let source = wontfix_triage_source(&explanation);
     let marker = "...[omitted]...";
     let expected_outcome = format!(
         "{}{}{}",
@@ -12347,7 +13385,7 @@ fn when_resuming_plan_given_long_outcome_then_preserves_canonical_plan_phase_and
         marker,
         &source[source.len() - 292..]
     );
-    let (messages, plan_markdown) = resume_after_blocked_triage(&explanation);
+    let (messages, plan_markdown) = resume_after_wontfix_triage(&explanation);
 
     assert_eq!(messages.len(), 3, "system, handover and the new user line");
     assert_eq!(messages[0]["role"], "system");
@@ -12401,14 +13439,14 @@ fn when_resuming_plan_given_long_outcome_then_preserves_canonical_plan_phase_and
 #[test]
 fn when_recording_downstream_outcome_given_long_detail_then_retains_ending_diagnostics() {
     let explanation = format!("LEADING-DETAIL {} FINAL-GATE-DIAGNOSTIC", "x".repeat(4_000));
-    let (messages, plan_markdown) = resume_after_blocked_triage(&explanation);
+    let (messages, plan_markdown) = resume_after_wontfix_triage(&explanation);
     let handover = messages[1]["content"]
         .as_str()
         .expect("the triage handover carries text");
     assert!(handover.starts_with(&plan_markdown));
     let outcome = handover_outcome(handover);
     assert!(
-        outcome.starts_with(&format!("{}LEADING-DETAIL", blocked_triage_source(""))),
+        outcome.starts_with(&format!("{}LEADING-DETAIL", wontfix_triage_source(""))),
         "the named detail leads the bounded outcome: {outcome:?}"
     );
     assert!(
@@ -14925,4 +15963,1472 @@ fn when_recovering_given_eligible_stop_then_logs_reason_and_keeps_one_timing_int
         1,
         "both attempts share one timing interval: {malformed}"
     );
+}
+
+// -- Specification reuse across equal clean retries -------------------------
+
+/// The metrics document a run directory persisted.
+fn persisted_metrics(dir: &Path) -> serde_json::Value {
+    let text = fs::read_to_string(dir.join("metrics.json"))
+        .unwrap_or_else(|e| common::failed("the persisted run metrics", &e.to_string()));
+    serde_json::from_str(&text).expect("the persisted run metrics are JSON")
+}
+
+/// The canonical specification artifact a run directory holds, as the exact
+/// file text and the model parsed from it.
+fn specification_artifact(dir: &Path) -> (String, Specification) {
+    let text = fs::read_to_string(dir.join("spec.md"))
+        .unwrap_or_else(|e| common::failed("the specification artifact", &e.to_string()));
+    let specification = Specification::from_markdown(&text)
+        .unwrap_or_else(|e| common::failed("the specification artifact", &e.to_string()));
+    (text, specification)
+}
+
+#[test]
+fn when_retrying_given_equal_plan_after_clean_downstream_retry_then_reuses_specification() {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.commit_baseline();
+
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::Handoff,
+            ]))
+            .with_triage(common::TriageScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+            ])),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the tickets stop leaves a clean retry: {first:?}"
+    );
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the retry reuses the specification and stops in triage: {second:?}"
+    );
+
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "both asks share exactly one specification-phase model request"
+    );
+
+    let expected = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    assert!(
+        first_dir.join("spec.md").is_file(),
+        "the fresh pass writes its own specification artifact"
+    );
+    assert!(
+        second_dir.join("spec.md").is_file(),
+        "the reuse invocation writes its own specification artifact"
+    );
+    let (first_text, first_specification) = specification_artifact(&first_dir);
+    assert_eq!(first_specification, expected);
+    assert_eq!(first_text, expected.to_markdown());
+    let (second_text, second_specification) = specification_artifact(&second_dir);
+    assert_eq!(second_specification, expected);
+    assert_eq!(
+        second_text,
+        expected.to_markdown(),
+        "the reused artifact is the canonical specification rendering"
+    );
+    assert!(
+        second_text.ends_with('\n') && !second_text.ends_with("\n\n"),
+        "the canonical rendering keeps one terminal newline: {second_text:?}"
+    );
+
+    let first_metrics = persisted_metrics(&first_dir);
+    assert_eq!(first_metrics["terminal_outcome"], "retry");
+    assert_eq!(first_metrics["spec_pass"]["succeeded"], true);
+    assert_eq!(first_metrics["spec_pass"]["outcome"], "handoff");
+    let second_metrics = persisted_metrics(&second_dir);
+    assert_eq!(second_metrics["terminal_outcome"], "retry");
+    assert!(
+        second_metrics.get("spec_pass").is_none(),
+        "the reuse invocation records no specification pass: {second_metrics}"
+    );
+    assert_eq!(second_metrics["tickets_pass"]["succeeded"], true);
+
+    assert!(
+        first_dir.join("trajectories/spec.traj.json").is_file(),
+        "the fresh pass keeps its own specification trajectory"
+    );
+    assert!(
+        !second_dir.join("trajectories/spec.traj.json").exists(),
+        "the reuse invocation runs no specification pass and writes no trajectory"
+    );
+    assert!(second_dir.join("trajectories/tickets.traj.json").is_file());
+}
+
+#[test]
+fn when_reusing_given_spec_artifact_write_fails_then_returns_spec_write_failure_without_tickets() {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    // A directory where the reuse invocation's spec artifact belongs makes the
+    // real filesystem writer fail, without touching the first run's artifact.
+    fs::create_dir_all(second_dir.join("spec.md"))
+        .expect("the blocking spec artifact directory is creatable");
+    repository.commit_baseline();
+
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::Handoff,
+            ])),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the first ask ends in a clean downstream retry: {first:?}"
+    );
+    let spec_requests_after_first = unattended_requests(&transport, common::SPEC_MARKER).len();
+    let tickets_requests_after_first =
+        unattended_requests(&transport, common::TICKETS_MARKER).len();
+    assert_eq!(spec_requests_after_first, 1);
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    match second {
+        Step::WriteFailed { artifact, .. } => assert_eq!(artifact, "spec"),
+        other => panic!("the reuse invocation reports its spec artifact write failure: {other:?}"),
+    }
+
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        spec_requests_after_first,
+        "the failed reuse write is not retried as a specification pass"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::TICKETS_MARKER).len(),
+        tickets_requests_after_first,
+        "no tickets request runs after the spec artifact write fails"
+    );
+    assert!(
+        !second_dir.join("tickets").exists(),
+        "no ticket artifact is written after the spec artifact write fails"
+    );
+    assert!(
+        !second_dir.join("trajectories/spec.traj.json").exists(),
+        "the reuse invocation runs no specification pass and writes no trajectory"
+    );
+
+    let first_metrics = persisted_metrics(&first_dir);
+    assert_eq!(first_metrics["spec_pass"]["succeeded"], true);
+    let second_metrics = persisted_metrics(&second_dir);
+    assert_eq!(second_metrics["terminal_outcome"], "write_failed");
+    assert_eq!(second_metrics["terminal_detail"], "spec");
+    assert!(
+        second_metrics.get("spec_pass").is_none(),
+        "a reuse write failure is neither a specification model failure nor success: {second_metrics}"
+    );
+}
+
+/// A replacement specification the changed-plan asks must hand through the
+/// boundary instead of the first ask's specification.
+fn replacement_specification() -> Specification {
+    let mut specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    specification.feature_name = "Replacement specification".to_string();
+    // The changed-plan cases revise decisions too; the replacement must still
+    // cover every decision's substance to be a valid handoff.
+    specification
+        .implementation_decisions
+        .module_architecture
+        .push_str(" Second decision: a distinct second decision. Revised decision detail.");
+    specification
+}
+
+type PlanMutation = fn(Plan) -> Plan;
+
+fn revised_goal(mut plan: Plan) -> Plan {
+    plan.goal.push_str(" revised");
+    plan
+}
+
+fn revised_decision_title(mut plan: Plan) -> Plan {
+    plan.decisions[0].title.push_str(" revised");
+    plan
+}
+
+fn revised_decision_content(mut plan: Plan) -> Plan {
+    plan.decisions[0]
+        .detail
+        .push_str(" Revised decision detail.");
+    plan
+}
+
+fn reordered_decisions(mut plan: Plan) -> Plan {
+    plan.decisions.push(PlanDecision {
+        title: "Second decision".to_string(),
+        detail: "A distinct second decision.".to_string(),
+    });
+    plan.decisions.swap(0, 1);
+    plan
+}
+
+fn revised_defaults_content(mut plan: Plan) -> Plan {
+    plan.defaults[0].push_str(" Use the canonical rendering.");
+    plan
+}
+
+fn reordered_defaults(mut plan: Plan) -> Plan {
+    plan.defaults
+        .push("A second default, ordered before the first.".to_string());
+    plan.defaults.swap(0, 1);
+    plan
+}
+
+fn revised_constraints_content(mut plan: Plan) -> Plan {
+    plan.constraints[0].push_str(" Do not stage anything.");
+    plan
+}
+
+fn reordered_constraints(mut plan: Plan) -> Plan {
+    plan.constraints
+        .push("A second constraint, ordered before the first.".to_string());
+    plan.constraints.swap(0, 1);
+    plan
+}
+
+fn revised_open_questions_content(mut plan: Plan) -> Plan {
+    plan.open_questions = vec!["First unanswered question.".to_string()];
+    plan
+}
+
+fn reordered_open_questions(mut plan: Plan) -> Plan {
+    plan.open_questions = vec![
+        "First unanswered question.".to_string(),
+        "Second unanswered question.".to_string(),
+    ];
+    plan.open_questions.swap(0, 1);
+    plan
+}
+
+fn empty_goal(mut plan: Plan) -> Plan {
+    plan.goal.clear();
+    plan
+}
+
+fn empty_decisions(mut plan: Plan) -> Plan {
+    plan.decisions.clear();
+    plan
+}
+
+fn empty_defaults(mut plan: Plan) -> Plan {
+    plan.defaults.clear();
+    plan
+}
+
+fn empty_constraints(mut plan: Plan) -> Plan {
+    plan.constraints.clear();
+    plan
+}
+
+/// The concatenated string values of one recorded request body, with their
+/// real newlines: the external payload a test inspects, not its JSON escaping.
+fn request_text(body: &serde_json::Value) -> String {
+    fn collect(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::String(text) => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item, out);
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for item in fields.values() {
+                    collect(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut text = String::new();
+    collect(body, &mut text);
+    text
+}
+
+#[test]
+fn when_retrying_given_each_typed_plan_field_or_list_order_changes_then_generates_fresh_specification()
+ {
+    let cases: &[(&str, PlanMutation, &str)] = &[
+        (
+            "goal-content",
+            revised_goal,
+            "Report one command's output without changing the repository revised",
+        ),
+        (
+            "decision-title",
+            revised_decision_title,
+            "Run the command once revised",
+        ),
+        (
+            "decision-detail",
+            revised_decision_content,
+            "Revised decision detail.",
+        ),
+        (
+            "decision-order",
+            reordered_decisions,
+            "A distinct second decision.",
+        ),
+        (
+            "defaults-content",
+            revised_defaults_content,
+            "Use the canonical rendering.",
+        ),
+        (
+            "defaults-order",
+            reordered_defaults,
+            "A second default, ordered before the first.",
+        ),
+        (
+            "constraints-content",
+            revised_constraints_content,
+            "Do not stage anything.",
+        ),
+        (
+            "constraints-order",
+            reordered_constraints,
+            "A second constraint, ordered before the first.",
+        ),
+        (
+            "open-questions-content",
+            revised_open_questions_content,
+            "First unanswered question.",
+        ),
+        (
+            "open-questions-order",
+            reordered_open_questions,
+            "Second unanswered question.",
+        ),
+        (
+            "goal-empty",
+            empty_goal,
+            "# \n\n## 1. Decisions\n\n1. **Run the command once**",
+        ),
+        (
+            "decisions-empty",
+            empty_decisions,
+            "## 1. Decisions\n\nNone.",
+        ),
+        (
+            "defaults-empty",
+            empty_defaults,
+            "## 2. Defaults Chosen\n\nNone.",
+        ),
+        (
+            "constraints-empty",
+            empty_constraints,
+            "## 3. Constraints\n\nNone.",
+        ),
+    ];
+
+    for (case, mutate, plan_marker) in cases {
+        let repository = common::TempRepo::new();
+        let first_dir = repository.path().join(".ejaj/run-1");
+        let second_dir = repository.path().join(".ejaj/run-2");
+        for dir in [&first_dir, &second_dir] {
+            fs::create_dir_all(dir).expect("the run directory is creatable");
+        }
+        repository.commit_baseline();
+
+        let first_plan = common::harmless_plan_fixture();
+        let revised_plan = mutate(common::harmless_plan_fixture());
+        assert_ne!(
+            revised_plan, first_plan,
+            "case {case}: the mutation must change the typed plan"
+        );
+        let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+            .expect("the harmless spec fixture is valid");
+        let replacement = replacement_specification();
+        assert_ne!(replacement, first_specification);
+
+        let transport = Arc::new(
+            common::ScriptedTransport::new()
+                .with_plan_handoffs(vec![first_plan, revised_plan.clone()])
+                .with_spec_handoffs(vec![
+                    first_specification.to_markdown(),
+                    replacement.to_markdown(),
+                ])
+                .with_tickets_handoff(common::HandoffScript::Handoff)
+                .with_triage(common::TriageScript::Turns(&[
+                    common::HandoffReply::TurnEnd,
+                ])),
+        );
+        let config = common::scripted_pipeline_with_transport(transport.clone());
+        let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+        let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+        assert!(
+            matches!(first, Step::Retry),
+            "case {case}: the first ask ends in a clean retry: {first:?}"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::SPEC_MARKER).len(),
+            1,
+            "case {case}: the first plan gets one fresh specification"
+        );
+
+        let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+        assert!(
+            matches!(second, Step::Retry),
+            "case {case}: the changed plan ends in a clean retry: {second:?}"
+        );
+        let spec_requests = unattended_requests(&transport, common::SPEC_MARKER);
+        assert_eq!(
+            spec_requests.len(),
+            2,
+            "case {case}: the changed plan gets exactly one fresh specification request"
+        );
+        let fresh_request = request_text(&spec_requests[1]);
+        assert!(
+            fresh_request.contains(plan_marker),
+            "case {case}: the fresh pass receives the changed plan: {fresh_request}"
+        );
+        let written_plan =
+            fs::read_to_string(second_dir.join("plan.md")).expect("the changed plan artifact");
+        assert!(
+            written_plan.contains(plan_marker),
+            "case {case}: the changed plan artifact carries the mutation"
+        );
+        assert_eq!(
+            written_plan,
+            revised_plan.to_markdown(),
+            "case {case}: the pipeline validated the changed typed plan"
+        );
+        assert_eq!(
+            persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
+            true,
+            "case {case}: the changed plan runs a fresh successful specification pass"
+        );
+    }
+}
+
+#[test]
+fn when_retrying_given_changed_plan_after_replacement_then_reuses_only_replacement_specification() {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    let third_dir = repository.path().join(".ejaj/run-3");
+    let fourth_dir = repository.path().join(".ejaj/run-4");
+    for dir in [&first_dir, &second_dir, &third_dir, &fourth_dir] {
+        fs::create_dir_all(dir).expect("the run directory is creatable");
+    }
+    repository.commit_baseline();
+
+    let first_plan = common::harmless_plan_fixture();
+    let revised_plan = revised_goal(common::harmless_plan_fixture());
+    assert_ne!(revised_plan, first_plan);
+    let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    let replacement = replacement_specification();
+    assert_ne!(replacement, first_specification);
+
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![
+                first_plan.clone(),
+                revised_plan.clone(),
+                revised_plan.clone(),
+                first_plan.clone(),
+            ])
+            .with_spec_handoffs(vec![
+                first_specification.to_markdown(),
+                replacement.to_markdown(),
+                first_specification.to_markdown(),
+            ])
+            .with_tickets_handoff(common::HandoffScript::Handoff)
+            .with_triage(common::TriageScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+            ])),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the first ask ends in a clean retry: {first:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the first plan gets one fresh specification"
+    );
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the changed plan ends in a clean retry: {second:?}"
+    );
+    let spec_requests = unattended_requests(&transport, common::SPEC_MARKER);
+    assert_eq!(
+        spec_requests.len(),
+        2,
+        "the changed plan gets exactly one fresh specification request"
+    );
+    assert!(
+        request_text(&spec_requests[1])
+            .contains("Report one command's output without changing the repository revised"),
+        "the fresh pass receives the changed plan"
+    );
+
+    let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+    assert_eq!(
+        tickets_requests.len(),
+        2,
+        "the changed plan's tickets handoff follows its fresh specification"
+    );
+    let replaced_tickets_request = tickets_requests[1].to_string();
+    assert!(
+        replaced_tickets_request.contains("# Replacement specification"),
+        "tickets receive the replacement specification: {replaced_tickets_request}"
+    );
+    assert!(
+        !replaced_tickets_request
+            .contains("# Report one command's output without changing the repository"),
+        "tickets never receive the old specification"
+    );
+
+    let (second_text, second_specification) = specification_artifact(&second_dir);
+    assert_eq!(second_specification, replacement);
+    assert_eq!(second_text, replacement.to_markdown());
+    assert!(
+        second_text.contains("# Replacement specification"),
+        "the replaced artifact is the replacement specification: {second_text}"
+    );
+    let written_plan =
+        fs::read_to_string(second_dir.join("plan.md")).expect("the changed plan artifact");
+    assert!(
+        written_plan
+            .contains("Report one command's output without changing the repository revised"),
+        "the run artifact carries the changed plan: {written_plan}"
+    );
+    assert_eq!(written_plan, revised_plan.to_markdown());
+    assert_eq!(
+        persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
+        true,
+        "the changed plan runs a fresh successful specification pass"
+    );
+
+    let third = pipeline.ask(&common::harmless_plan_request(), &third_dir);
+    assert!(
+        matches!(third, Step::Retry),
+        "the exact replacement plan ends in a clean retry: {third:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        2,
+        "the exact replacement plan reuses the replacement without a specification request"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::TICKETS_MARKER).len(),
+        3,
+        "the reuse still runs its own tickets handoff"
+    );
+    let (third_text, third_specification) = specification_artifact(&third_dir);
+    assert_eq!(third_specification, replacement);
+    assert_eq!(third_text, replacement.to_markdown());
+    assert!(
+        third_text.contains("# Replacement specification"),
+        "the reused artifact stays the replacement specification: {third_text}"
+    );
+    assert!(
+        persisted_metrics(&third_dir).get("spec_pass").is_none(),
+        "the reuse records no specification pass"
+    );
+
+    let fourth = pipeline.ask(&common::harmless_plan_request(), &fourth_dir);
+    assert!(
+        matches!(fourth, Step::Retry),
+        "a later original-plan ask ends in a clean retry: {fourth:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        3,
+        "the superseded original plan is not cached beside the replacement"
+    );
+    let (fourth_text, fourth_specification) = specification_artifact(&fourth_dir);
+    assert_eq!(fourth_specification, first_specification);
+    assert_eq!(fourth_text, first_specification.to_markdown());
+}
+
+#[test]
+fn when_retrying_given_unsuccessful_specification_handoff_then_does_not_cache_it() {
+    const ABSENT: &[common::HandoffReply] = &[common::HandoffReply::TurnEnd];
+    const INVALID: &[common::HandoffReply] = &[common::HandoffReply::Malformed];
+    const FAILED: &[common::HandoffReply] = &[common::HandoffReply::ApiError];
+    let cases: &[(&str, &[common::HandoffReply], usize)] = &[
+        // An absent handoff and an invalid handoff are retried once by the
+        // pass, so each ask sends two specification requests. An API refusal
+        // is not retried, so each ask sends one.
+        ("absent", ABSENT, 2),
+        ("invalid", INVALID, 2),
+        ("failed", FAILED, 1),
+    ];
+
+    for (case, replies, requests_per_ask) in cases {
+        let repository = common::TempRepo::new();
+        let first_dir = repository.path().join(".ejaj/run-1");
+        let second_dir = repository.path().join(".ejaj/run-2");
+        for dir in [&first_dir, &second_dir] {
+            fs::create_dir_all(dir).expect("the run directory is creatable");
+        }
+        repository.commit_baseline();
+
+        let transport = Arc::new(
+            common::ScriptedTransport::new()
+                .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+                .with_spec(common::HandoffScript::Turns(replies)),
+        );
+        let config = common::scripted_pipeline_with_transport(transport.clone());
+        let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+        let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+        assert!(
+            matches!(first, Step::Retry),
+            "case {case}: an unsuccessful handoff is a clean retry: {first:?}"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::SPEC_MARKER).len(),
+            *requests_per_ask,
+            "case {case}: the first ask runs only the fresh specification pass"
+        );
+        assert!(
+            !first_dir.join("spec.md").exists(),
+            "case {case}: no unsuccessful handoff writes a specification artifact"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::TICKETS_MARKER).len(),
+            0,
+            "case {case}: tickets never start without a specification"
+        );
+
+        let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+        assert!(
+            matches!(second, Step::Retry),
+            "case {case}: the equal retry also stops before tickets: {second:?}"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::SPEC_MARKER).len(),
+            requests_per_ask * 2,
+            "case {case}: the equal retry sends the specification request again instead of \
+             reusing an unsuccessful handoff"
+        );
+        assert!(
+            !second_dir.join("spec.md").exists(),
+            "case {case}: no cached specification artifact appears on the second run"
+        );
+        assert_eq!(
+            unattended_requests(&transport, common::TICKETS_MARKER).len(),
+            0,
+            "case {case}: tickets still never start without a specification"
+        );
+
+        for dir in [&first_dir, &second_dir] {
+            let metrics = persisted_metrics(dir);
+            assert_eq!(
+                metrics["spec_pass"]["succeeded"], false,
+                "case {case}: the invocation records its own failed specification pass: {metrics}"
+            );
+            assert_ne!(
+                metrics["spec_pass"]["outcome"], "handoff",
+                "case {case}: an unsuccessful handoff can never be recorded as a success"
+            );
+        }
+    }
+}
+
+/// A queue retry that ran only read-only work leaves the working tree clean.
+/// The next ask on the same pipeline hands over an exactly equal plan, so the
+/// specification this pipeline instance already produced stays reusable: the
+/// retry sends no second spec request and still runs tickets on the cached
+/// specification.
+#[test]
+fn when_retrying_given_queue_retry_leaves_no_uncommitted_changes_then_reuses_cached_specification()
+{
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.write(".gitignore", ".ejaj/\n");
+    repository.commit_baseline();
+
+    let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    let replacement = replacement_specification();
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_spec_handoffs(vec![
+                first_specification.to_markdown(),
+                replacement.to_markdown(),
+            ])
+            .with_gate(common::GateScript::Failing),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the failing queue gate returns to plan>>: {first:?}"
+    );
+    assert_eq!(
+        repository.status(),
+        "",
+        "the incomplete queue retry leaves the working tree clean"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the first run performs exactly one specification pass"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::TICKETS_MARKER).len(),
+        1,
+        "the first run reaches the tickets pass"
+    );
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the equal-plan clean retry runs again and stops in the queue: {second:?}"
+    );
+    assert_eq!(
+        repository.status(),
+        "",
+        "the retry also leaves the working tree clean"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the equal plan on a clean retry sends no additional specification request"
+    );
+
+    let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+    assert_eq!(
+        tickets_requests.len(),
+        2,
+        "the clean retry still runs the tickets pass"
+    );
+    let reused_tickets_request = tickets_requests
+        .last()
+        .expect("the clean retry reaches tickets")
+        .to_string();
+    assert!(
+        reused_tickets_request
+            .contains("# Report one command's output without changing the repository"),
+        "the retry's tickets receive the cached specification: {reused_tickets_request}"
+    );
+    assert!(
+        !reused_tickets_request.contains("# Replacement specification"),
+        "the clean retry never asks the spec phase for the replacement: {reused_tickets_request}"
+    );
+
+    let (second_text, second_artifact) = specification_artifact(&second_dir);
+    assert_eq!(
+        second_artifact, first_specification,
+        "the retry writes the cached specification to its own artifact"
+    );
+    assert_eq!(second_text, first_specification.to_markdown());
+
+    let second_metrics = persisted_metrics(&second_dir);
+    assert_eq!(second_metrics["terminal_outcome"], "retry");
+    assert!(
+        second_metrics.get("spec_pass").is_none(),
+        "the reuse invocation records no specification pass: {second_metrics}"
+    );
+    assert_eq!(second_metrics["tickets_pass"]["succeeded"], true);
+}
+
+/// A run that reaches a downstream queue retry leaves its own uncommitted
+/// working-tree changes behind. The next ask on the same pipeline hands over an
+/// exactly equal plan; the dirty retry must not reuse the earlier handoff, so
+/// the fresh specification pass runs again after the repository preflight.
+#[test]
+fn when_retrying_given_dirty_queue_changes_and_equal_plan_then_generates_fresh_specification_after_preflight()
+ {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.write("tracked.txt", "committed baseline\n");
+    repository.commit_baseline();
+
+    let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    let replacement = replacement_specification();
+    let dirty_command = format!(
+        "printf 'uncommitted retry work\\n' > '{}'",
+        repository.path().join("tracked.txt").display()
+    );
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_spec_handoffs(vec![
+                first_specification.to_markdown(),
+                replacement.to_markdown(),
+            ])
+            .with_gate(common::GateScript::Failing)
+            .with_bash_command(dirty_command),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the failing queue gate leaves a dirty retry: {first:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the first run performs exactly one successful specification pass"
+    );
+    assert!(
+        repository.status().contains("tracked.txt"),
+        "the incomplete queue retry leaves the working tree dirty"
+    );
+    let (first_text, first_artifact) = specification_artifact(&first_dir);
+    assert_eq!(first_artifact, first_specification);
+    assert_eq!(first_text, first_specification.to_markdown());
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the repository preflight succeeds and the dirty retry runs: {second:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        2,
+        "the equal plan on a dirty retry gets exactly one fresh specification request"
+    );
+
+    let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+    assert_eq!(
+        tickets_requests.len(),
+        2,
+        "one tickets handoff per run, each after its own specification"
+    );
+    let regenerated_tickets_request = tickets_requests
+        .last()
+        .expect("the dirty retry reaches tickets")
+        .to_string();
+    assert!(
+        regenerated_tickets_request.contains("# Replacement specification"),
+        "the new run's tickets receive the regenerated specification: {regenerated_tickets_request}"
+    );
+    assert!(
+        !regenerated_tickets_request
+            .contains("# Report one command's output without changing the repository"),
+        "the new run's tickets never receive the earlier cached specification"
+    );
+
+    let (second_text, second_artifact) = specification_artifact(&second_dir);
+    assert_eq!(
+        second_artifact, replacement,
+        "the dirty retry writes the regenerated specification to its own canonical artifact"
+    );
+    assert_eq!(second_text, replacement.to_markdown());
+    assert_eq!(
+        persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
+        true,
+        "the dirty retry records its own successful specification pass"
+    );
+}
+
+/// A successful run ends the handoff's lifetime: a later ask on the same
+/// pipeline cannot reuse the completed run's specification, even for the exact
+/// same plan.
+#[test]
+fn when_asking_given_pipeline_completed_with_cached_specification_then_performs_fresh_specification_pass()
+ {
+    let repository = committed_repository();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+
+    let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    let replacement = replacement_specification();
+    let run_work = format!(
+        "printf 'completed run work\\n' > '{}'",
+        repository.path().join("run-work.txt").display()
+    );
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_spec_handoffs(vec![
+                first_specification.to_markdown(),
+                replacement.to_markdown(),
+            ])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::Handoff,
+                common::HandoffReply::TurnEnd,
+            ]))
+            .with_bash_command(run_work),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let completed = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(completed, Step::Complete),
+        "the first run resolves every ticket and completes: {completed:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the completed run performs exactly one specification pass"
+    );
+    let (first_text, first_artifact) = specification_artifact(&first_dir);
+    assert_eq!(first_artifact, first_specification);
+    assert_eq!(first_text, first_specification.to_markdown());
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the later run reaches its own tickets retry: {second:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        2,
+        "the later equal plan performs a fresh specification pass instead of reusing the completed handoff"
+    );
+
+    let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+    assert_eq!(tickets_requests.len(), 3);
+    let later_tickets_request = tickets_requests
+        .last()
+        .expect("the later run reaches its tickets handoff")
+        .to_string();
+    assert!(
+        later_tickets_request.contains("# Replacement specification"),
+        "the later run's tickets receive the fresh specification: {later_tickets_request}"
+    );
+    assert!(
+        !later_tickets_request
+            .contains("# Report one command's output without changing the repository"),
+        "the later run's tickets never receive the completed run's specification"
+    );
+
+    let (second_text, second_artifact) = specification_artifact(&second_dir);
+    assert_eq!(second_artifact, replacement);
+    assert_eq!(second_text, replacement.to_markdown());
+    assert_eq!(
+        persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
+        true,
+        "the later run records its own fresh specification pass"
+    );
+}
+
+/// A specification retained on one pipeline instance is private to it: a newly
+/// constructed pipeline handling the exact same plan cannot reuse the other
+/// instance's handoff, so it performs its own fresh specification pass.
+#[test]
+fn when_asking_given_new_pipeline_instance_after_another_instance_retains_specification_then_runs_fresh_specification()
+ {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.commit_baseline();
+
+    let first_specification = Specification::from_markdown(common::harmless_spec_markdown())
+        .expect("the harmless spec fixture is valid");
+    let replacement = replacement_specification();
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_spec_handoffs(vec![
+                first_specification.to_markdown(),
+                replacement.to_markdown(),
+            ])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::Handoff,
+            ]))
+            .with_triage(common::TriageScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+            ])),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+
+    let mut first_pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let retained = first_pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(retained, Step::Retry),
+        "the tickets stop leaves the first instance with a retained specification: {retained:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the first instance performs one fresh specification pass"
+    );
+    let (first_text, first_artifact) = specification_artifact(&first_dir);
+    assert_eq!(first_artifact, first_specification);
+    assert_eq!(first_text, first_specification.to_markdown());
+
+    let mut second_pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let second = second_pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Retry),
+        "the new instance reaches its own tickets retry: {second:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        2,
+        "the new instance runs a fresh specification pass for the equal plan"
+    );
+
+    let tickets_requests = unattended_requests(&transport, common::TICKETS_MARKER);
+    assert_eq!(
+        tickets_requests.len(),
+        3,
+        "one tickets handoff per attempt and one for the new instance"
+    );
+    let new_instance_tickets_request = tickets_requests
+        .last()
+        .expect("the new instance reaches its tickets handoff")
+        .to_string();
+    assert!(
+        new_instance_tickets_request.contains("# Replacement specification"),
+        "the new instance's tickets receive its own fresh specification: {new_instance_tickets_request}"
+    );
+    assert!(
+        !new_instance_tickets_request
+            .contains("# Report one command's output without changing the repository"),
+        "the new instance's tickets never receive the other instance's specification"
+    );
+
+    let (second_text, second_artifact) = specification_artifact(&second_dir);
+    assert_eq!(second_artifact, replacement);
+    assert_eq!(second_text, replacement.to_markdown());
+    assert_eq!(
+        persisted_metrics(&second_dir)["spec_pass"]["succeeded"],
+        true,
+        "the new instance records its own fresh specification pass"
+    );
+}
+
+/// A retained specification never bypasses the repository preflight: when the
+/// status read fails after a cached handoff exists, the ask returns the staged
+/// Git failure before any plan or specification request and before any artifact
+/// write.
+#[test]
+fn when_asking_given_repository_preflight_cannot_read_then_stops_before_plan_spec_or_artifacts() {
+    let repository = common::TempRepo::new();
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.commit_baseline();
+
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::Handoff,
+            ]))
+            .with_triage(common::TriageScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+            ])),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the tickets stop leaves a clean retry with a retained handoff: {first:?}"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        1,
+        "the first run performs exactly one successful specification pass"
+    );
+    assert!(
+        first_dir.join("spec.md").is_file(),
+        "the fresh specification artifact establishes the cached handoff"
+    );
+
+    let plan_requests_before = unattended_requests(&transport, common::PLAN_MARKER).len();
+    let spec_requests_before = unattended_requests(&transport, common::SPEC_MARKER).len();
+    let tickets_requests_before = unattended_requests(&transport, common::TICKETS_MARKER).len();
+    let all_requests_before = transport.requests.lock().unwrap().len();
+
+    // Remove the repository metadata: the real Git status read now fails, so
+    // the preflight cannot prove the root usable.
+    fs::remove_dir_all(repository.path().join(".git"))
+        .expect("the repository metadata is removable");
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    match &second {
+        Step::GitFailed { stage, reason } => {
+            assert_eq!(*stage, "preflight", "the failure belongs to the preflight");
+            assert!(
+                !reason.trim().is_empty(),
+                "the preflight failure keeps a readable diagnostic"
+            );
+        }
+        other => panic!("the failed preflight returns the existing Git failure: {other:?}"),
+    }
+
+    assert_eq!(
+        unattended_requests(&transport, common::PLAN_MARKER).len(),
+        plan_requests_before,
+        "the failed preflight sends no plan request"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::SPEC_MARKER).len(),
+        spec_requests_before,
+        "the cached handoff never makes a specification request skip the preflight"
+    );
+    assert_eq!(
+        unattended_requests(&transport, common::TICKETS_MARKER).len(),
+        tickets_requests_before,
+        "no tickets request follows the failed preflight"
+    );
+    assert_eq!(
+        transport.requests.lock().unwrap().len(),
+        all_requests_before,
+        "the failed preflight sends no agent request at all"
+    );
+    assert!(
+        fs::read_dir(&second_dir)
+            .expect("the second run directory is readable")
+            .next()
+            .is_none(),
+        "the failed preflight writes no artifact"
+    );
+}
+
+// -- Clarification orchestration after a needs-info stop -------------------
+
+/// How many recorded requests are clarification turns, by their terminal
+/// user message starting with the kickoff marker.
+fn clarification_request_count(transport: &common::ScriptedTransport) -> usize {
+    transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|body| {
+            request_user_messages(body)
+                .last()
+                .is_some_and(|user| user.starts_with("[TRIAGE CLARIFICATION]"))
+        })
+        .count()
+}
+
+/// One scripted run whose pipeline stays alive for a resumed prompt line.
+fn clarification_run(
+    transport: common::ScriptedTransport,
+) -> (Step, PathBuf, Arc<common::ScriptedTransport>, Pipeline) {
+    let transport = Arc::new(transport);
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let dir = scratch_dir();
+    fs::create_dir_all(&dir).expect("the scratch directory is creatable");
+    let repository = common::TempRepo::at(dir.join("repo"));
+    repository.commit_baseline();
+    let artifacts = dir.join("artifacts");
+    fs::create_dir_all(&artifacts).expect("the artifact directory is creatable");
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &artifacts);
+    repository.keep();
+    (step, artifacts, transport, pipeline)
+}
+
+/// The messages of the first request of the resumed prompt line (index 5:
+/// plan, spec, tickets, triage, clarification, then the resumed plan).
+fn resumed_messages(transport: &common::ScriptedTransport) -> Vec<serde_json::Value> {
+    let requests = transport.requests.lock().unwrap().clone();
+    assert!(
+        requests.len() >= 6,
+        "the resumed prompt line must make a plan request"
+    );
+    sent_messages(&requests[5]).clone()
+}
+
+/// Core entry point: an initial needs-info stop runs no ticket, shows only
+/// the concise blocked rendering, and asks the Plan agent exactly one
+/// clarifying question before returning to the REPL.
+#[test]
+fn when_triaging_given_initial_needs_info_then_returns_to_plan_with_clarifying_question_and_concise_blockers()
+ {
+    let (step, dir, transport) = triage_run_with_clarification(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::AsksQuestion),
+    );
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    // The on-disk artifact still records the complete report.
+    let report = triage_artifact(&dir);
+    assert!(report.contains("- **State:** needs-info"), "{report}");
+    assert!(report.contains("- **Category:**"), "{report}");
+    assert!(report.contains("needs a human decision"), "{report}");
+    assert_no_queue(&dir, &transport);
+    assert_eq!(
+        transport.urls_called.lock().unwrap().len(),
+        5,
+        "plan, spec, tickets, triage and exactly one clarification turn"
+    );
+    assert_eq!(clarification_request_count(&transport), 1);
+    let requests = transport.requests.lock().unwrap().clone();
+    let terminal = request_user_messages(&requests[4])
+        .last()
+        .cloned()
+        .expect("the clarification request carries the kickoff");
+    assert!(terminal.starts_with("[TRIAGE CLARIFICATION]"), "{terminal}");
+    assert!(terminal.contains("needs-info"), "{terminal}");
+    assert!(terminal.contains("needs a human decision"), "{terminal}");
+    assert!(
+        !terminal.contains(common::BRIEF_MARKER),
+        "authorizing briefs stay out of the kickoff: {terminal}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Run a caller-built transport over a fresh one-ticket scratch directory.
+fn triage_run_with_clarification(
+    transport: common::ScriptedTransport,
+) -> (Step, PathBuf, Arc<common::ScriptedTransport>) {
+    let transport = Arc::new(transport);
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let dir = scratch_dir();
+    let repository = common::TempRepo::at(dir.clone());
+    repository.commit_baseline();
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &dir);
+    repository.keep();
+    (step, dir, transport)
+}
+
+/// Core entry point: a needs-info follow-up audit after a repair asks the
+/// Plan agent exactly once and still runs no ticket from the repaired set.
+#[test]
+fn when_triaging_given_followup_needs_info_after_repair_then_asks_plan_agent_once() {
+    let repaired = common::repaired_ticket_set();
+    let transport = common::ScriptedTransport::new()
+        .with_triage(common::TriageScript::OneBlocked(TriageState::ReadyForHuman))
+        .with_repair(common::RepairScript::Handoff)
+        .with_repaired_tickets(repaired)
+        .with_followup_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+        .with_clarification(common::ClarificationScript::AsksQuestion);
+    let (step, dir, transport) = triage_run_with_clarification(transport);
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    assert_eq!(repair_request_indices(&transport).len(), 1);
+    assert_eq!(triage_request_indices(&transport).len(), 2);
+    assert_eq!(clarification_request_count(&transport), 1);
+    assert_eq!(transport.urls_called.lock().unwrap().len(), 7);
+    let report = triage_artifact(&dir);
+    assert!(
+        report.contains("1-repaired-verify-command-output"),
+        "{report}"
+    );
+    assert!(report.contains("- **State:** needs-info"), "{report}");
+    assert_no_queue(&dir, &transport);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression: a blocked report with no needs-info classification keeps the
+/// full dump, the straight retry and sends no Plan clarification request,
+/// even when a clarification script is configured.
+#[test]
+fn when_triaging_given_no_needs_info_then_keeps_full_report_and_immediate_retry() {
+    let (step, dir, transport) = triage_run_with_clarification(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::Wontfix))
+            .with_clarification(common::ClarificationScript::AsksQuestion),
+    );
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    assert_no_queue(&dir, &transport);
+    assert_eq!(
+        transport.urls_called.lock().unwrap().len(),
+        4,
+        "plan, spec, tickets and triage only: no clarification turn"
+    );
+    assert_eq!(clarification_request_count(&transport), 0);
+    let report = triage_artifact(&dir);
+    assert!(report.contains("- **State:** wontfix"), "{report}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Edge case: with no clarification script configured (and likewise when the
+/// scripted turn ends without a question) the needs-info stop falls back to
+/// the re-seeded two-message handover on the next prompt line.
+#[test]
+fn when_clarification_given_no_script_configured_then_falls_back_to_reseeded_handover() {
+    for transport in [
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo)),
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::TurnEndWithoutQuestion),
+    ] {
+        let (step, dir, transport, mut pipeline) = clarification_run(transport);
+        assert!(matches!(step, Step::Retry), "{step:?}");
+        assert_eq!(clarification_request_count(&transport), 1);
+        assert_no_queue(&dir, &transport);
+        let _ = pipeline.ask("please retry", &dir);
+        let messages = resumed_messages(&transport);
+        assert_eq!(
+            messages.len(),
+            3,
+            "system, handover and the new line: {messages:?}"
+        );
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "assistant");
+        let handover = messages[1]["content"].as_str().expect("the handover text");
+        assert!(handover.contains("[DOWNSTREAM RETRY]"), "{handover}");
+        assert!(handover.contains("phase: triage"), "{handover}");
+        assert!(handover.contains("needs a human decision"), "{handover}");
+        assert!(
+            !handover.contains("[TRIAGE CLARIFICATION]"),
+            "the re-seeded handover carries no kickoff: {handover}"
+        );
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"], "please retry");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Malformed/invalid boundary: a provider error during the clarification
+/// turn falls back to the same re-seeded handover and returns Retry.
+#[test]
+fn when_clarification_given_provider_error_then_reseeds_handover_and_retries() {
+    let (step, dir, transport, mut pipeline) = clarification_run(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::ProviderError),
+    );
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    assert_eq!(clarification_request_count(&transport), 1);
+    assert_no_queue(&dir, &transport);
+    let _ = pipeline.ask("please retry", &dir);
+    let messages = resumed_messages(&transport);
+    assert_eq!(
+        messages.len(),
+        3,
+        "system, handover and the new line: {messages:?}"
+    );
+    assert_eq!(messages[1]["role"], "assistant");
+    let handover = messages[1]["content"].as_str().expect("the handover text");
+    assert!(handover.contains("phase: triage"), "{handover}");
+    assert_eq!(messages[2]["content"], "please retry");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Maximum-limit boundary: a draft ticket field longer than the 600-byte
+/// retry cap reaches the clarification request in full, with no omission
+/// marker and no truncation.
+#[test]
+fn when_clarification_given_over_600_byte_field_then_kickoff_request_carries_full_text() {
+    let long_field = format!(
+        "{}TAIL-MARKER-600",
+        "field detail that must stay untruncated. ".repeat(20)
+    );
+    assert!(long_field.len() > 600);
+    let mut tickets = harmless_ticket_set();
+    tickets.tickets[0].objective = long_field.clone();
+    let (step, dir, transport) = triage_run_with_clarification(
+        common::ScriptedTransport::new()
+            .with_tickets(tickets)
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::AsksQuestion),
+    );
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    assert_eq!(clarification_request_count(&transport), 1);
+    let requests = transport.requests.lock().unwrap().clone();
+    let terminal = request_user_messages(&requests[4])
+        .last()
+        .cloned()
+        .expect("the clarification request carries the kickoff");
+    assert!(terminal.contains(&long_field), "the full field survives");
+    assert!(terminal.contains("TAIL-MARKER-600"), "{terminal}");
+    assert!(!terminal.contains("...[omitted]..."), "{terminal}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Contract: an Asked clarification retains the kickoff and the question in
+/// the transcript, and the next prompt line resumes normally instead of
+/// re-running the clarification.
+#[test]
+fn when_clarification_asked_given_question_then_transcript_retained_without_rerun() {
+    let (step, dir, transport, mut pipeline) = clarification_run(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::AsksQuestion),
+    );
+    assert!(matches!(step, Step::Retry), "{step:?}");
+    assert_eq!(clarification_request_count(&transport), 1);
+    let _ = pipeline.ask("A", &dir);
+    let messages = resumed_messages(&transport);
+    let texts: Vec<String> = messages
+        .iter()
+        .filter_map(|m| m["content"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("[TRIAGE CLARIFICATION]")),
+        "the kickoff stays in the transcript: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("### Q1")),
+        "the clarifying question stays in the transcript: {texts:?}"
+    );
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str());
+    assert_eq!(
+        last_user,
+        Some("A"),
+        "the next prompt line resumes the plan turn: {messages:?}"
+    );
+    let requests = transport.requests.lock().unwrap().clone();
+    assert_eq!(
+        request_user_messages(&requests[5])
+            .last()
+            .map(|u| u.starts_with("[TRIAGE CLARIFICATION]")),
+        Some(false),
+        "the resumed plan request is not a clarification re-run"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

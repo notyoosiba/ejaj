@@ -76,7 +76,12 @@ pub(crate) fn audit_in(
     invocation: InvocationContext<'_>,
 ) -> Outcome {
     let mut messages = vec![
-        Message::system(format!("{}{}", prompts::TRIAGE_SYSTEM_PROMPT, scope)),
+        Message::system(format!(
+            "{}{}{}",
+            prompts::TRIAGE_SYSTEM_PROMPT,
+            scope,
+            prompts::decision_guidance(Phase::Triage, config.has_jeff())
+        )),
         Message::user(format!(
             "{}{}",
             prompts::TRIAGE_KICKOFF_PROMPT,
@@ -136,6 +141,7 @@ fn kickoff(specification: &Specification, tickets: &TicketSet) -> String {
 mod tests {
     use super::*;
     use crate::api::{CallError, Outgoing, RawResponse, Transport};
+    use crate::loops::test_support::JEFF_GUIDANCE;
     use crate::specification::{
         DeferredItems, ImplementationDecisions, TestingDecisions, UserStory,
     };
@@ -740,5 +746,70 @@ mod tests {
         assert_eq!(agent.provider_role(Phase::Code), "mid");
         assert_eq!(agent.provider(Phase::Summary).name(), "anthropic-messages");
         assert_eq!(agent.provider_role(Phase::Summary), "smoll");
+    }
+
+    /// The first system message the triage pass sends is the unchanged triage
+    /// prompt, then the scope, then the triage phase's guidance, in that order.
+    #[test]
+    fn when_session_started_given_jeff_configured_then_first_message_is_prompt_scope_and_guidance_in_order()
+     {
+        let script = Script::new(vec![reply(None, &[])]);
+        let config = config(script.clone()).with_jeff(
+            "http://jeff.test/v1/chat/completions",
+            "jeff-model",
+            Some("jeff-key".to_string()),
+        );
+        let scope = "# the approved triage scope";
+
+        assert!(matches!(
+            audit(&config, scope, &specification(), &two_ticket_draft()),
+            Outcome::TurnEnd
+        ));
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 1, "the triage pass sent one request");
+        let first = requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("the first request carries a system message");
+        assert_eq!(
+            first,
+            format!(
+                "{}{}{}",
+                prompts::TRIAGE_SYSTEM_PROMPT,
+                scope,
+                JEFF_GUIDANCE
+            ),
+            "the triage system prompt, scope and triage guidance keep their order"
+        );
+    }
+
+    /// Empty/zero/nil boundary: without Jeff configured the appended guidance is
+    /// empty, so the first system message is exactly the prompt followed by the
+    /// scope, byte for byte.
+    #[test]
+    fn when_session_started_given_jeff_not_configured_then_first_message_is_byte_identical_to_before()
+     {
+        let script = Script::new(vec![reply(None, &[])]);
+        let config = config(script.clone());
+        let scope = "# the approved triage scope";
+
+        assert!(matches!(
+            audit(&config, scope, &specification(), &two_ticket_draft()),
+            Outcome::TurnEnd
+        ));
+
+        let requests = script.requests();
+        let first = requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("the first request carries a system message");
+        assert_eq!(
+            first,
+            format!("{}{}", prompts::TRIAGE_SYSTEM_PROMPT, scope),
+            "no guidance is appended while Jeff is not configured"
+        );
+        assert!(
+            !first.contains("tools.decide"),
+            "the disabled first message carries no decision guidance"
+        );
     }
 }

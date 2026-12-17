@@ -25,6 +25,8 @@ const GIGA_URL: &str = "http://giga.test/v1/responses";
 const GIGA_MODEL: &str = "giga-model";
 const MID_HTTPS: &str = "https://mid.test/v1/chat/completions";
 const GIGA_HTTPS: &str = "https://giga.test/v1/responses";
+const JEFF_HTTPS: &str = "https://jeff.test/v1/decisions";
+const JEFF_MODEL: &str = "jeff-model";
 const SMOLL_URL: &str = "https://smoll.test/v1/messages";
 const SMOLL_MODEL: &str = "smoll-model";
 const SMOLL_DEFAULT_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -134,6 +136,14 @@ fn start_in(scratch: &Scratch, envs: &[(&str, &str)], args: &[&str]) -> Run {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+/// Give one scratch directory a .env whose duplicate key would be reported if
+/// the process loaded it, so a diagnostic failure can prove validation ran
+/// first.
+fn duplicate_dotenv_key(scratch: &Scratch) {
+    fs::write(scratch.path().join(".env"), "PROBE=first\nPROBE=second\n")
+        .expect("the probe .env is written");
 }
 
 /// Assert the one-line fatal contract for an unsuccessful startup.
@@ -887,7 +897,7 @@ fn when_unknown_arguments_are_supplied_given_metrics_cli_then_prints_one_usage_e
         let run = start_with_args(&[], args);
         let error = assert_one_error(&run);
         assert_eq!(
-            error, "[ERROR] Usage: ejaj [--metrics [ejaj-dir]]",
+            error, "[ERROR] Usage: ejaj [--metrics [ejaj-dir]] [--diagnose [path]]",
             "wrong usage diagnostic for {args:?}"
         );
         assert!(
@@ -901,6 +911,122 @@ fn when_unknown_arguments_are_supplied_given_metrics_cli_then_prints_one_usage_e
             run.stdout
         );
     }
+}
+
+/// Core entry-point behavior: an explicit diagnostic target that does not
+/// exist fails with one [ERROR] line naming the path exactly as supplied,
+/// before any dotenv load or provider configuration can run.
+#[test]
+fn when_running_diagnose_given_missing_explicit_path_then_exits_one_error_before_configuration() {
+    let scratch = Scratch::new();
+    duplicate_dotenv_key(&scratch);
+
+    let run = start_in(&scratch, &[], &["--diagnose", "missing-corpus"]);
+    let error = assert_one_error(&run);
+
+    assert!(
+        error.starts_with("[ERROR] Could not diagnose the target at missing-corpus: "),
+        "the diagnostic must name the supplied target: {error}"
+    );
+    assert_eq!(
+        run.stdout, "",
+        "a failed diagnostic target must print no configuration description"
+    );
+    assert_eq!(
+        run.stderr.lines().count(),
+        1,
+        "validation must run before the .env load: {}",
+        run.stderr
+    );
+}
+
+/// Edge-case table: a regular file is not a diagnostic directory, so it fails
+/// with the same single-line shape and status 1, again before configuration.
+#[test]
+fn when_running_diagnose_given_regular_file_explicit_path_then_exits_one_error_before_configuration()
+ {
+    let scratch = Scratch::new();
+    duplicate_dotenv_key(&scratch);
+    fs::write(scratch.path().join("target.md"), "not a directory")
+        .expect("the regular file is written");
+
+    let run = start_in(&scratch, &[], &["--diagnose", "target.md"]);
+    let error = assert_one_error(&run);
+
+    assert!(
+        error.starts_with("[ERROR] Could not diagnose the target at target.md: "),
+        "the diagnostic must name the supplied regular file: {error}"
+    );
+    assert_eq!(
+        run.stdout, "",
+        "a failed diagnostic target must print no configuration description"
+    );
+    assert_eq!(
+        run.stderr.lines().count(),
+        1,
+        "validation must run before the .env load: {}",
+        run.stderr
+    );
+}
+
+/// Core entry-point behavior: a relative explicit target is resolved against
+/// the process working directory and an absolute one is used as supplied, so
+/// both pass target validation and reach provider configuration afterwards.
+#[test]
+fn when_running_diagnose_given_relative_or_absolute_directory_then_reaches_configuration() {
+    let scratch = Scratch::new();
+    fs::create_dir(scratch.path().join("corpus")).expect("the corpus directory is created");
+
+    let relative = start_in(&scratch, &[], &["--diagnose", "corpus"]);
+    let error = assert_one_error(&relative);
+    assert!(
+        error.contains("LLM_SMOLL_MODEL") || error.contains("LLM_SMOLL_API_KEY"),
+        "a relative directory under the working directory must pass validation and reach configuration: {error}"
+    );
+    assert!(
+        !error.contains("Could not diagnose the target"),
+        "a relative directory under the working directory must pass target validation: {error}"
+    );
+
+    let absolute_path = scratch.path().join("corpus");
+    let absolute_text = absolute_path
+        .to_str()
+        .expect("the scratch path is valid UTF-8");
+    let absolute = start_in(&scratch, &[], &["--diagnose", absolute_text]);
+    let error = assert_one_error(&absolute);
+    assert!(
+        error.contains("LLM_SMOLL_MODEL") || error.contains("LLM_SMOLL_API_KEY"),
+        "an absolute directory must pass validation and reach configuration: {error}"
+    );
+    assert!(
+        !error.contains("Could not diagnose the target"),
+        "an absolute directory must pass target validation: {error}"
+    );
+}
+
+/// Core entry-point behavior: with otherwise valid provider configuration, a
+/// root that is not a Git repository passes configuration and root entry, then
+/// fails at session opening with exactly one Git preflight [ERROR] line and
+/// status 1.
+#[test]
+fn when_running_diagnose_given_non_repository_root_then_exits_one_git_preflight_error() {
+    let scratch = Scratch::new();
+    let run = start_in(
+        &scratch,
+        &with_smoll(&[("AGENT_MODE", "mid")]),
+        &["--diagnose"],
+    );
+    let error = assert_one_error(&run);
+
+    assert!(
+        error.starts_with("[ERROR] Cannot start the diagnose session: Git preflight failed: "),
+        "the one fatal line must be the Git preflight failure: {error}"
+    );
+    assert!(
+        run.stdout.contains("[INFO] mode mid:"),
+        "configuration must be reported before the session opens\nstdout:\n{}",
+        run.stdout
+    );
 }
 
 /// Contract: a corpus scan failure is one [ERROR] diagnostic on stderr and a
@@ -948,4 +1074,103 @@ fn when_no_arguments_are_supplied_given_missing_provider_credentials_then_preser
         "no-argument startup must not print a metrics report\nstdout:\n{}",
         run.stdout
     );
+}
+// -- Optional Jeff startup validation
+
+/// The mode's own mid and giga coordinates, so every Jeff case exercises Jeff's
+/// startup rule rather than a mode requirement.
+fn mode_provider_environment(mode: &'static str) -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("AGENT_MODE", mode),
+        ("LLM_MID_URL", MID_URL),
+        ("LLM_MID_MODEL", MID_MODEL),
+        ("LLM_GIGA_URL", GIGA_URL),
+        ("LLM_GIGA_MODEL", GIGA_MODEL),
+    ]
+}
+
+/// The same coordinates plus one complete remote Jeff block with no key.
+fn remote_jeff_environment(mode: &'static str) -> Vec<(&'static str, &'static str)> {
+    let mut envs = mode_provider_environment(mode);
+    envs.push(("LLM_JEFF_URL", JEFF_HTTPS));
+    envs.push(("LLM_JEFF_MODEL", JEFF_MODEL));
+    envs
+}
+
+/// The startup description each mode prints for
+/// [`mode_provider_environment`].
+fn mode_description(mode: &'static str) -> String {
+    match mode {
+        "giga" => giga_description(),
+        "hybrid" => hybrid_description(),
+        _ => mid_description(),
+    }
+}
+
+/// Core entry-point behavior, unauthorized/forbidden boundary: in every mode a
+/// remote Jeff endpoint with no key and auth still enabled is fatal -- one
+/// [ERROR] line naming the jeff role and the Jeff endpoint, Jeff's own hint,
+/// and exit status 1 -- regardless of the mode-selected providers present.
+#[test]
+fn when_starting_given_remote_jeff_without_key_or_auth_disable_then_prints_single_fatal_error_and_exits_1()
+ {
+    for mode in ["mid", "giga", "hybrid"] {
+        let run = start_with_smoll(&remote_jeff_environment(mode));
+        let error = assert_one_error(&run);
+
+        assert_eq!(
+            error,
+            format!("[ERROR] No API key configured for the remote jeff endpoint {JEFF_HTTPS}.")
+                .as_str(),
+            "{mode} startup must name the jeff role and the Jeff endpoint"
+        );
+        assert!(
+            run.stderr.contains(
+                "Set LLM_JEFF_API_KEY, or set LLM_JEFF_AUTH=none for a keyless endpoint."
+            ),
+            "{mode} startup must print the Jeff hint\nstderr:\n{}",
+            run.stderr
+        );
+        assert!(
+            !run.stderr.contains("LLM_MID_API_KEY") && !run.stderr.contains("LLM_GIGA_API_KEY"),
+            "a Jeff error must print only Jeff's own variables\nstderr:\n{}",
+            run.stderr
+        );
+    }
+}
+/// Core entry-point behavior: the same remote Jeff endpoint starts in every
+/// mode when auth is explicitly disabled with no key, and when a non-blank key
+/// is supplied -- and the usual startup description is still printed.
+#[test]
+fn when_starting_given_remote_jeff_with_auth_none_or_with_key_then_startup_validation_accepts() {
+    for mode in ["mid", "giga", "hybrid"] {
+        let mut keyless = remote_jeff_environment(mode);
+        keyless.push(("LLM_JEFF_AUTH", "none"));
+        let disabled = start_with_smoll(&keyless);
+        disabled.assert_success();
+        disabled.assert_reports(&mode_description(mode));
+
+        let mut keyed = remote_jeff_environment(mode);
+        keyed.push(("LLM_JEFF_API_KEY", "sk-jeff"));
+        let authenticated = start_with_smoll(&keyed);
+        authenticated.assert_success();
+        authenticated.assert_reports(&mode_description(mode));
+    }
+}
+
+/// Regression: with no Jeff coordinates at all, startup keeps the pre-change
+/// outcome in every mode -- success, and the same routing description -- so the
+/// added Jeff rule never changes an existing configuration.
+#[test]
+fn when_starting_given_jeff_absent_then_startup_matches_pre_change_outcome() {
+    for mode in ["mid", "giga", "hybrid"] {
+        let run = start_with_smoll(&mode_provider_environment(mode));
+        assert!(
+            run.error_lines().is_empty(),
+            "{mode} startup without Jeff must print no [ERROR] line\nstderr:\n{}",
+            run.stderr
+        );
+        run.assert_success();
+        run.assert_reports(&mode_description(mode));
+    }
 }

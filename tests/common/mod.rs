@@ -308,6 +308,37 @@ fn harmless_ticket_set() -> TicketSet {
     parse_ticket_set(harmless_tickets_json())
 }
 
+/// The three-ticket dependency-chain fixture as a typed set.
+pub fn multi_ticket_set() -> TicketSet {
+    parse_ticket_set(multi_tickets_json())
+}
+
+/// The one-ticket replacement set a scripted repair hands over: the harmless
+/// ticket with a new id and title, so a repaired run can prove that only the
+/// replacement set reaches the follow-up audit and the queue.
+pub fn repaired_ticket_set() -> TicketSet {
+    let mut set = harmless_ticket_set();
+    let ticket = &mut set.tickets[0];
+    ticket.id = "1-repaired-verify-command-output".to_string();
+    ticket.title = "Verify the repaired command output".to_string();
+    set
+}
+
+/// The replacement set for the three-ticket fixture: the first ticket is kept,
+/// the second is renamed with its outgoing edge dropped, and the third is
+/// removed entirely. The complete replacement therefore proves both a renamed
+/// id and a removed id leave no stale Markdown artifact.
+pub fn repaired_multi_ticket_set() -> TicketSet {
+    let mut set = multi_ticket_set();
+    set.tickets.truncate(2);
+    set.tickets[0].blocks = vec!["2-repaired-verify-command-failure".to_string()];
+    let renamed = &mut set.tickets[1];
+    renamed.id = "2-repaired-verify-command-failure".to_string();
+    renamed.title = "Verify the repaired command failure boundary".to_string();
+    renamed.blocks.clear();
+    set
+}
+
 /// The canonical change summary the scripted summary pass answers with: one
 /// header line, one blank line and one body line, already in the canonical form
 /// the artifact must hold -- so the artifact bytes a test reads back are exactly
@@ -394,6 +425,25 @@ pub enum CodeScript {
     TransientOncePerRound,
 }
 
+/// How a clarification turn answers the needs-info triage stop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClarificationScript {
+    /// The plan agent asks its clarifying question and waits: the Asked outcome.
+    AsksQuestion,
+    /// The plan agent ends its turn without asking (commentary or empty):
+    /// the Unanswered outcome.
+    TurnEndWithoutQuestion,
+    /// The provider refuses the clarification request with an HTTP 400:
+    /// the Failed outcome.
+    ProviderError,
+}
+
+/// The clarifying question the AsksQuestion script asks.
+const CLARIFICATION_QUESTION: &str = "### Q1 - Which resolution should the plan use?\n\nA) Ask the user to decide now\nB) Defer the decision\n\n**Recommendation:** A — decide now, because the blocked ticket cannot run without it. Would you like to proceed with A?";
+/// The commentary the TurnEndWithoutQuestion script answers with.
+const CLARIFICATION_COMMENTARY: &str =
+    "I am reviewing the blocked tickets and will summarize shortly.";
+
 /// The marker every scripted `ready-for-agent` classification's Agent Brief
 /// carries. It is unique to the brief, so a test can prove the matching
 /// ticket's forwarded audit block reaches the code kickoff while a generated
@@ -404,6 +454,13 @@ pub const BRIEF_MARKER: &str = "TRIAGE-ONLY-BRIEF";
 /// out of the request body to answer the one triage pass on the triage phase's
 /// own terms, whatever the queue did before or after it.
 pub const TRIAGE_MARKER: &str = "The tickets agent has handed over the draft ticket set";
+
+/// A phrase only the tickets repair kickoff carries. The scripted transport
+/// reads it out of the request body to answer the one repair pass on the
+/// tickets phase's own terms, so it is never mistaken for the initial ticket
+/// pass or for either triage audit.
+pub const REPAIR_MARKER: &str =
+    "Triage audited your previous ticket set against the unchanged specification";
 
 /// A phrase only the code-agent kickoff carries. A test reads it out of the
 /// decoded user message to tell the queue's code turns from every other pass.
@@ -460,6 +517,28 @@ fn handoff_reply_at(turns: &[HandoffReply], turn: usize) -> HandoffReply {
             .last()
             .expect("a scripted handoff has at least one reply")
     })
+}
+
+/// Render the next item of a scripted sequence, keeping the last item for every
+/// later request. Rendering in place means an owned type such as `Plan` needs no
+/// `Clone` in the harness itself.
+fn scripted_sequence_text<T>(
+    sequence: &Mutex<VecDeque<T>>,
+    render: impl Fn(&T) -> String,
+) -> String {
+    let mut sequence = sequence.lock().unwrap();
+    if sequence.len() > 1 {
+        let next = sequence
+            .pop_front()
+            .expect("a scripted sequence has a next item");
+        render(&next)
+    } else {
+        render(
+            sequence
+                .front()
+                .expect("a scripted sequence has at least one item"),
+        )
+    }
 }
 
 /// One tool-free assistant turn.
@@ -542,7 +621,7 @@ fn scripted_stop_response(
 
 /// How the scripted transport answers the one triage pass between the ticket
 /// writes and the queue.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TriageScript {
     /// Every draft ticket is classified `ready-for-agent`, so the queue runs.
     AllReady,
@@ -577,6 +656,22 @@ pub enum TriageScript {
     /// Every triage turn hands over a report the boundary rejects, so the pass
     /// can only end on its step limit.
     AlwaysRejected,
+}
+
+/// How the scripted transport answers the one tickets repair pass an eligible
+/// initial report can start.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RepairScript {
+    /// Hand over the configured repaired set, so the run can replace the
+    /// Markdown artifacts and audit the replacement.
+    Handoff,
+    /// End the turn without calling finish_tickets.
+    TurnEnd,
+    /// Refuse the request with an HTTP 400.
+    ApiError,
+    /// The first repair turn stops without a handoff and the second hands over
+    /// the repaired set: the fresh-session retry the repair pass may buy.
+    TurnEndThenHandoff,
 }
 
 /// One ready classification for `ticket`: it retains the ticket's id, title and
@@ -914,6 +1009,19 @@ pub struct ScriptedTransport {
     triage: TriageScript,
     /// How many triage turns have been requested so far.
     triage_turn: Mutex<usize>,
+    /// How the one eligible repair pass between the initial and follow-up
+    /// triage is answered.
+    repair: RepairScript,
+    /// How many repair turns have been requested so far.
+    repair_turn: Mutex<usize>,
+    /// The complete set the repair pass hands over when it succeeds. The
+    /// follow-up audit and the queue both see this set.
+    repaired_tickets: Option<TicketSet>,
+    /// Whether the repair pass has successfully handed over the replacement
+    /// set, so the next triage request is the one follow-up audit.
+    repair_emitted: Mutex<bool>,
+    /// How the one follow-up audit after a successful repair is answered.
+    followup_triage: TriageScript,
     /// How the summary pass after the queue is answered.
     summary: SummaryScript,
     /// How many summary turns have been requested so far: the initial
@@ -952,6 +1060,21 @@ pub struct ScriptedTransport {
     plan_script: Option<String>,
     /// How many plan requests this transport has seen.
     plan_turn: Mutex<usize>,
+    /// An ordered list of plans served in response to plan requests, so one
+    /// transport can drive several asks whose plans are equal or changed. The
+    /// last plan repeats.
+    plan_handoffs: Option<Mutex<VecDeque<Plan>>>,
+    /// An ordered list of specification markdown payloads served on successful
+    /// spec handoffs, so a changed plan can be given a replacement
+    /// specification. The last payload repeats.
+    spec_handoffs: Option<Mutex<VecDeque<String>>>,
+    /// How a needs-info clarification turn is answered, when configured.
+    clarification: Option<ClarificationScript>,
+    /// How many clarification turns this transport has served.
+    clarification_turn: Mutex<usize>,
+    /// Whether the terminal user line is a clarification kickoff already
+    /// seen, so follow-up requests inside the same turn keep routing here.
+    clarification_active: Mutex<bool>,
 }
 
 impl ScriptedTransport {
@@ -964,6 +1087,11 @@ impl ScriptedTransport {
             tickets: harmless_ticket_set(),
             triage: TriageScript::AllReady,
             triage_turn: Mutex::new(0),
+            repair: RepairScript::TurnEnd,
+            repair_turn: Mutex::new(0),
+            repaired_tickets: None,
+            repair_emitted: Mutex::new(false),
+            followup_triage: TriageScript::AllReady,
             summary: SummaryScript::Summary,
             summary_turn: Mutex::new(0),
             review: ReviewScript::Pass,
@@ -979,6 +1107,60 @@ impl ScriptedTransport {
             repeating_handoffs: false,
             plan_script: None,
             plan_turn: Mutex::new(0),
+            plan_handoffs: None,
+            spec_handoffs: None,
+            clarification: None,
+            clarification_turn: Mutex::new(0),
+            clarification_active: Mutex::new(false),
+        }
+    }
+
+    /// Whether this request belongs to a clarification turn: its terminal
+    /// user message is the clarification kickoff, or an earlier request in
+    /// the same turn already set the active flag. A kickoff detection sets
+    /// the flag; serving the terminal question, turn-end or error clears it.
+    fn clarification_turn_active(&self, outgoing: &api::Outgoing) -> bool {
+        if is_clarification_kickoff(&outgoing.body) {
+            *self.clarification_active.lock().unwrap() = true;
+            return true;
+        }
+        *self.clarification_active.lock().unwrap()
+    }
+
+    /// Answer one clarification-turn request from the configured script.
+    /// With no script configured the kickoff is answered with an empty
+    /// assistant turn-end reply. The terminal question, turn-end and error
+    /// each clear the active flag so later plan requests route normally.
+    fn clarification_response(&self, outgoing: &api::Outgoing) -> Result<RawResponse, CallError> {
+        let script = self.clarification;
+        let turn = {
+            let mut t = self.clarification_turn.lock().unwrap();
+            let cur = *t;
+            *t += 1;
+            cur
+        };
+        match script {
+            None => {
+                *self.clarification_active.lock().unwrap() = false;
+                Ok(turn_end_response(outgoing, ""))
+            }
+            Some(ClarificationScript::ProviderError) => {
+                *self.clarification_active.lock().unwrap() = false;
+                Err(CallError::Api {
+                    status: 400,
+                    message: "the endpoint refused the clarification request".to_string(),
+                })
+            }
+            Some(ClarificationScript::AsksQuestion) => {
+                *self.clarification_active.lock().unwrap() = false;
+                Ok(turn_end_response(outgoing, CLARIFICATION_QUESTION))
+            }
+            Some(ClarificationScript::TurnEndWithoutQuestion) => {
+                // Commentary-only prose with no question ends the turn.
+                let _ = turn;
+                *self.clarification_active.lock().unwrap() = false;
+                Ok(turn_end_response(outgoing, CLARIFICATION_COMMENTARY))
+            }
         }
     }
 
@@ -1052,6 +1234,30 @@ impl ScriptedTransport {
         self
     }
 
+    /// Answer a needs-info clarification turn the way the given script says.
+    /// Without a script, the clarification kickoff is answered with an empty
+    /// turn-end reply, so the turn reports Unanswered.
+    pub fn with_clarification(mut self, script: ClarificationScript) -> Self {
+        self.clarification = Some(script);
+        self
+    }
+
+    /// Serve the given plans to successive plan requests, so one transport can
+    /// drive several asks with equal or changed plans. The last plan repeats.
+    pub fn with_plan_handoffs(mut self, plans: Vec<Plan>) -> Self {
+        assert!(!plans.is_empty(), "a plan sequence has at least one plan");
+        self.plan_handoffs = Some(Mutex::new(plans.into()));
+        self
+    }
+
+    /// Serve the given specification markdown to successive successful spec
+    /// handoffs. The last payload repeats.
+    pub fn with_spec_handoffs(mut self, specs: Vec<String>) -> Self {
+        assert!(!specs.is_empty(), "a spec sequence has at least one spec");
+        self.spec_handoffs = Some(Mutex::new(specs.into()));
+        self
+    }
+
     /// Hand the scripted tickets pass a chosen fixture, and build the scripted
     /// triage report from the same set.
     pub fn with_tickets(mut self, tickets: TicketSet) -> Self {
@@ -1062,6 +1268,28 @@ impl ScriptedTransport {
     /// Answer the triage pass the way the given script says.
     pub fn with_triage(mut self, triage: TriageScript) -> Self {
         self.triage = triage;
+        self
+    }
+
+    /// Answer the one eligible tickets repair pass the way the given script
+    /// says. The default stops without a handoff, so a repair is only ever
+    /// configured deliberately.
+    pub fn with_repair(mut self, repair: RepairScript) -> Self {
+        self.repair = repair;
+        self
+    }
+
+    /// Hand the repair pass the complete replacement set. The same set is the
+    /// one the follow-up audit classifies and the queue runs.
+    pub fn with_repaired_tickets(mut self, repaired: TicketSet) -> Self {
+        self.repaired_tickets = Some(repaired);
+        self
+    }
+
+    /// Answer the one follow-up audit after a successful repair with the given
+    /// script.
+    pub fn with_followup_triage(mut self, followup_triage: TriageScript) -> Self {
+        self.followup_triage = followup_triage;
         self
     }
 
@@ -1087,18 +1315,17 @@ impl ScriptedTransport {
     /// set the scripted tickets pass emitted. A rejected hand-off drops one
     /// classification, so the boundary refuses it exactly as it refuses a
     /// model-authored omission.
-    fn triage_report(&self, reject: bool) -> TriageReport {
-        if matches!(self.triage, TriageScript::Empty) {
+    fn triage_report(&self, reject: bool, script: TriageScript, set: &TicketSet) -> TriageReport {
+        if matches!(script, TriageScript::Empty) {
             return TriageReport {
                 tickets: Vec::new(),
             };
         }
-        let mut tickets: Vec<TriageTicket> = self
-            .tickets
+        let mut tickets: Vec<TriageTicket> = set
             .tickets
             .iter()
             .enumerate()
-            .map(|(index, ticket)| match self.triage {
+            .map(|(index, ticket)| match script {
                 TriageScript::AllDone => done_classification(ticket),
                 TriageScript::DoneAt(done) if index == done => done_classification(ticket),
                 TriageScript::DoneAndBlocked(_) if index == 0 => done_classification(ticket),
@@ -1106,7 +1333,7 @@ impl ScriptedTransport {
                     blocked_classification(ticket, state)
                 }
                 TriageScript::Blocked(state) => blocked_classification(ticket, state),
-                TriageScript::OneBlocked(state) if index == one_blocked_index(&self.tickets) => {
+                TriageScript::OneBlocked(state) if index == one_blocked_index(set) => {
                     blocked_classification(ticket, state)
                 }
                 _ => ready_classification(ticket),
@@ -1129,7 +1356,19 @@ impl ScriptedTransport {
         };
         let is_responses = outgoing.url.contains("responses");
 
-        let reply = match self.triage {
+        // Once the repair hands over the complete replacement set, the triage
+        // request that follows is the one follow-up audit of that set. Its
+        // report is built from the same repaired set the queue will receive.
+        let (script, set) = if *self.repair_emitted.lock().unwrap() {
+            (
+                self.followup_triage,
+                self.repaired_tickets.as_ref().unwrap_or(&self.tickets),
+            )
+        } else {
+            (self.triage, &self.tickets)
+        };
+
+        let reply = match script {
             TriageScript::TurnEnd => HandoffReply::TurnEnd,
             TriageScript::ApiError => HandoffReply::ApiError,
             TriageScript::Turns(turns) => handoff_reply_at(turns, turn),
@@ -1139,12 +1378,13 @@ impl ScriptedTransport {
             return scripted_stop_response(outgoing, reply);
         }
 
-        let reject = match self.triage {
+        let reject = match script {
             TriageScript::AlwaysRejected => true,
             TriageScript::RejectedOnceThenReady => turn == 0,
             _ => false,
         };
-        let args_json = serde_json::json!({ "triage": self.triage_report(reject) }).to_string();
+        let args_json =
+            serde_json::json!({ "triage": self.triage_report(reject, script, set) }).to_string();
         let body = if is_responses {
             serde_json::json!({
                 "output": [{
@@ -1157,6 +1397,57 @@ impl ScriptedTransport {
             .to_string()
         } else {
             assistant_body(None, Some(("finish_triage", args_json))).body
+        };
+
+        Ok(RawResponse { status: 200, body })
+    }
+
+    /// The response the one eligible tickets repair pass is answered with,
+    /// encoded for the provider format of `outgoing.url`. A handoff marks the
+    /// replacement set live, so the next triage request is the follow-up audit
+    /// and the queue sees the repaired set.
+    fn repair_response(&self, outgoing: &api::Outgoing) -> Result<RawResponse, CallError> {
+        let turn = {
+            let mut t = self.repair_turn.lock().unwrap();
+            let cur = *t;
+            *t += 1;
+            cur
+        };
+        let reply = match self.repair {
+            RepairScript::Handoff => HandoffReply::Handoff,
+            RepairScript::TurnEnd => HandoffReply::TurnEnd,
+            RepairScript::ApiError => HandoffReply::ApiError,
+            RepairScript::TurnEndThenHandoff => {
+                if turn == 0 {
+                    HandoffReply::TurnEnd
+                } else {
+                    HandoffReply::Handoff
+                }
+            }
+        };
+        if reply != HandoffReply::Handoff {
+            return scripted_stop_response(outgoing, reply);
+        }
+
+        *self.repair_emitted.lock().unwrap() = true;
+        let set = self
+            .repaired_tickets
+            .clone()
+            .unwrap_or_else(|| self.tickets.clone());
+        let args_json = serde_json::json!({ "tickets": set }).to_string();
+        let is_responses = outgoing.url.contains("responses");
+        let body = if is_responses {
+            serde_json::json!({
+                "output": [{
+                    "type": "function_call",
+                    "name": "finish_tickets",
+                    "call_id": format!("call_repair_{turn}"),
+                    "arguments": args_json,
+                }]
+            })
+            .to_string()
+        } else {
+            assistant_body(None, Some(("finish_tickets", args_json))).body
         };
 
         Ok(RawResponse { status: 200, body })
@@ -1412,6 +1703,31 @@ fn summary_reply_response(reply: &SummaryReply, turn: usize) -> Result<RawRespon
     }
 }
 
+/// The terminal (last) user-role message text in an encoded request body, on
+/// either wire format: the chat-completions `messages` array or the Responses
+/// API `input` array, whose items carry the same role/content text shape.
+fn terminal_user_text(body: &serde_json::Value) -> Option<String> {
+    let items = body["messages"]
+        .as_array()
+        .or_else(|| body["input"].as_array())?;
+    items.iter().rev().find_map(|message| {
+        if message["role"] == "user" {
+            message["content"].as_str().map(str::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether the terminal user message of this request starts a clarification
+/// turn: it begins with the triage clarification kickoff marker. Never a
+/// whole-body substring match, so a marker quoted inside an earlier message
+/// or a system prompt cannot trigger the route.
+fn is_clarification_kickoff(body: &serde_json::Value) -> bool {
+    terminal_user_text(body)
+        .is_some_and(|text| text.starts_with(ejaj::prompts::CLARIFICATION_KICKOFF_MARKER))
+}
+
 /// One scripted assistant reply on the chat-completions wire format: its text
 /// when it carries one, and its single optional (tool, arguments) call.
 fn assistant_body(content: Option<&str>, call: Option<(&str, String)>) -> RawResponse {
@@ -1529,6 +1845,12 @@ impl Transport for ScriptedTransport {
         self.urls_called.lock().unwrap().push(outgoing.url.clone());
         self.requests.lock().unwrap().push(outgoing.body.clone());
 
+        // The one eligible tickets repair pass is told apart by its own
+        // kickoff, so it is answered on the tickets phase's own terms rather
+        // than falling through to the queue's step script.
+        if outgoing.body.to_string().contains(REPAIR_MARKER) {
+            return self.repair_response(outgoing);
+        }
         // The triage pass and the summary pass are told apart by their own
         // prompts, not by a step count: whatever the queue did before or after
         // them -- six steps, three, or none at all when the status write stops
@@ -1587,6 +1909,12 @@ impl Transport for ScriptedTransport {
             }
         }
 
+        // A clarification turn is routed on its terminal user line before
+        // any repeating-handoffs reset or plan-script route can claim it.
+        if self.clarification_turn_active(outgoing) {
+            return self.clarification_response(outgoing);
+        }
+
         // A later ask over the same plan agent starts its handoff sequence
         // again; the plan system prompt is the one stable marker every plan
         // request carries.
@@ -1630,6 +1958,24 @@ impl Transport for ScriptedTransport {
             }
         }
 
+        // A plan sequence answers every plan request -- not just the first
+        // ask's step zero -- with the next plan. The last plan repeats, so an
+        // equal retry sees the same typed plan while a changed retry sees a
+        // revision.
+        if let Some(plans) = &self.plan_handoffs
+            && outgoing.body.to_string().contains(PLAN_MARKER)
+        {
+            let plan_markdown = scripted_sequence_text(plans, Plan::to_markdown);
+            *self.step.lock().unwrap() = 1;
+            let arguments = serde_json::json!({ "plan": plan_markdown }).to_string();
+            return Ok(function_call_response(
+                outgoing,
+                "finish_plan",
+                arguments,
+                "call_plan_sequence",
+            ));
+        }
+
         // The spec and tickets passes are answered on their own terms, so a
         // stopped first attempt and its fresh retry see the same pass script.
         if outgoing.body.to_string().contains(SPEC_MARKER) {
@@ -1642,7 +1988,11 @@ impl Transport for ScriptedTransport {
             let reply = self.spec_script.reply(turn);
             if reply == HandoffReply::Handoff {
                 *self.step.lock().unwrap() = 2;
-                let arguments = serde_json::json!({ "spec": harmless_spec_markdown() }).to_string();
+                let spec_markdown = match &self.spec_handoffs {
+                    Some(specs) => scripted_sequence_text(specs, String::clone),
+                    None => harmless_spec_markdown().to_string(),
+                };
+                let arguments = serde_json::json!({ "spec": spec_markdown }).to_string();
                 return Ok(function_call_response(
                     outgoing,
                     "finish_spec",
@@ -1851,6 +2201,53 @@ pub fn scripted_multi_triage_pipeline(triage: TriageScript) -> (Config, Arc<Scri
             .with_triage(triage),
     );
     let config = scripted_config(transport.clone());
+    (config, transport)
+}
+
+/// The scripted pipeline that can answer one eligible repair and its follow-up
+/// audit: the original set, the initial report, the complete replacement set
+/// the repair hands over, and the report the follow-up audit returns.
+pub fn scripted_repair_pipeline(
+    tickets: TicketSet,
+    triage: TriageScript,
+    repaired: TicketSet,
+    followup_triage: TriageScript,
+) -> (Config, Arc<ScriptedTransport>) {
+    let transport = Arc::new(
+        ScriptedTransport::new()
+            .with_tickets(tickets)
+            .with_triage(triage)
+            .with_repair(RepairScript::Handoff)
+            .with_repaired_tickets(repaired)
+            .with_followup_triage(followup_triage),
+    );
+    let config = scripted_config(transport.clone());
+    (config, transport)
+}
+
+/// The same repair-capable pipeline under two-provider routing, so a test can
+/// assert the repair request goes to the tickets phase's provider.
+pub fn scripted_hybrid_repair_pipeline(
+    tickets: TicketSet,
+    triage: TriageScript,
+    repaired: TicketSet,
+    followup_triage: TriageScript,
+) -> (Config, Arc<ScriptedTransport>) {
+    let transport = Arc::new(
+        ScriptedTransport::new()
+            .with_tickets(tickets)
+            .with_triage(triage)
+            .with_repair(RepairScript::Handoff)
+            .with_repaired_tickets(repaired)
+            .with_followup_triage(followup_triage),
+    );
+    let config = scripted_config(transport.clone())
+        .with_giga(
+            test_giga_url(),
+            test_giga_model(),
+            Some(TEST_API_KEY.to_string()),
+        )
+        .with_mode(Mode::Hybrid);
     (config, transport)
 }
 

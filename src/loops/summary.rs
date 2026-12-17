@@ -678,6 +678,7 @@ fn is_coauthor(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loops::test_support::JEFF_GUIDANCE;
 
     /// A minimal valid summary: one header line, one blank line, one body line.
     const VALID: &str = "feat(api-client): add retry backoff\n\nRetry the call twice so a flaky endpoint stops failing the run.\n";
@@ -1551,6 +1552,7 @@ mod tests {
             extra: evidence("provider_field", serde_json::json!("group")),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         messages.push(Message {
             role: Role::Tool,
@@ -1561,6 +1563,7 @@ mod tests {
             extra: evidence("trace", serde_json::json!(1)),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         messages.push(Message {
             role: Role::Tool,
@@ -1571,6 +1574,7 @@ mod tests {
             extra: evidence("trace", serde_json::json!(2)),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         messages.push(Message {
             role: Role::Assistant,
@@ -1581,6 +1585,7 @@ mod tests {
             extra: evidence("provider_field", serde_json::json!("narration")),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         messages.push(Message {
             role: Role::User,
@@ -1591,6 +1596,7 @@ mod tests {
             extra: evidence("provider_field", serde_json::json!("user")),
             usage: None,
             truncated: false,
+            commentary: false,
         });
         messages
     }
@@ -2165,5 +2171,39 @@ mod tests {
         );
         assert!(!body.contains("finish_plan"), "no handoff tool: {body}");
         assert!(!body.contains("\"bash\""), "no bash: {body}");
+    }
+
+    /// Boundary/unauthorized case: the summary pass is excluded from decision
+    /// guidance even when Jeff is configured, so its system message stays the
+    /// unchanged summary prompt followed by the scope.
+    #[test]
+    fn when_tickets_or_summary_pass_built_given_jeff_configured_then_no_guidance_appended() {
+        let script = Script::new(vec![answer(VALID)]);
+        let config = mid_config(script.clone()).with_jeff(
+            "http://jeff.test/v1/chat/completions",
+            "jeff-model",
+            Some("jeff-key".to_string()),
+        );
+        let scope = "# the approved summary scope";
+
+        match summarize(&config, scope, "resolved", "report", "review", &[]) {
+            Outcome::Summary(text) => assert_eq!(text, VALID),
+            other => panic!("expected the canonical summary, got {other:?}"),
+        }
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 1, "the summary pass sent one request");
+        let system = requests[0].1["system"]
+            .as_str()
+            .expect("the first summary request carries a system message");
+        assert_eq!(
+            system,
+            format!("{}{}", prompts::SUMMARY_SYSTEM_PROMPT, scope),
+            "the summary system message stays prompt and scope only"
+        );
+        assert!(
+            !system.contains(JEFF_GUIDANCE),
+            "the summary pass carries no decision guidance"
+        );
     }
 }

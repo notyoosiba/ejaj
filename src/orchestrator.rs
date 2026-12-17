@@ -940,13 +940,64 @@ impl Report<'_> {
     }
 }
 
+/// Whether a first attempt reached at least one executable tool.
+fn has_executed_tool_call(first: &code::Attempt) -> bool {
+    first
+        .telemetry
+        .bash_calls
+        .saturating_add(first.telemetry.execute_script_calls)
+        > 0
+}
+
 /// Whether a first-attempt failure earns the one retry.
 ///
 /// A step-limit or context-guard stop is a bounded agent-loop stop: a fresh
-/// attempt can still finish the ticket. API, transport and malformed-response
-/// failures are fatal and never retry.
-fn retries_after_first_stop(kind: FailureKind) -> bool {
-    matches!(kind, FailureKind::StepLimit | FailureKind::ContextGuard)
+/// attempt can still finish the ticket. An API, transport or malformed-response
+/// failure earns the same retry when the attempt already dispatched a tool call
+/// and the failure is not permanent; otherwise no fresh attempt can help.
+fn retries_after_first_stop(kind: FailureKind, first: &code::Attempt) -> bool {
+    match kind {
+        FailureKind::StepLimit | FailureKind::ContextGuard => true,
+        FailureKind::Api | FailureKind::Transport | FailureKind::Malformed => {
+            !first.permanent_failure && has_executed_tool_call(first)
+        }
+    }
+}
+
+/// Whether a first-attempt permanent failure after tool progress earns the one
+/// fallback verification gate instead of a fresh retry.
+///
+/// A permanent API, transport or malformed-response failure cannot be cured by
+/// another fresh attempt, but the tools the stopped attempt already ran may
+/// have finished the ticket. The fallback gate inspects exactly that work; a
+/// failure with no dispatched tool call has nothing to verify and stays fatal.
+fn fallback_gate_applies(kind: FailureKind, first: &code::Attempt) -> bool {
+    matches!(
+        kind,
+        FailureKind::Api | FailureKind::Transport | FailureKind::Malformed
+    ) && first.permanent_failure
+        && has_executed_tool_call(first)
+}
+
+/// Run the one fallback verification gate after a permanent mid-run failure.
+///
+/// The gate is the ticket's authority: a pass accepts the work the stopped
+/// attempt completed, and a failure exhausts the ticket while reporting the
+/// gate's own output exactly as the final gate does after a retry.
+fn run_fallback_gate(
+    lifecycle: &mut impl Lifecycle,
+    ticket: &Ticket,
+    id: &str,
+    contributions: Option<&mut QueueContributions>,
+    record: &mut TicketExecutionMetrics,
+) -> Ending {
+    match invoke_gate(id, contributions, record, || lifecycle.verify(ticket)) {
+        Ok(()) => Ending::GateAccepted,
+        Err(output) => {
+            report_gate_output(&output);
+            Ending::RetryExhausted(gate_failure_excerpt(&output))
+        }
+    }
 }
 
 /// The stable ending tag for one fatal or bounded agent-loop failure.
@@ -984,9 +1035,10 @@ fn whole_milliseconds(elapsed: Duration) -> u64 {
 /// The first verification gate runs only after the first attempt declares
 /// completion. A passing gate resolves the ticket; a failed gate is captured
 /// and the ticket is retried once. Every eligible first stop -- a turn end, a
-/// step limit, a context guard, or a declaration whose gate failed -- earns the
-/// same single retry. After the second attempt the gate runs exactly once and
-/// is authoritative, whatever the second attempt declared or how it stopped.
+/// step limit, a context guard, a transient failure after a tool call, or a
+/// declaration whose gate failed -- earns the same single retry. After the
+/// second attempt the gate runs exactly once and is authoritative, whatever the
+/// second attempt declared or how it stopped.
 fn work_with_retry(
     lifecycle: &mut impl Lifecycle,
     ticket: &Ticket,
@@ -1040,7 +1092,7 @@ fn work_with_retry(
                 record,
             )
         }
-        code::Outcome::Failed(kind) if retries_after_first_stop(kind) => {
+        code::Outcome::Failed(kind) if retries_after_first_stop(kind, &first) => {
             let _ = crate::status::shared().stderr_log(&format!(
                 "[WARN] ticket {id}: the code agent stopped ({}); retrying once with a fresh handover",
                 kind.label()
@@ -1056,6 +1108,9 @@ fn work_with_retry(
                 contributions,
                 record,
             )
+        }
+        code::Outcome::Failed(kind) if fallback_gate_applies(kind, &first) => {
+            run_fallback_gate(lifecycle, ticket, id, contributions, record)
         }
         code::Outcome::Failed(kind) => Ending::AgentFailure(kind),
     }
@@ -1581,6 +1636,7 @@ impl QueueSnapshot {
 
 #[cfg(test)]
 mod tests {
+    use super::lifecycle_tests::Script;
     use super::*;
     use std::collections::VecDeque;
     use std::process::{Command, Stdio};
@@ -2300,6 +2356,651 @@ mod tests {
         assert_eq!(encoded["first_attempt_outcome"], serde_json::Value::Null);
         assert_eq!(encoded["failed_blocker"], serde_json::Value::Null);
     }
+
+    /// A first attempt that stopped after dispatching tool calls, with the
+    /// given permanence verdict and call counters.
+    fn stopped_after_tool_calls(
+        kind: FailureKind,
+        permanent_failure: bool,
+        bash_calls: u64,
+        execute_script_calls: u64,
+    ) -> code::Attempt {
+        code::Attempt {
+            outcome: code::Outcome::Failed(kind),
+            narration: Some("working through the ticket".to_string()),
+            tool_activity: Some("$ cargo check\nchecked".to_string()),
+            telemetry: crate::loops::LoopTelemetry {
+                bash_calls,
+                execute_script_calls,
+                ..Default::default()
+            },
+            permanent_failure,
+        }
+    }
+
+    /// Core entry-point behavior: a transient mid-run failure that dispatched a
+    /// tool call earns the one fresh-session retry, whose passing final gate
+    /// accepts the ticket.
+    #[test]
+    fn when_queue_runs_given_midrun_transient_failure_then_retries_once_and_final_gate_accepts() {
+        let mut lifecycle = Script::with_attempts(
+            vec![
+                stopped_after_tool_calls(FailureKind::Api, false, 1, 0),
+                code::Attempt::from(code::Outcome::TurnEnd),
+            ],
+            vec![Ok(())],
+        );
+
+        let result = run_queue(&mut lifecycle, &set(&[("1-first", &[])]));
+
+        assert!(
+            matches!(result.outcome, Outcome::Resolved),
+            "the accepted retry resolves the queue: {:?}",
+            result.outcome
+        );
+        assert_eq!(lifecycle.worked(), ["1-first", "1-first"]);
+        assert_eq!(
+            lifecycle.handovers().len(),
+            2,
+            "both the first attempt and the retry are worked"
+        );
+        assert!(
+            lifecycle.handovers()[0].is_none(),
+            "the first attempt has no handover"
+        );
+        let handover = lifecycle.handovers()[1]
+            .as_deref()
+            .expect("the retry receives a handover");
+        assert!(
+            handover.starts_with("[RETRY HANDOVER]"),
+            "the retry is seeded with the rendered handover: {handover}"
+        );
+        assert_eq!(lifecycle.diff_calls(), 1);
+        assert_eq!(lifecycle.verified(), ["1-first"]);
+
+        let record = &result.metrics.tickets[0];
+        assert_eq!(record.attempt_count, 2);
+        assert_eq!(
+            record.first_attempt_outcome,
+            Some(AttemptOutcomeTag::FailedApi)
+        );
+        assert_eq!(record.retry_role.as_deref(), Some("mid"));
+        assert!(!record.retry_escalated);
+        assert_eq!(record.verification_gate_count, 1);
+        assert_eq!(record.final_status, TicketStatusTag::Completed);
+        assert_eq!(record.ending, TicketEndingTag::GateAccepted);
+        assert!(
+            result
+                .report
+                .contains("- Ended: gate accepted without declaration\n"),
+            "the report names the gate-accepted ending: {}",
+            result.report
+        );
+    }
+
+    /// Core entry-point behavior: the retried attempt's final gate is
+    /// authoritative, so a failure exhausts the retry and reports its bounded
+    /// excerpt.
+    #[test]
+    fn when_queue_runs_given_midrun_failure_and_failing_final_gate_then_reports_retry_exhausted() {
+        let trailing = "BOUNDED-TAIL";
+        let gate_output = format!("{}{trailing}", "a".repeat(1_300));
+        let expected_excerpt = format!("...{}{trailing}", "a".repeat(1_200 - trailing.len()));
+        let mut lifecycle = Script::with_attempts(
+            vec![
+                stopped_after_tool_calls(FailureKind::Api, false, 1, 0),
+                code::Attempt::from(code::Outcome::TurnEnd),
+            ],
+            vec![Err(gate_output)],
+        );
+
+        let result = run_queue(&mut lifecycle, &set(&[("1-first", &[])]));
+
+        assert!(
+            matches!(result.outcome, Outcome::Incomplete),
+            "the failed final gate leaves the queue incomplete: {:?}",
+            result.outcome
+        );
+        assert_eq!(lifecycle.worked(), ["1-first", "1-first"]);
+        assert_eq!(lifecycle.diff_calls(), 1);
+        assert_eq!(lifecycle.verified(), ["1-first"]);
+
+        let record = &result.metrics.tickets[0];
+        assert_eq!(record.attempt_count, 2);
+        assert_eq!(record.retry_role.as_deref(), Some("mid"));
+        assert!(!record.retry_escalated);
+        assert_eq!(record.verification_gate_count, 1);
+        assert_eq!(record.final_status, TicketStatusTag::Failed);
+        assert_eq!(record.ending, TicketEndingTag::RetryExhausted);
+        assert!(
+            result
+                .report
+                .contains("- Ended: retry exhausted without task_complete\n"),
+            "the report names the retry-exhausted ending: {}",
+            result.report
+        );
+        assert!(
+            result
+                .report
+                .contains(&format!("- Gate output:\n```\n{expected_excerpt}\n```\n")),
+            "the report carries only the bounded tail of the failed gate: {}",
+            result.report
+        );
+        assert!(
+            !result.report.contains(&"a".repeat(1_300)),
+            "the report never carries the unbounded gate output"
+        );
+    }
+
+    /// Core entry-point behavior: a permanent mid-run failure after at least one
+    /// dispatched tool call runs no retry and exactly one fallback gate, whose
+    /// passing result accepts the ticket.
+    #[test]
+    fn when_queue_runs_given_permanent_midrun_failure_then_runs_one_fallback_gate_and_accepts_on_pass()
+     {
+        let permanent_cases = [
+            ("401 unauthorized", FailureKind::Api),
+            ("403 forbidden", FailureKind::Api),
+            ("quota exhaustion", FailureKind::Api),
+        ];
+        let counter_cases = [("bash-only", 1, 0), ("execute-script-only", 0, 1)];
+
+        for (flavour, kind) in permanent_cases {
+            for (counter, bash_calls, execute_script_calls) in counter_cases {
+                let label = format!("{flavour}/{counter}");
+                let mut lifecycle = Script::with_attempts(
+                    vec![stopped_after_tool_calls(
+                        kind,
+                        true,
+                        bash_calls,
+                        execute_script_calls,
+                    )],
+                    vec![Ok(())],
+                );
+
+                let result = run_queue(&mut lifecycle, &set(&[("1-first", &[])]));
+
+                assert!(
+                    matches!(result.outcome, Outcome::Resolved),
+                    "{label}: the fallback gate completes the queue: {:?}",
+                    result.outcome
+                );
+                assert_eq!(
+                    lifecycle.worked(),
+                    ["1-first"],
+                    "{label}: no retry is worked"
+                );
+                assert_eq!(
+                    lifecycle.verified(),
+                    ["1-first"],
+                    "{label}: exactly one gate runs"
+                );
+                assert_eq!(
+                    lifecycle.handovers().len(),
+                    1,
+                    "{label}: no rework means no handover"
+                );
+                assert!(
+                    lifecycle.handovers()[0].is_none(),
+                    "{label}: the first attempt receives no handover"
+                );
+                assert_eq!(
+                    lifecycle.diff_calls(),
+                    0,
+                    "{label}: no retry means no diff collection"
+                );
+
+                let record = &result.metrics.tickets[0];
+                assert_eq!(record.attempt_count, 1, "{label}: one attempt");
+                assert_eq!(
+                    record.first_attempt_outcome,
+                    Some(AttemptOutcomeTag::FailedApi),
+                    "{label}: the permanent failure keeps its outcome"
+                );
+                assert_eq!(record.retry_role, None, "{label}: no retry role");
+                assert!(!record.retry_escalated, "{label}: no retry escalation");
+                assert_eq!(
+                    record.verification_gate_count, 1,
+                    "{label}: exactly one fallback gate"
+                );
+                assert_eq!(
+                    record.final_status,
+                    TicketStatusTag::Completed,
+                    "{label}: the passing gate completes the ticket"
+                );
+                assert_eq!(record.ending, TicketEndingTag::GateAccepted, "{label}");
+                assert!(
+                    result
+                        .report
+                        .contains("- Ended: gate accepted without declaration\n"),
+                    "{label}: the report names the gate-accepted ending: {}",
+                    result.report
+                );
+            }
+        }
+    }
+
+    /// Core entry-point behavior: the fallback gate is the authority after a
+    /// permanent mid-run failure, so its failure exhausts the ticket and reports
+    /// the bounded gate excerpt.
+    #[test]
+    fn when_queue_runs_given_permanent_midrun_failure_and_failing_gate_then_reports_retry_exhausted()
+     {
+        let trailing = "BOUNDED-TAIL";
+        let gate_output = format!("{}{trailing}", "a".repeat(1_300));
+        let expected_excerpt = format!("...{}{trailing}", "a".repeat(1_200 - trailing.len()));
+        let mut lifecycle = Script::with_attempts(
+            vec![stopped_after_tool_calls(FailureKind::Api, true, 1, 0)],
+            vec![Err(gate_output)],
+        );
+
+        let result = run_queue(&mut lifecycle, &set(&[("1-first", &[])]));
+
+        assert!(
+            matches!(result.outcome, Outcome::Incomplete),
+            "the failed fallback gate leaves the queue incomplete: {:?}",
+            result.outcome
+        );
+        assert_eq!(lifecycle.worked(), ["1-first"]);
+        assert_eq!(
+            lifecycle.verified(),
+            ["1-first"],
+            "the fallback gate runs exactly once"
+        );
+        assert_eq!(
+            lifecycle.handovers().len(),
+            1,
+            "the fallback gate runs no retry"
+        );
+        assert!(lifecycle.handovers()[0].is_none());
+        assert_eq!(
+            lifecycle.diff_calls(),
+            0,
+            "the fallback gate collects no diff"
+        );
+
+        let record = &result.metrics.tickets[0];
+        assert_eq!(record.attempt_count, 1);
+        assert_eq!(record.retry_role, None);
+        assert!(!record.retry_escalated);
+        assert_eq!(record.verification_gate_count, 1);
+        assert_eq!(record.final_status, TicketStatusTag::Failed);
+        assert_eq!(record.ending, TicketEndingTag::RetryExhausted);
+        assert!(
+            result
+                .report
+                .contains("- Ended: retry exhausted without task_complete\n"),
+            "the report names the retry-exhausted ending: {}",
+            result.report
+        );
+        assert!(
+            result
+                .report
+                .contains(&format!("- Gate output:\n```\n{expected_excerpt}\n```\n")),
+            "the report carries only the bounded tail of the failed gate: {}",
+            result.report
+        );
+        assert!(
+            !result.report.contains(&"a".repeat(1_300)),
+            "the report never carries the unbounded gate output"
+        );
+    }
+
+    /// Edge-case table: a first-attempt failure with no dispatched tool call
+    /// never reaches the fallback gate, whether or not it is permanent and
+    /// whatever its API, transport or malformed kind. The old fatal ending and
+    /// report line are preserved byte for byte.
+    #[test]
+    fn when_queue_runs_given_zero_tool_call_failure_then_preserves_agent_failure_without_retry_or_gate()
+     {
+        let cases = [
+            (
+                "permanent api",
+                FailureKind::Api,
+                true,
+                AttemptOutcomeTag::FailedApi,
+                TicketEndingTag::AgentFailureApi,
+                "agent failure: API error",
+            ),
+            (
+                "non-permanent api",
+                FailureKind::Api,
+                false,
+                AttemptOutcomeTag::FailedApi,
+                TicketEndingTag::AgentFailureApi,
+                "agent failure: API error",
+            ),
+            (
+                "permanent transport",
+                FailureKind::Transport,
+                true,
+                AttemptOutcomeTag::FailedTransport,
+                TicketEndingTag::AgentFailureTransport,
+                "agent failure: transport error",
+            ),
+            (
+                "non-permanent transport",
+                FailureKind::Transport,
+                false,
+                AttemptOutcomeTag::FailedTransport,
+                TicketEndingTag::AgentFailureTransport,
+                "agent failure: transport error",
+            ),
+            (
+                "permanent malformed",
+                FailureKind::Malformed,
+                true,
+                AttemptOutcomeTag::FailedMalformed,
+                TicketEndingTag::AgentFailureMalformed,
+                "agent failure: malformed response",
+            ),
+            (
+                "non-permanent malformed",
+                FailureKind::Malformed,
+                false,
+                AttemptOutcomeTag::FailedMalformed,
+                TicketEndingTag::AgentFailureMalformed,
+                "agent failure: malformed response",
+            ),
+        ];
+
+        for (label, kind, permanent, first_outcome, ending, ending_line) in cases {
+            let mut lifecycle = Script::with_attempts(
+                vec![stopped_after_tool_calls(kind, permanent, 0, 0)],
+                Vec::new(),
+            );
+
+            let result = run_queue(&mut lifecycle, &set(&[("1-first", &[])]));
+
+            assert!(
+                matches!(result.outcome, Outcome::Incomplete),
+                "{label}: the fatal stop leaves the queue incomplete: {:?}",
+                result.outcome
+            );
+            assert_eq!(
+                lifecycle.worked(),
+                ["1-first"],
+                "{label}: a zero-call failure retries nothing"
+            );
+            assert!(
+                lifecycle.verified().is_empty(),
+                "{label}: a zero-call failure runs no gate"
+            );
+            assert_eq!(
+                lifecycle.handovers().len(),
+                1,
+                "{label}: only the first attempt is worked"
+            );
+            assert!(
+                lifecycle.handovers()[0].is_none(),
+                "{label}: the first attempt receives no handover"
+            );
+            assert_eq!(
+                lifecycle.diff_calls(),
+                0,
+                "{label}: a zero-call failure collects no diff"
+            );
+
+            let record = &result.metrics.tickets[0];
+            assert_eq!(record.attempt_count, 1, "{label}");
+            assert_eq!(
+                record.first_attempt_outcome,
+                Some(first_outcome),
+                "{label}: the fatal stop keeps its outcome"
+            );
+            assert_eq!(record.retry_role, None, "{label}");
+            assert!(!record.retry_escalated, "{label}");
+            assert_eq!(record.verification_gate_count, 0, "{label}");
+            assert_eq!(record.final_status, TicketStatusTag::Failed, "{label}");
+            assert_eq!(record.ending, ending, "{label}");
+            assert_eq!(
+                result.report,
+                format!(
+                    "# Ticket queue report\n\n1 ticket: 0 completed, 1 failed, 0 blocked.\n\n## 1-first\n\n- Title: 1-first\n- Status: failed\n- Ended: {ending_line}\n- Gate: `cargo check`\n"
+                ),
+                "{label}: the agent-failure report line is unchanged"
+            );
+        }
+    }
+
+    /// Regression: a transient mid-run failure after tool progress still takes
+    /// the ticket-03 retry path rather than the permanent fallback gate, so the
+    /// retry's final gate remains the authority.
+    #[test]
+    fn when_queue_runs_given_midrun_transient_failure_then_still_retries_instead_of_fallback_gate()
+    {
+        let mut lifecycle = Script::with_attempts(
+            vec![
+                stopped_after_tool_calls(FailureKind::Api, false, 1, 0),
+                code::Attempt::from(code::Outcome::TurnEnd),
+            ],
+            vec![Ok(())],
+        );
+
+        let result = run_queue(&mut lifecycle, &set(&[("1-first", &[])]));
+
+        assert!(
+            matches!(result.outcome, Outcome::Resolved),
+            "the retry's gate resolves the queue: {:?}",
+            result.outcome
+        );
+        assert_eq!(
+            lifecycle.worked(),
+            ["1-first", "1-first"],
+            "the transient failure still works a fresh retry"
+        );
+        assert_eq!(
+            lifecycle.handovers().len(),
+            2,
+            "the retry still receives a handover"
+        );
+        assert!(
+            lifecycle.handovers()[0].is_none(),
+            "the first attempt has no handover"
+        );
+        let handover = lifecycle.handovers()[1]
+            .as_deref()
+            .expect("the retry receives a handover");
+        assert!(
+            handover.starts_with("[RETRY HANDOVER]"),
+            "the retry is seeded with the rendered handover: {handover}"
+        );
+        assert_eq!(
+            lifecycle.diff_calls(),
+            1,
+            "the retry still collects the working-tree diff"
+        );
+        assert_eq!(
+            lifecycle.verified(),
+            ["1-first"],
+            "only the retry's final gate runs"
+        );
+
+        let record = &result.metrics.tickets[0];
+        assert_eq!(record.attempt_count, 2);
+        assert_eq!(
+            record.first_attempt_outcome,
+            Some(AttemptOutcomeTag::FailedApi)
+        );
+        assert_eq!(record.retry_role.as_deref(), Some("mid"));
+        assert!(!record.retry_escalated);
+        assert_eq!(record.verification_gate_count, 1);
+        assert_eq!(record.final_status, TicketStatusTag::Completed);
+        assert_eq!(record.ending, TicketEndingTag::GateAccepted);
+    }
+
+    /// Edge-case table: exactly one dispatched tool call, through either
+    /// counter, earns the retry across the transient failure kinds. The
+    /// configured routing decides whether the retry is the escalated role.
+    #[test]
+    fn when_queue_runs_given_single_tool_call_via_either_counter_then_retries() {
+        let counter_cases = [
+            (
+                "bash-only transport",
+                FailureKind::Transport,
+                1,
+                0,
+                AttemptOutcomeTag::FailedTransport,
+            ),
+            (
+                "bash-only malformed",
+                FailureKind::Malformed,
+                1,
+                0,
+                AttemptOutcomeTag::FailedMalformed,
+            ),
+            (
+                "execute-script-only transport",
+                FailureKind::Transport,
+                0,
+                1,
+                AttemptOutcomeTag::FailedTransport,
+            ),
+            (
+                "execute-script-only malformed",
+                FailureKind::Malformed,
+                0,
+                1,
+                AttemptOutcomeTag::FailedMalformed,
+            ),
+        ];
+        let routing_cases = [
+            ("default", "mid", "mid", false),
+            ("hybrid", "mid", "giga", true),
+        ];
+
+        for (label, kind, bash_calls, execute_script_calls, first_outcome) in counter_cases {
+            for (routing, first_role, retry_role, escalated) in routing_cases {
+                let mut lifecycle = Script::with_attempts(
+                    vec![
+                        stopped_after_tool_calls(kind, false, bash_calls, execute_script_calls),
+                        code::Attempt::from(code::Outcome::TurnEnd),
+                    ],
+                    vec![Ok(())],
+                )
+                .with_roles(first_role, retry_role);
+
+                let result = run_queue(&mut lifecycle, &set(&[("1-first", &[])]));
+
+                assert!(
+                    matches!(result.outcome, Outcome::Resolved),
+                    "{label}/{routing}: the retry's gate resolves the queue: {:?}",
+                    result.outcome
+                );
+                assert_eq!(
+                    lifecycle.worked(),
+                    ["1-first", "1-first"],
+                    "{label}/{routing}: one retry is worked"
+                );
+                assert_eq!(
+                    lifecycle.handovers().len(),
+                    2,
+                    "{label}/{routing}: the retry receives a handover"
+                );
+                assert_eq!(
+                    lifecycle.diff_calls(),
+                    1,
+                    "{label}/{routing}: the retry collects one diff"
+                );
+                assert_eq!(
+                    lifecycle.verified(),
+                    ["1-first"],
+                    "{label}/{routing}: the final gate runs once"
+                );
+
+                let record = &result.metrics.tickets[0];
+                assert_eq!(record.attempt_count, 2, "{label}/{routing}");
+                assert_eq!(
+                    record.first_attempt_outcome,
+                    Some(first_outcome),
+                    "{label}/{routing}: the first stop keeps its outcome"
+                );
+                assert_eq!(
+                    record.retry_role.as_deref(),
+                    Some(retry_role),
+                    "{label}/{routing}: the retry records its routed role"
+                );
+                assert_eq!(
+                    record.retry_escalated, escalated,
+                    "{label}/{routing}: escalation follows the routing"
+                );
+                assert_eq!(record.ending, TicketEndingTag::GateAccepted);
+            }
+        }
+    }
+
+    /// Regression: bounded agent-loop stops keep earning their single retry
+    /// without any tool call, whatever their permanence flag says.
+    #[test]
+    fn when_queue_runs_given_step_limit_or_context_guard_without_tool_calls_then_still_retries() {
+        let cases = [
+            (
+                "step limit, not permanent",
+                FailureKind::StepLimit,
+                false,
+                AttemptOutcomeTag::FailedStepLimit,
+            ),
+            (
+                "step limit, permanent",
+                FailureKind::StepLimit,
+                true,
+                AttemptOutcomeTag::FailedStepLimit,
+            ),
+            (
+                "context guard, not permanent",
+                FailureKind::ContextGuard,
+                false,
+                AttemptOutcomeTag::FailedContextGuard,
+            ),
+            (
+                "context guard, permanent",
+                FailureKind::ContextGuard,
+                true,
+                AttemptOutcomeTag::FailedContextGuard,
+            ),
+        ];
+
+        for (label, kind, permanent, first_outcome) in cases {
+            let mut lifecycle = Script::with_attempts(
+                vec![
+                    stopped_after_tool_calls(kind, permanent, 0, 0),
+                    code::Attempt::from(code::Outcome::TurnEnd),
+                ],
+                vec![Ok(())],
+            );
+
+            let result = run_queue(&mut lifecycle, &set(&[("1-first", &[])]));
+
+            assert!(
+                matches!(result.outcome, Outcome::Resolved),
+                "{label}: the retry's gate resolves the queue: {:?}",
+                result.outcome
+            );
+            assert_eq!(
+                lifecycle.worked(),
+                ["1-first", "1-first"],
+                "{label}: exactly one retry is worked"
+            );
+            assert_eq!(
+                lifecycle.handovers().len(),
+                2,
+                "{label}: the bounded stop hands over once"
+            );
+            assert_eq!(lifecycle.diff_calls(), 1, "{label}");
+            assert_eq!(lifecycle.verified(), ["1-first"], "{label}");
+
+            let record = &result.metrics.tickets[0];
+            assert_eq!(record.attempt_count, 2, "{label}");
+            assert_eq!(
+                record.first_attempt_outcome,
+                Some(first_outcome),
+                "{label}: the bounded stop keeps its outcome"
+            );
+            assert_eq!(record.retry_role.as_deref(), Some("mid"), "{label}");
+            assert!(!record.retry_escalated, "{label}");
+            assert_eq!(record.ending, TicketEndingTag::GateAccepted, "{label}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2458,7 +3159,7 @@ mod lifecycle_tests {
     /// advance, and one chosen persistence attempt fails. The snapshots it
     /// accepted, the reports it was asked to write, and the tickets it was asked
     /// to work are kept for assertions.
-    struct Script {
+    pub(super) struct Script {
         work: VecDeque<code::Attempt>,
         verify: VecDeque<Result<(), String>>,
         /// The successful snapshots, in order.
@@ -2487,7 +3188,10 @@ mod lifecycle_tests {
             Script::with_attempts(work.into_iter().map(code::Attempt::from).collect(), verify)
         }
 
-        fn with_attempts(work: Vec<code::Attempt>, verify: Vec<Result<(), String>>) -> Script {
+        pub(super) fn with_attempts(
+            work: Vec<code::Attempt>,
+            verify: Vec<Result<(), String>>,
+        ) -> Script {
             Script {
                 work: work.into(),
                 verify: verify.into(),
@@ -2513,7 +3217,7 @@ mod lifecycle_tests {
         }
 
         /// Report the given first-attempt and retry roles.
-        fn with_roles(mut self, first: &'static str, retry: &'static str) -> Script {
+        pub(super) fn with_roles(mut self, first: &'static str, retry: &'static str) -> Script {
             self.roles = (first, retry);
             self
         }
@@ -2551,6 +3255,26 @@ mod lifecycle_tests {
         /// The report the queue asked for last.
         fn report(&self) -> &str {
             self.reports.last().expect("the queue writes one report")
+        }
+
+        /// The tickets the queue asked it to work, in order.
+        pub(super) fn worked(&self) -> &[String] {
+            &self.worked
+        }
+
+        /// The tickets whose verification gate the queue invoked, in order.
+        pub(super) fn verified(&self) -> &[String] {
+            &self.verified
+        }
+
+        /// The handover each work call received, in order.
+        pub(super) fn handovers(&self) -> &[Option<String>] {
+            &self.handovers
+        }
+
+        /// How many working-tree diffs the retry handover asked for.
+        pub(super) fn diff_calls(&self) -> usize {
+            self.diff_calls
         }
     }
 
@@ -3903,12 +4627,14 @@ mod lifecycle_tests {
                     narration: None,
                     tool_activity: None,
                     telemetry: first,
+                    permanent_failure: false,
                 },
                 code::Attempt {
                     outcome: code::Outcome::TurnEnd,
                     narration: None,
                     tool_activity: None,
                     telemetry: retry,
+                    permanent_failure: false,
                 },
             ],
             vec![Err("FIRST-GATE-FAILED".to_string()), Ok(())],

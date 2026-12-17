@@ -17,6 +17,7 @@ use rquickjs::{
     Object, Runtime, Value,
 };
 
+use crate::llm::decisions::{DecisionAnswer, DecisionHandle, DecisionQuestion, DecisionResponse};
 use crate::tools::Phase;
 
 /// Maximum heap memory a single script execution may allocate (32 MiB).
@@ -37,19 +38,36 @@ pub const GREP_MATCH_LIMIT: usize = 1_000;
 /// Maximum UTF-8 bytes retained for one matched `tools.grep` line (2,000).
 pub const GREP_LINE_MAX_BYTES: usize = 2_000;
 
+/// Maximum UTF-8 byte length of one state item handed to `tools.decide`
+/// (32 KiB).
+pub const DECIDE_STATE_ITEM_LIMIT_BYTES: usize = 32 * 1024;
+
+/// Maximum number of `tools.decide` calls one script run may make (4).
+pub const DECIDE_CALL_LIMIT_PER_RUN: usize = 4;
+
 /// Per-phase capability set and root directory confinement for [`ScriptEngine`].
 ///
 /// `Phase::Code` receives all six bindings (`read`, `write`, `replace`, `list`,
 /// `grep`, `diff`); every other phase (`Phase::Plan`, `Phase::Spec`,
 /// `Phase::Tickets`, `Phase::Summary`) receives only the read-only bindings
 /// (`read`, `list`, `grep`, `diff`), making their read-only contract true by
-/// construction.
+/// construction. `Phase::Diagnose` alone additionally carries
+/// [`artifact_access`](Self::artifact_access), a non-writable flag scoping its
+/// read-only bindings to the run artifacts it is meant to inspect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
     /// The project root to which every filesystem and git operation is confined.
     pub root: PathBuf,
     /// Whether mutating filesystem bindings (`write`, `replace`) are exposed.
     pub writable: bool,
+    /// Whether the read-only bindings may reach the run's artifacts. Granted to
+    /// `Phase::Diagnose` only; never implies write access.
+    pub artifact_access: bool,
+    /// The decision runner behind `tools.decide`, when this run is allowed to
+    /// ask for decisions. `None` keeps `decide` out of the `tools` object
+    /// entirely, so capabilities without a handle expose exactly the bindings
+    /// they exposed before decision support existed.
+    pub decision_handle: Option<crate::llm::decisions::DecisionHandle>,
 }
 
 impl Capabilities {
@@ -59,6 +77,8 @@ impl Capabilities {
         Self {
             root,
             writable: matches!(phase, Phase::Code),
+            artifact_access: matches!(phase, Phase::Diagnose),
+            decision_handle: None,
         }
     }
 
@@ -67,6 +87,8 @@ impl Capabilities {
         Self {
             root: root.into(),
             writable: false,
+            artifact_access: false,
+            decision_handle: None,
         }
     }
 
@@ -76,12 +98,33 @@ impl Capabilities {
         Self {
             root: root.into(),
             writable: true,
+            artifact_access: false,
+            decision_handle: None,
         }
     }
 
-    /// Override the root directory while preserving the phase's write capability.
+    /// Override the root directory while preserving the phase's write and
+    /// artifact-access capabilities.
     pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.root = root.into();
+        self
+    }
+
+    /// Grant or revoke artifact access without changing the write capability or
+    /// the root. Used by tests to exercise both directions of the flag.
+    pub fn with_artifact_access(mut self, enabled: bool) -> Self {
+        self.artifact_access = enabled;
+        self
+    }
+
+    /// Attach or clear the decision handle. `Some` exposes `tools.decide`,
+    /// `None` removes it, and every other capability field -- root, write
+    /// access and artifact access -- is left untouched in both directions.
+    pub fn with_decision_handle(
+        mut self,
+        handle: Option<crate::llm::decisions::DecisionHandle>,
+    ) -> Self {
+        self.decision_handle = handle;
         self
     }
 }
@@ -221,11 +264,28 @@ impl ScriptEngine for QuickJsEngine {
         })?;
         runtime.set_memory_limit(self.memory_limit);
 
+        // Per-run cells shared with the tool bindings: the accumulated host-I/O
+        // deadline offset and the number of decide calls made so far. Both
+        // start at zero for every fresh run.
+        let host_io_offset: Arc<Mutex<Duration>> = Arc::new(Mutex::new(Duration::ZERO));
+        let decide_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+
+        // The interrupt handler charges host-I/O time against the wall-clock
+        // deadline: it starts from this run's start instant, adds the base
+        // deadline and the host time already spent in decide calls. The lock
+        // is held only for the comparison, and a poisoned lock counts as zero
+        // so the handler itself never panics.
         let timed_out = Arc::new(AtomicBool::new(false));
         let timed_out_flag = Arc::clone(&timed_out);
-        let deadline = Instant::now() + self.deadline;
+        let start = Instant::now();
+        let base_deadline = self.deadline;
+        let interrupt_offset = Arc::clone(&host_io_offset);
         runtime.set_interrupt_handler(Some(Box::new(move || {
-            if Instant::now() >= deadline {
+            let offset = interrupt_offset
+                .lock()
+                .map(|offset| *offset)
+                .unwrap_or(Duration::ZERO);
+            if Instant::now() >= start + base_deadline + offset {
                 timed_out_flag.store(true, Ordering::Relaxed);
                 true
             } else {
@@ -242,7 +302,7 @@ impl ScriptEngine for QuickJsEngine {
         let raw_output = context.with(|ctx| -> Result<String, String> {
             install_console(&ctx, Arc::clone(&logs))
                 .map_err(|e| format_script_error(format!("failed to install console: {e}")))?;
-            install_tools(&ctx, caps)
+            install_tools(&ctx, caps, decide_calls, host_io_offset)
                 .map_err(|e| format_script_error(format!("failed to install tools: {e}")))?;
 
             let value = evaluate_script(&ctx, code, &timed_out, self.deadline, self.memory_limit)?;
@@ -424,7 +484,17 @@ impl<'js> IntoJs<'js> for GrepMatch {
 }
 
 /// Install the `tools` namespace on `globalThis` according to `caps`.
-fn install_tools<'js>(ctx: &Ctx<'js>, caps: &Capabilities) -> rquickjs::Result<()> {
+///
+/// `tools.decide` is installed only when `caps` carries a decision handle;
+/// without one the namespace is byte-for-byte the pre-decision binding set.
+/// The per-run cells are threaded through so the binding can charge host-I/O
+/// time and decide calls against this run's budget.
+fn install_tools<'js>(
+    ctx: &Ctx<'js>,
+    caps: &Capabilities,
+    decide_calls: Arc<Mutex<usize>>,
+    host_io_offset: Arc<Mutex<Duration>>,
+) -> rquickjs::Result<()> {
     let tools = Object::new(ctx.clone())?;
 
     let read_root = caps.root.clone();
@@ -446,19 +516,21 @@ fn install_tools<'js>(ctx: &Ctx<'js>, caps: &Capabilities) -> rquickjs::Result<(
     )?;
 
     let list_root = caps.root.clone();
+    let list_artifact_access = caps.artifact_access;
     tools.set(
         "list",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'_>, glob: Opt<Option<String>>| -> rquickjs::Result<Vec<String>> {
                 let glob = glob.0.flatten();
-                host_list(&list_root, glob.as_deref())
+                host_list_with_access(&list_root, glob.as_deref(), list_artifact_access)
                     .map_err(|e| Exception::throw_message(&ctx, &e))
             },
         )?,
     )?;
 
     let grep_root = caps.root.clone();
+    let grep_artifact_access = caps.artifact_access;
     tools.set(
         "grep",
         Function::new(
@@ -468,7 +540,7 @@ fn install_tools<'js>(ctx: &Ctx<'js>, caps: &Capabilities) -> rquickjs::Result<(
                   glob: Opt<Option<String>>|
                   -> rquickjs::Result<Vec<GrepMatch>> {
                 let glob = glob.0.flatten();
-                host_grep(&grep_root, &pattern, glob.as_deref())
+                host_grep_with_access(&grep_root, &pattern, glob.as_deref(), grep_artifact_access)
                     .map_err(|e| Exception::throw_message(&ctx, &e))
             },
         )?,
@@ -479,8 +551,13 @@ fn install_tools<'js>(ctx: &Ctx<'js>, caps: &Capabilities) -> rquickjs::Result<(
         "diff",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'_>| -> rquickjs::Result<String> {
-                host_diff(&diff_root).map_err(|e| Exception::throw_message(&ctx, &e))
+            move |ctx: Ctx<'_>, path: Opt<Option<String>>| -> rquickjs::Result<String> {
+                let path = path.0.flatten();
+                match path {
+                    None => host_diff(&diff_root),
+                    Some(path) => host_diff_scoped(&diff_root, Some(&path)),
+                }
+                .map_err(|e| Exception::throw_message(&ctx, &e))
             },
         )?,
     )?;
@@ -515,8 +592,336 @@ fn install_tools<'js>(ctx: &Ctx<'js>, caps: &Capabilities) -> rquickjs::Result<(
         )?;
     }
 
+    if let Some(decision_handle) = caps.decision_handle.clone() {
+        let decide_calls = Arc::clone(&decide_calls);
+        let host_io_offset = Arc::clone(&host_io_offset);
+        tools.set(
+            "decide",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      states: Value<'js>,
+                      questions: Value<'js>|
+                      -> rquickjs::Result<Value<'js>> {
+                    // Charge the per-run call budget first: the fifth call is
+                    // rejected before any other guardrail runs. Host-I/O
+                    // accounting stays untouched by validation failures.
+                    let call_count = {
+                        let mut calls = decide_calls
+                            .lock()
+                            .expect("the decide call counter is never poisoned");
+                        *calls += 1;
+                        *calls
+                    };
+                    if call_count > DECIDE_CALL_LIMIT_PER_RUN {
+                        return Err(Exception::throw_message(
+                            &ctx,
+                            &format!(
+                                "tools.decide: at most {DECIDE_CALL_LIMIT_PER_RUN} decide calls are allowed in a single script run"
+                            ),
+                        ));
+                    }
+                    let parsed_states = parse_decide_states(&ctx, &states)
+                        .map_err(|error| Exception::throw_message(&ctx, &error))?;
+                    let parsed_questions = parse_decide_questions(&questions)
+                        .map_err(|error| Exception::throw_message(&ctx, &error))?;
+                    let results = host_decide(
+                        &decision_handle,
+                        &parsed_states,
+                        &parsed_questions,
+                        &host_io_offset,
+                    );
+                    let converted = convert_decide_results(&results, parsed_states.len());
+                    let serialized = serde_json::to_string(&converted).map_err(|error| {
+                        Exception::throw_message(
+                            &ctx,
+                            &format!(
+                                "tools.decide: failed to encode the decision results: {error}"
+                            ),
+                        )
+                    })?;
+                    ctx.json_parse(serialized).map_err(|error| {
+                        Exception::throw_message(
+                            &ctx,
+                            &format!(
+                                "tools.decide: failed to convert the decision results to JavaScript: {error}"
+                            ),
+                        )
+                    })
+                },
+            )?,
+        )?;
+    }
+
     ctx.globals().set("tools", tools)?;
     Ok(())
+}
+
+/// Run one decision batch, charging its host time to the run's deadline
+/// offset. The runner's results are returned unchanged; only the measured
+/// elapsed time is added, and only after the call has actually run.
+fn host_decide(
+    handle: &DecisionHandle,
+    states: &[serde_json::Value],
+    questions: &[DecisionQuestion],
+    host_io_offset: &Arc<Mutex<Duration>>,
+) -> Vec<Result<DecisionResponse, String>> {
+    let started = Instant::now();
+    let results = handle.decide_batch(states, questions);
+    let elapsed = started.elapsed();
+    if let Ok(mut offset) = host_io_offset.lock() {
+        *offset += elapsed;
+    }
+    results
+}
+
+/// Parse and validate the "states" argument of "tools.decide".
+///
+/// The argument must be an array of 8..=64 JSON-serializable objects, each at
+/// most DECIDE_STATE_ITEM_LIMIT_BYTES of serialized UTF-8. The states keep
+/// their input order and reach the runner only after every item has passed.
+fn parse_decide_states<'js>(
+    ctx: &Ctx<'js>,
+    states: &Value<'js>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let Some(array) = states.as_array() else {
+        return Err("tools.decide: states must be an array of state objects".to_string());
+    };
+
+    let count = array.len();
+    if count < crate::llm::decisions::MIN_DECIDE_BATCH_ITEMS {
+        return Err(format!(
+            "tools.decide: batch must contain at least {} states (got {count}); inspect small candidate sets directly in JavaScript or with the existing read/search tools",
+            crate::llm::decisions::MIN_DECIDE_BATCH_ITEMS
+        ));
+    }
+    if count > crate::llm::decisions::MAX_DECIDE_BATCH_ITEMS {
+        return Err(format!(
+            "tools.decide: batch must contain at most {} states (got {count})",
+            crate::llm::decisions::MAX_DECIDE_BATCH_ITEMS
+        ));
+    }
+
+    let mut parsed = Vec::with_capacity(count);
+    for index in 0..count {
+        let item: Value<'_> = array
+            .get(index)
+            .map_err(|_| non_object_state_error(index))?;
+        let Some(serialized) = ctx
+            .json_stringify(item)
+            .map_err(|_| non_object_state_error(index))?
+        else {
+            return Err(non_object_state_error(index));
+        };
+        let text = serialized
+            .to_string()
+            .map_err(|_| non_object_state_error(index))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|_| non_object_state_error(index))?;
+        if !value.is_object() {
+            return Err(non_object_state_error(index));
+        }
+        let size = text.len();
+        if size > DECIDE_STATE_ITEM_LIMIT_BYTES {
+            return Err(format!(
+                "tools.decide: state at index {index} is {size} bytes serialized, which exceeds the {DECIDE_STATE_ITEM_LIMIT_BYTES}-byte per-state limit"
+            ));
+        }
+        parsed.push(value);
+    }
+
+    Ok(parsed)
+}
+
+/// The rejection shape for a state item that is not a serializable object.
+fn non_object_state_error(index: usize) -> String {
+    format!("tools.decide: state at index {index} must be a JSON-serializable object")
+}
+
+/// Parse and validate the "questions" argument of "tools.decide".
+///
+/// The argument must be a non-empty object whose keys are question ids and
+/// whose values are one of the three question definitions. The rquickjs object
+/// is iterated directly so the caller's key order reaches the runner unchanged.
+fn parse_decide_questions(questions: &Value<'_>) -> Result<Vec<DecisionQuestion>, String> {
+    const SHAPE: &str = "tools.decide: questions must be a non-empty object mapping question ids to question definitions";
+
+    if questions.is_array() {
+        return Err(SHAPE.to_string());
+    }
+    let Some(object) = questions.as_object() else {
+        return Err(SHAPE.to_string());
+    };
+    if object.is_empty() {
+        return Err(SHAPE.to_string());
+    }
+
+    let entries = object.props::<String, Value<'_>>();
+    let mut parsed = Vec::new();
+    for entry in entries {
+        let (id, definition) = entry.map_err(|_| SHAPE.to_string())?;
+        parsed.push(parse_decide_question(&id, &definition)?);
+    }
+
+    Ok(parsed)
+}
+
+/// Parse one question definition under its caller-supplied id.
+fn parse_decide_question(id: &str, definition: &Value<'_>) -> Result<DecisionQuestion, String> {
+    let invalid = || {
+        format!(
+            "tools.decide: question \"{id}\" must have type \"bool\", \"choice\", or \"score\" with its required fields"
+        )
+    };
+
+    let Some(object) = definition.as_object() else {
+        return Err(invalid());
+    };
+    let instructions = non_empty_string_field(object, "instructions").ok_or_else(invalid)?;
+    let kind = string_field(object, "type").ok_or_else(invalid)?;
+
+    match kind.as_str() {
+        "bool" => {
+            let true_criteria =
+                non_empty_string_field(object, "true_criteria").ok_or_else(invalid)?;
+            let false_criteria =
+                non_empty_string_field(object, "false_criteria").ok_or_else(invalid)?;
+            Ok(DecisionQuestion::Bool {
+                name: id.to_string(),
+                instructions,
+                true_criteria,
+                false_criteria,
+            })
+        }
+        "choice" => {
+            let choices_value = object
+                .get::<_, Value<'_>>("choices")
+                .map_err(|_| invalid())?;
+            let Some(choices_object) = choices_value.as_object() else {
+                return Err(invalid());
+            };
+            if choices_object.is_empty() {
+                return Err(invalid());
+            }
+            let entries = choices_object.props::<String, Value<'_>>();
+            let mut choices = Vec::new();
+            for entry in entries {
+                let (value, description) = entry.map_err(|_| invalid())?;
+                let Some(description) = string_value(&description).filter(|text| !text.is_empty())
+                else {
+                    return Err(invalid());
+                };
+                choices.push((value, description));
+            }
+            Ok(DecisionQuestion::Choice {
+                name: id.to_string(),
+                instructions,
+                choices,
+            })
+        }
+        "score" => {
+            let criteria_value = object
+                .get::<_, Value<'_>>("criteria")
+                .map_err(|_| invalid())?;
+            let Some(criteria_array) = criteria_value.as_array() else {
+                return Err(invalid());
+            };
+            if criteria_array.is_empty() {
+                return Err(invalid());
+            }
+            let mut criteria = Vec::new();
+            for index in 0..criteria_array.len() {
+                let criterion: Value<'_> = criteria_array.get(index).map_err(|_| invalid())?;
+                let Some(criterion) = string_value(&criterion).filter(|text| !text.is_empty())
+                else {
+                    return Err(invalid());
+                };
+                criteria.push(criterion);
+            }
+            Ok(DecisionQuestion::Score {
+                name: id.to_string(),
+                instructions,
+                criteria,
+            })
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// The text of an object field when it is a non-empty string.
+fn non_empty_string_field<'js>(object: &Object<'js>, field: &str) -> Option<String> {
+    let value: Value<'js> = object.get(field).ok()?;
+    string_value(&value).filter(|text| !text.is_empty())
+}
+
+/// The text of an object field when it is a string.
+fn string_field(object: &Object<'_>, field: &str) -> Option<String> {
+    let value: Value<'_> = object.get(field).ok()?;
+    string_value(&value)
+}
+
+/// The text of a value when it is a string.
+fn string_value(value: &Value<'_>) -> Option<String> {
+    value.as_string()?.to_string().ok()
+}
+
+/// Convert the runner's per-item results into the index-aligned JavaScript
+/// result array, exactly `expected_len` entries long.
+///
+/// A success carries its whole answer set keyed by question id and is marked
+/// `ok: true`; a failure carries the runner's string unchanged under
+/// `ok: false`. Missing indices become locally generated per-item failures so
+/// one item never fails the batch, and results beyond the input length are
+/// ignored.
+fn convert_decide_results(
+    results: &[Result<DecisionResponse, String>],
+    expected_len: usize,
+) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = (0..expected_len)
+        .map(|index| match results.get(index) {
+            Some(Ok(response)) => {
+                let answers: serde_json::Map<String, serde_json::Value> = response
+                    .answers
+                    .iter()
+                    .map(|(id, answer)| (id.clone(), convert_decision_answer(answer)))
+                    .collect();
+                serde_json::json!({ "ok": true, "answers": answers })
+            }
+            Some(Err(error)) => serde_json::json!({ "ok": false, "error": error }),
+            None => serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "tools.decide: decision runner returned no result for state at index {index}"
+                ),
+            }),
+        })
+        .collect();
+    serde_json::Value::Array(entries)
+}
+
+/// Convert one decoded answer into the JavaScript-facing answer object, with
+/// the runner's numeric values carried through unchanged.
+fn convert_decision_answer(answer: &DecisionAnswer) -> serde_json::Value {
+    match answer {
+        DecisionAnswer::Bool { probability } => {
+            serde_json::json!({ "type": "bool", "probability": probability })
+        }
+        DecisionAnswer::Choice {
+            choice,
+            confidence,
+            probabilities,
+        } => serde_json::json!({
+            "type": "choice",
+            "choice": choice,
+            "confidence": confidence,
+            "probabilities": probabilities,
+        }),
+        DecisionAnswer::Score { score, confidence } => serde_json::json!({
+            "type": "score",
+            "score": score,
+            "confidence": confidence,
+        }),
+    }
 }
 
 /// Resolve a relative path under `root`, rejecting empty paths, absolute paths,
@@ -925,6 +1330,52 @@ pub fn host_replace(root: &Path, path: &str, old_text: &str, new_text: &str) -> 
     fs::write(&resolved, updated).map_err(|e| format!("tools.replace(`{path}`): {e}"))
 }
 
+/// Strip every leading `./` component so an explicitly relative artifact glob
+/// is recognized however many times the caller prefixes it.
+fn strip_leading_dot_slashes(path: &str) -> &str {
+    let mut stripped = path;
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
+    stripped
+}
+
+/// Whether `glob` names the `.ejaj/` run-artifact directory itself or a path
+/// inside it, once repeated `./` prefixes are removed.
+fn is_explicit_artifact_glob(glob: &str) -> bool {
+    let stripped = strip_leading_dot_slashes(glob);
+    stripped == RUN_ARTIFACT_DIR
+        || stripped
+            .strip_prefix(RUN_ARTIFACT_DIR)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether `path` is the artifact directory's own `.gitignore`, which is
+/// bookkeeping rather than a run artifact and is never revealed, however many
+/// `./` prefixes the caller's glob or Git's output carries.
+fn is_artifact_ignore_file(path: &str) -> bool {
+    let stripped = strip_leading_dot_slashes(path);
+    stripped
+        .strip_prefix(RUN_ARTIFACT_DIR)
+        .is_some_and(|rest| rest == "/.gitignore")
+}
+
+/// `tools.list(glob?)` with the phase capability applied: an explicit artifact
+/// glob reveals the run artifacts only when `artifact_access` is granted;
+/// every other call keeps the ordinary exclusion.
+fn host_list_with_access(
+    root: &Path,
+    glob: Option<&str>,
+    artifact_access: bool,
+) -> Result<Vec<String>, String> {
+    match glob.filter(|g| !g.is_empty()) {
+        Some(pattern) if artifact_access && is_explicit_artifact_glob(pattern) => {
+            host_list_artifacts(root, pattern)
+        }
+        _ => host_list(root, glob),
+    }
+}
+
 /// `tools.list(glob?)`: list tracked and untracked-not-ignored files using
 /// `git ls-files --cached --others --exclude-standard`.
 ///
@@ -970,6 +1421,60 @@ pub fn host_list(root: &Path, glob: Option<&str>) -> Result<Vec<String>, String>
         .filter(|line| !is_run_artifact(line))
         .map(str::to_string)
         .collect())
+}
+
+/// `tools.list(glob)` for an explicit artifact glob: list tracked, untracked
+/// and ignored files under `.ejaj/` with `git ls-files --cached --others`
+/// (deliberately *without* `--exclude-standard`) and no artifact exclusion.
+/// The command only reads, so the repository is left exactly as it was.
+fn host_list_artifacts(root: &Path, glob: &str) -> Result<Vec<String>, String> {
+    validate_glob(glob)?;
+    if !root.join(RUN_ARTIFACT_DIR).is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .args(["ls-files", "--cached", "--others"]);
+    cmd.arg("--").arg(glob);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("tools.list: failed to run `git ls-files`: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "tools.list: `git ls-files` exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter(|line| !is_artifact_ignore_file(line))
+        .map(str::to_string)
+        .collect())
+}
+
+/// `tools.grep(pattern, glob?)` with the phase capability applied: an explicit
+/// artifact glob searches the run artifacts only when `artifact_access` is
+/// granted; every other call keeps the ordinary exclusion.
+fn host_grep_with_access(
+    root: &Path,
+    pattern: &str,
+    glob: Option<&str>,
+    artifact_access: bool,
+) -> Result<Vec<GrepMatch>, String> {
+    match glob.filter(|g| !g.is_empty()) {
+        Some(glob_pattern) if artifact_access && is_explicit_artifact_glob(glob_pattern) => {
+            host_grep_artifacts(root, pattern, glob_pattern)
+        }
+        _ => host_grep(root, pattern, glob),
+    }
 }
 
 /// `tools.grep(pattern, glob?)`: search tracked and untracked-not-ignored files
@@ -1060,6 +1565,75 @@ fn host_grep(root: &Path, pattern: &str, glob: Option<&str>) -> Result<Vec<GrepM
     Ok(results)
 }
 
+/// `tools.grep(pattern, glob)` for an explicit artifact glob: search tracked,
+/// untracked and ignored files under `.ejaj/` with `git grep --no-index`, which
+/// reads the working tree directly and therefore sees artifacts the index and
+/// the ignore rules hide. The glob and the pattern are validated before Git
+/// runs, an absent artifact directory is an empty result, and the ordinary
+/// match-count and per-line caps still apply.
+fn host_grep_artifacts(root: &Path, pattern: &str, glob: &str) -> Result<Vec<GrepMatch>, String> {
+    if pattern.is_empty() {
+        return Err("tools.grep: `pattern` must not be empty".to_string());
+    }
+    validate_glob(glob)?;
+    if !root.join(RUN_ARTIFACT_DIR).is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root).args([
+        "grep",
+        "--no-index",
+        "-n",
+        "-z",
+        "-I",
+        "--no-color",
+        "-e",
+        pattern,
+    ]);
+    cmd.arg("--").arg(glob);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("tools.grep: failed to run `git grep`: {e}"))?;
+
+    match output.status.code() {
+        Some(0) => {}
+        // `git grep` exits 1 when no lines matched.
+        Some(1) => return Ok(Vec::new()),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "tools.grep: `git grep` exited with {}: {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut results = Vec::new();
+    for line in stdout.lines() {
+        // Stop materializing records as soon as the cap is reached: the
+        // remaining output is never parsed and no further `GrepMatch` is built.
+        if results.len() >= GREP_MATCH_LIMIT {
+            break;
+        }
+        if let Some((path, rest)) = line.split_once('\0')
+            && let Some((line_no, text)) = rest.split_once('\0')
+            && let Ok(parsed_line) = line_no.parse::<usize>()
+            && !is_artifact_ignore_file(path)
+        {
+            results.push(GrepMatch {
+                path: path.to_string(),
+                line: parsed_line,
+                text: cap_grep_line(text, GREP_LINE_MAX_BYTES),
+            });
+        }
+    }
+    Ok(results)
+}
+
 /// Retain at most `limit` UTF-8 bytes of one matched line, stopping at a
 /// character boundary, and append the exact additive omission marker when the
 /// source line is longer. The marker is not part of the retained-content cap.
@@ -1114,6 +1688,9 @@ fn is_run_artifact(path: &str) -> bool {
     path == ".ejaj" || path.starts_with(".ejaj/")
 }
 
+/// The run-artifact directory, as it appears at the repository root.
+const RUN_ARTIFACT_DIR: &str = ".ejaj";
+
 /// The pathspec that keeps every `.ejaj/` run artifact out of discovery and
 /// diff output.
 const RUN_ARTIFACT_PATHSPEC: &str = ":(exclude).ejaj";
@@ -1131,8 +1708,18 @@ const WHOLE_TREE_PATHSPEC: &str = ".";
 /// command runs with `GIT_OPTIONAL_LOCKS=0`, so even the index is left exactly
 /// as it was -- and nothing is staged, stashed or written.
 pub fn host_diff(root: &Path) -> Result<String, String> {
-    let mut text = tracked_diff(root)?;
-    for path in untracked_paths(root)? {
+    host_diff_scoped(root, None)
+}
+
+/// `tools.diff(path?)`: the change set of one file or directory prefix when a
+/// path is given, and the whole repository change set when it is not.
+pub fn host_diff_scoped(root: &Path, path: Option<&str>) -> Result<String, String> {
+    let pathspec = match path {
+        Some(raw_path) => Some(validate_scoped_diff_path(root, raw_path)?),
+        None => None,
+    };
+    let mut text = tracked_diff(root, pathspec.as_deref())?;
+    for path in untracked_paths(root, pathspec.as_deref())? {
         if is_run_artifact(&path) {
             continue;
         }
@@ -1141,10 +1728,44 @@ pub fn host_diff(root: &Path) -> Result<String, String> {
     Ok(text)
 }
 
+/// Repository-root directories a scoped diff may never name: the version
+/// control store, the build output, and the run artifacts. Only an exact first
+/// component is forbidden, so ordinary siblings that merely share a name
+/// prefix still scope normally.
+const FORBIDDEN_DIFF_ROOTS: [&str; 3] = [".git", "target", RUN_ARTIFACT_DIR];
+
+/// Validate a `tools.diff(path)` argument through `resolve_confined_path` and
+/// return it as a normalized repository-relative pathspec: `./` components are
+/// dropped and the components are joined with `/`.
+///
+/// A path whose first normalized component is a forbidden root directory is
+/// rejected here, before any git subprocess runs, and the diff prefix names the
+/// rejected path. Artifact access never widens this: `tools.diff` always
+/// excludes the run artifacts.
+fn validate_scoped_diff_path(root: &Path, raw_path: &str) -> Result<String, String> {
+    resolve_confined_path(root, raw_path).map_err(|e| format!("tools.diff: {e}"))?;
+
+    let normalized: Vec<String> = Path::new(raw_path)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if let Some(first) = normalized.first()
+        && FORBIDDEN_DIFF_ROOTS.contains(&first.as_str())
+    {
+        return Err(format!(
+            "tools.diff: path `{raw_path}` is inside the forbidden `{first}` directory"
+        ));
+    }
+    Ok(normalized.join("/"))
+}
+
 /// Every tracked change -- staged and unstaged -- as one unified diff against
 /// `HEAD`. A repository with no commit yet has no `HEAD` to compare with, so
 /// the staged and the unstaged halves are asked for separately instead.
-fn tracked_diff(root: &Path) -> Result<String, String> {
+fn tracked_diff(root: &Path, pathspec: Option<&str>) -> Result<String, String> {
     let has_head = git_read(root)
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .output()
@@ -1153,48 +1774,37 @@ fn tracked_diff(root: &Path) -> Result<String, String> {
         .success();
 
     if has_head {
-        return git_stdout(
-            root,
-            &[
-                "diff",
-                "HEAD",
-                "--no-color",
-                "--no-ext-diff",
-                "--",
-                RUN_ARTIFACT_PATHSPEC,
-            ],
-        );
+        return git_stdout(root, &diff_args(&["diff", "HEAD"], pathspec));
     }
 
-    let mut text = git_stdout(
-        root,
-        &[
-            "diff",
-            "--cached",
-            "--no-color",
-            "--no-ext-diff",
-            "--",
-            RUN_ARTIFACT_PATHSPEC,
-        ],
-    )?;
-    text.push_str(&git_stdout(
-        root,
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--",
-            RUN_ARTIFACT_PATHSPEC,
-        ],
-    )?);
+    let mut text = git_stdout(root, &diff_args(&["diff", "--cached"], pathspec))?;
+    text.push_str(&git_stdout(root, &diff_args(&["diff"], pathspec))?);
     Ok(text)
+}
+
+/// One `git diff` argument list: the command prefix, the caller's optional
+/// pathspec, and the run-artifact exclusion that always applies.
+fn diff_args<'a>(prefix: &[&'a str], pathspec: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(prefix.len() + 5);
+    args.extend_from_slice(prefix);
+    args.extend_from_slice(&["--no-color", "--no-ext-diff", "--"]);
+    if let Some(pathspec) = pathspec {
+        args.push(pathspec);
+    }
+    args.push(RUN_ARTIFACT_PATHSPEC);
+    args
 }
 
 /// Every untracked file that is not ignored, as `git ls-files --others
 /// --exclude-standard` reports it. The list is read NUL-separated so a path
 /// with a space or a non-ASCII character survives verbatim.
-fn untracked_paths(root: &Path) -> Result<Vec<String>, String> {
-    let stdout = git_stdout(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+fn untracked_paths(root: &Path, pathspec: Option<&str>) -> Result<Vec<String>, String> {
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+    if let Some(pathspec) = pathspec {
+        args.push("--");
+        args.push(pathspec);
+    }
+    let stdout = git_stdout(root, &args)?;
     Ok(stdout
         .split('\0')
         .filter(|path| !path.is_empty())
@@ -1252,6 +1862,12 @@ fn new_file_diff(root: &Path, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::TokenUsage;
+    use crate::llm::decisions::{
+        DecisionAnswer, DecisionHandle, DecisionQuestion, DecisionResponse, DecisionRunner,
+    };
+    use serde_json::Value as JsonValue;
+    use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
 
     /// Create a fresh temporary directory for one test.
@@ -1464,6 +2080,552 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// A single-file ask returns the staged and the unstaged half of that file
+    /// only -- and, when the file is untracked, its new-file rendering -- with
+    /// no other path's name or hunk alongside it.
+    #[test]
+    fn when_diff_given_single_file_path_then_returns_only_that_files_changes() {
+        let dir = scratch_dir("diff-scoped-file");
+        init_git_repo(&dir);
+        fs::write(dir.join("alpha.txt"), "alpha\n").unwrap();
+        fs::write(dir.join("beta.txt"), "beta\n").unwrap();
+        fs::write(dir.join("other.txt"), "other\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        // A staged and then a further unstaged change to one file.
+        fs::write(dir.join("alpha.txt"), "alpha\nstaged line\n").unwrap();
+        run_git(&dir, &["add", "alpha.txt"]);
+        fs::write(dir.join("alpha.txt"), "alpha\nstaged line\nunstaged line\n").unwrap();
+        // A staged change to another tracked file.
+        fs::write(dir.join("beta.txt"), "beta\nbeta staged\n").unwrap();
+        run_git(&dir, &["add", "beta.txt"]);
+        // A change to a third tracked file.
+        fs::write(dir.join("other.txt"), "other\nother changed\n").unwrap();
+        // An untracked file.
+        fs::write(dir.join("fresh.txt"), "fresh content\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let alpha = engine
+            .run("return tools.diff('alpha.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(alpha.contains("alpha.txt"), "{alpha}");
+        assert!(alpha.contains("+staged line"), "{alpha}");
+        assert!(alpha.contains("+unstaged line"), "{alpha}");
+        assert!(!alpha.contains("beta.txt"), "{alpha}");
+        assert!(!alpha.contains("other.txt"), "{alpha}");
+        assert!(!alpha.contains("fresh.txt"), "{alpha}");
+
+        let beta = engine
+            .run("return tools.diff(\"beta.txt\");", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(beta.contains("+beta staged"), "{beta}");
+        assert!(!beta.contains("alpha.txt"), "{beta}");
+
+        let fresh = engine
+            .run("return tools.diff('fresh.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(
+            fresh.contains("new file mode") || fresh.contains("--- /dev/null"),
+            "{fresh}"
+        );
+        assert!(fresh.contains("+++ b/fresh.txt"), "{fresh}");
+        assert!(fresh.contains("+fresh content"), "{fresh}");
+        assert!(!fresh.contains("alpha.txt"), "{fresh}");
+        assert!(!fresh.contains("beta.txt"), "{fresh}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The zero-argument form and an explicitly undefined argument are the same
+    /// call: both stay byte-identical to the unscoped host function.
+    #[test]
+    fn when_diff_given_no_or_undefined_argument_then_matches_unscoped_output() {
+        let dir = scratch_dir("diff-unscoped-regression");
+        init_git_repo(&dir);
+        fs::write(dir.join("tracked.txt"), "before\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(dir.join("tracked.txt"), "before\nafter\n").unwrap();
+        fs::write(dir.join("untracked.txt"), "new content\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+        let no_argument = engine
+            .run("return tools.diff();", &caps)
+            .expect("tools.diff should succeed");
+        let undefined_argument = engine
+            .run("return tools.diff(undefined);", &caps)
+            .expect("tools.diff should succeed");
+        let unscoped = host_diff(&dir).expect("host_diff should succeed");
+
+        assert_eq!(no_argument, undefined_argument);
+        assert_eq!(no_argument, unscoped);
+        assert!(no_argument.contains("+after"), "{no_argument}");
+        assert!(no_argument.contains("+new content"), "{no_argument}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A directory prefix scopes the change set to everything under it, a
+    /// `./`-prefixed file path names just that file, and a clean or
+    /// non-matching path yields an empty change set rather than an error.
+    #[test]
+    fn when_diff_given_directory_or_dot_slash_prefix_then_returns_only_scoped_changes() {
+        let dir = scratch_dir("diff-scoped-prefix");
+        init_git_repo(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("src/a.txt"), "a\n").unwrap();
+        fs::write(dir.join("src/b.txt"), "b\n").unwrap();
+        fs::write(dir.join("docs/c.txt"), "c\n").unwrap();
+        fs::write(dir.join("clean.txt"), "clean\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(dir.join("src/a.txt"), "a\na changed\n").unwrap();
+        fs::write(dir.join("src/b.txt"), "b\nb changed\n").unwrap();
+        fs::write(dir.join("docs/c.txt"), "c\nc changed\n").unwrap();
+        fs::write(dir.join("src/untracked.txt"), "src untracked\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let by_directory = engine
+            .run("return tools.diff('src');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(by_directory.contains("src/a.txt"), "{by_directory}");
+        assert!(by_directory.contains("+a changed"), "{by_directory}");
+        assert!(by_directory.contains("src/b.txt"), "{by_directory}");
+        assert!(by_directory.contains("+b changed"), "{by_directory}");
+        assert!(by_directory.contains("src/untracked.txt"), "{by_directory}");
+        assert!(by_directory.contains("+src untracked"), "{by_directory}");
+        assert!(!by_directory.contains("docs/c.txt"), "{by_directory}");
+        assert!(!by_directory.contains("clean.txt"), "{by_directory}");
+
+        let by_dot_slash_file = engine
+            .run("return tools.diff('./src/a.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(
+            by_dot_slash_file.contains("src/a.txt"),
+            "{by_dot_slash_file}"
+        );
+        assert!(
+            by_dot_slash_file.contains("+a changed"),
+            "{by_dot_slash_file}"
+        );
+        assert!(
+            !by_dot_slash_file.contains("src/b.txt"),
+            "{by_dot_slash_file}"
+        );
+        assert!(
+            !by_dot_slash_file.contains("docs/c.txt"),
+            "{by_dot_slash_file}"
+        );
+
+        let clean = engine
+            .run("return tools.diff('clean.txt');", &caps)
+            .expect("a clean path is not an error");
+        assert_eq!(clean, "");
+
+        let non_matching = engine
+            .run("return tools.diff('does-not-exist.txt');", &caps)
+            .expect("a non-matching path is not an error");
+        assert_eq!(non_matching, "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Scoped reads are stable and read-only: repeating one returns the same
+    /// bytes and leaves the working tree, the index and the status untouched.
+    #[test]
+    fn when_diff_given_repeated_scoped_calls_then_returns_identical_output_and_leaves_repository_untouched()
+     {
+        let dir = scratch_dir("diff-scoped-read-only");
+        init_git_repo(&dir);
+        fs::write(dir.join("changed.txt"), "before\n").unwrap();
+        fs::write(dir.join("staged.txt"), "before\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(dir.join("changed.txt"), "before\nafter\n").unwrap();
+        fs::write(dir.join("staged.txt"), "staged change\n").unwrap();
+        run_git(&dir, &["add", "staged.txt"]);
+
+        let before_state = repo_state(&dir);
+        let before_index = fs::read(dir.join(".git/index")).unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+        let first = engine
+            .run("return tools.diff('changed.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        let second = engine
+            .run("return tools.diff('changed.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+
+        assert_eq!(first, second);
+        assert!(first.contains("+after"), "{first}");
+        assert!(!first.contains("staged.txt"), "{first}");
+        assert_eq!(
+            repo_state(&dir),
+            before_state,
+            "the scoped diff modified the repository status"
+        );
+        assert_eq!(
+            fs::read(dir.join(".git/index")).unwrap(),
+            before_index,
+            "the scoped diff rewrote the index"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("changed.txt")).unwrap(),
+            "before\nafter\n",
+            "the scoped diff rewrote a working-tree file"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Before the first commit there is no `HEAD`: the staged half, the
+    /// unstaged half and the untracked rendering are each carried for a scoped
+    /// path, and the unscoped form carries the same content.
+    #[test]
+    fn when_diff_given_no_commit_yet_then_scoped_covers_staged_unstaged_and_untracked() {
+        let dir = scratch_dir("diff-scoped-no-head");
+        init_git_repo(&dir);
+        fs::write(dir.join("staged.txt"), "staged content\n").unwrap();
+        run_git(&dir, &["add", "staged.txt"]);
+        fs::write(dir.join("both.txt"), "base\n").unwrap();
+        run_git(&dir, &["add", "both.txt"]);
+        fs::write(dir.join("both.txt"), "base\nunstaged line\n").unwrap();
+        fs::write(dir.join("untracked.txt"), "untracked content\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let staged = engine
+            .run("return tools.diff('staged.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(staged.contains("staged.txt"), "{staged}");
+        assert!(staged.contains("+staged content"), "{staged}");
+        assert!(!staged.contains("untracked.txt"), "{staged}");
+
+        let both = engine
+            .run("return tools.diff('both.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(both.contains("+base"), "{both}");
+        assert!(both.contains("+unstaged line"), "{both}");
+        assert!(!both.contains("staged.txt"), "{both}");
+        assert!(!both.contains("untracked.txt"), "{both}");
+
+        let untracked = engine
+            .run("return tools.diff('untracked.txt');", &caps)
+            .expect("scoped tools.diff should succeed");
+        assert!(untracked.contains("+++ b/untracked.txt"), "{untracked}");
+        assert!(untracked.contains("+untracked content"), "{untracked}");
+        assert!(!untracked.contains("staged.txt"), "{untracked}");
+
+        let all = engine
+            .run("return tools.diff();", &caps)
+            .expect("tools.diff should succeed");
+        assert!(all.contains("+staged content"), "{all}");
+        assert!(all.contains("+base"), "{all}");
+        assert!(all.contains("+unstaged line"), "{all}");
+        assert!(all.contains("+untracked content"), "{all}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A scoped call outside a repository fails with the standard script-error
+    /// wrapper, a `tools.diff:` prefix and the failed git operation named --
+    /// never a panic and never an empty change set.
+    #[test]
+    fn when_diff_given_outside_repository_then_scoped_reports_useful_error() {
+        let dir = scratch_dir("diff-scoped-no-repo");
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let error = engine
+            .run("return tools.diff('any.txt');", &caps)
+            .expect_err("scoped tools.diff must fail outside a git repository");
+        assert!(
+            error.starts_with("[ERROR: execute_script failed]"),
+            "unexpected error shape: {error}"
+        );
+        assert!(error.contains("tools.diff:"), "{error}");
+        assert!(error.contains("git diff"), "{error}");
+        assert!(!error.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Assert a rejected `tools.diff(path)` call carries the standard
+    /// script-error wrapper, a body that begins with the diff prefix, each
+    /// expected fragment, and never any rendered diff text.
+    fn assert_diff_rejected(error: &str, expected_fragments: &[&str]) {
+        let body = error
+            .strip_prefix("[ERROR: execute_script failed]\n")
+            .unwrap_or_else(|| panic!("unexpected error wrapper: {error}"));
+        // The QuickJS exception renders as `Error: <message>`; the tool
+        // message itself must begin with the diff prefix.
+        let body = body.strip_prefix("Error: ").unwrap_or(body);
+        assert!(
+            body.starts_with("tools.diff:"),
+            "the rejection must begin with the diff prefix: {error}"
+        );
+        for fragment in expected_fragments {
+            assert!(
+                body.contains(fragment),
+                "the rejection must name `{fragment}`: {error}"
+            );
+        }
+        assert!(
+            !error.contains("diff --git") && !error.contains("@@"),
+            "a rejected call returned diff text: {error}"
+        );
+    }
+
+    /// Edge-case table: an empty, whitespace-only, absolute, parent-traversing
+    /// or symlink-escaping path is rejected by the diff prefix naming the
+    /// rejected path, and no diff text is returned.
+    #[test]
+    fn when_diff_given_invalid_scoped_path_then_rejects_with_diff_prefixed_error() {
+        let dir = scratch_dir("diff-invalid-path");
+        init_git_repo(&dir);
+        fs::write(dir.join("tracked.txt"), "before\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        fs::write(dir.join("tracked.txt"), "before\nafter\n").unwrap();
+
+        let outside = scratch_dir("diff-invalid-path-outside");
+        fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("escape_link")).unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let mut cases: Vec<(&str, Vec<&str>)> = vec![
+            ("", vec!["path must not be empty"]),
+            ("   ", vec!["path must not be empty"]),
+            (
+                "/etc/hosts",
+                vec!["/etc/hosts", "relative to the project root"],
+            ),
+            (
+                "../secret.txt",
+                vec![
+                    "../secret.txt",
+                    "..",
+                    "not allowed outside the project root",
+                ],
+            ),
+            (
+                "nested/../../secret.txt",
+                vec!["nested/../../secret.txt", ".."],
+            ),
+        ];
+        #[cfg(unix)]
+        cases.push((
+            "escape_link",
+            vec!["escape_link", "escapes the project root"],
+        ));
+
+        for (bad_path, fragments) in cases {
+            let code = format!("return tools.diff({bad_path:?});");
+            let error = match engine.run(&code, &caps) {
+                Err(error) => error,
+                Ok(text) => panic!("tools.diff({bad_path:?}) must be rejected, got: {text}"),
+            };
+            assert_diff_rejected(&error, &fragments);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// Edge-case table: a path whose first component, after discarding `./`
+    /// components, is the version-control directory, the build-output
+    /// directory or the run-artifact directory is rejected with the same
+    /// diff-prefixed error shape.
+    #[test]
+    fn when_diff_given_forbidden_first_component_then_rejects_with_diff_prefixed_error() {
+        let dir = scratch_dir("diff-forbidden-component");
+        init_git_repo(&dir);
+        fs::write(dir.join("tracked.txt"), "before\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run")).unwrap();
+        fs::write(dir.join(".ejaj/run/report.md"), "run artifact\n").unwrap();
+        run_git(&dir, &["add", "tracked.txt"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        fs::write(dir.join("tracked.txt"), "before\nafter\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        for bad_path in [".git", "target", ".ejaj", "./target"] {
+            let code = format!("return tools.diff({bad_path:?});");
+            let error = match engine.run(&code, &caps) {
+                Err(error) => error,
+                Ok(text) => panic!("tools.diff({bad_path:?}) must be rejected, got: {text}"),
+            };
+            assert_diff_rejected(&error, &[bad_path]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Unauthorized/forbidden boundary: a run-artifact path is rejected even
+    /// when the calling capabilities carry artifact access.
+    #[test]
+    fn when_diff_given_artifact_access_then_still_rejects_run_artifact_path() {
+        let dir = scratch_dir("diff-forbidden-artifact-access");
+        init_git_repo(&dir);
+        fs::write(dir.join("tracked.txt"), "before\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run")).unwrap();
+        fs::write(dir.join(".ejaj/run/report.md"), "run artifact\n").unwrap();
+        run_git(&dir, &["add", "tracked.txt"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        fs::write(dir.join("tracked.txt"), "before\nafter\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        for bad_path in [".ejaj", ".ejaj/run/report.md", "./.ejaj/run/report.md"] {
+            let code = format!("return tools.diff({bad_path:?});");
+            let error = match engine.run(&code, &caps) {
+                Err(error) => error,
+                Ok(text) => panic!("tools.diff({bad_path:?}) must be rejected, got: {text}"),
+            };
+            assert_diff_rejected(&error, &[bad_path, "forbidden"]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Minimum valid boundary: a sibling file whose name only shares a prefix
+    /// with a forbidden directory is not rejected and scopes normally.
+    #[test]
+    fn when_diff_given_name_prefix_sibling_then_allows_valid_path() {
+        let dir = scratch_dir("diff-name-prefix-sibling");
+        init_git_repo(&dir);
+        fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(dir.join("target-notes.txt"), "notes\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(dir.join(".gitignore"), "ignored.txt\nother-ignored.txt\n").unwrap();
+        fs::write(dir.join("target-notes.txt"), "notes\nmore notes\n").unwrap();
+        fs::write(dir.join(".ejaj-notes.md"), "artifact-adjacent note\n").unwrap();
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir);
+
+        let gitignore = engine
+            .run("return tools.diff('.gitignore');", &caps)
+            .expect("a sibling of the version-control directory must scope");
+        assert!(gitignore.contains(".gitignore"), "{gitignore}");
+        assert!(gitignore.contains("+other-ignored.txt"), "{gitignore}");
+        assert!(!gitignore.contains("target-notes.txt"), "{gitignore}");
+        assert!(!gitignore.contains(".ejaj-notes.md"), "{gitignore}");
+
+        let target_sibling = engine
+            .run("return tools.diff('target-notes.txt');", &caps)
+            .expect("a sibling of the build-output directory must scope");
+        assert!(
+            target_sibling.contains("target-notes.txt"),
+            "{target_sibling}"
+        );
+        assert!(target_sibling.contains("+more notes"), "{target_sibling}");
+        assert!(!target_sibling.contains(".gitignore"), "{target_sibling}");
+
+        let artifact_sibling = engine
+            .run("return tools.diff('.ejaj-notes.md');", &caps)
+            .expect("a sibling of the run-artifact directory must scope");
+        assert!(
+            artifact_sibling.contains("+++ b/.ejaj-notes.md"),
+            "{artifact_sibling}"
+        );
+        assert!(
+            artifact_sibling.contains("+artifact-adjacent note"),
+            "{artifact_sibling}"
+        );
+        assert!(
+            !artifact_sibling.contains("target-notes.txt"),
+            "{artifact_sibling}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Contract invariant: run-artifact changes never appear in either the
+    /// scoped or the unscoped change set, whether or not artifact access is
+    /// granted, while an ordinary tracked change still does.
+    #[test]
+    fn when_diff_given_run_artifact_changes_then_excludes_them_from_scoped_and_unscoped_output() {
+        let dir = scratch_dir("diff-run-artifact-exclusion");
+        init_git_repo(&dir);
+        fs::write(dir.join("kept.txt"), "before\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run")).unwrap();
+        fs::write(
+            dir.join(".ejaj/run/tracked.md"),
+            "tracked artifact before\n",
+        )
+        .unwrap();
+        run_git(&dir, &["add", "kept.txt"]);
+        run_git(&dir, &["add", "-f", ".ejaj/run/tracked.md"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(dir.join("kept.txt"), "before\nkept change\n").unwrap();
+        fs::write(dir.join(".ejaj/run/tracked.md"), "tracked artifact after\n").unwrap();
+        fs::write(dir.join(".ejaj/run/untracked.md"), "untracked artifact\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/session/tools-output")).unwrap();
+        fs::write(
+            dir.join(".ejaj/session/tools-output/step-1-call-1.log"),
+            "spill artifact\n",
+        )
+        .unwrap();
+
+        let engine = QuickJsEngine::new();
+        for artifact_access in [false, true] {
+            let caps = Capabilities::read_only(&dir).with_artifact_access(artifact_access);
+            let unscoped = engine
+                .run("return tools.diff();", &caps)
+                .expect("unscoped tools.diff should succeed");
+            let scoped = engine
+                .run("return tools.diff('kept.txt');", &caps)
+                .expect("scoped tools.diff should succeed");
+
+            for (label, text) in [("unscoped", unscoped.as_str()), ("scoped", scoped.as_str())] {
+                assert!(
+                    text.contains("+kept change"),
+                    "the ordinary change is missing from the {label} diff: {text}"
+                );
+                assert!(
+                    !text.contains(".ejaj"),
+                    "a run artifact reached the {label} diff: {text}"
+                );
+                assert!(
+                    !text.contains("tracked artifact after"),
+                    "a tracked run artifact reached the {label} diff: {text}"
+                );
+                assert!(
+                    !text.contains("untracked artifact"),
+                    "an untracked run artifact reached the {label} diff: {text}"
+                );
+                assert!(
+                    !text.contains("spill artifact"),
+                    "a spilled run artifact reached the {label} diff: {text}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn defined_return_value_is_json_stringified() {
         let dir = scratch_dir("return-json");
@@ -2147,6 +3309,114 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The per-phase capability table: Phase::Diagnose alone is granted the
+    /// non-writable artifact-access flag, Phase::Code alone is writable, and
+    /// both flags survive re-rooting and the both-directions test builder.
+    #[test]
+    fn when_checking_capabilities_given_each_phase_then_only_diagnostic_allows_artifact_access() {
+        let root = scratch_dir("capability-table");
+        let re_rooted = root.join("re-rooted");
+
+        let table = [
+            (Phase::Plan, false, false),
+            (Phase::Spec, false, false),
+            (Phase::Tickets, false, false),
+            (Phase::Triage, false, false),
+            (Phase::Code, true, false),
+            (Phase::Review, false, false),
+            (Phase::Summary, false, false),
+            (Phase::Diagnose, false, true),
+        ];
+        for (phase, writable, artifact_access) in table {
+            let caps = Capabilities::for_phase(phase);
+            assert_eq!(caps.writable, writable, "writable for phase {phase:?}");
+            assert_eq!(
+                caps.artifact_access, artifact_access,
+                "artifact_access for phase {phase:?}"
+            );
+        }
+
+        // The plain constructors never grant artifact access.
+        let read_only = Capabilities::read_only(&root);
+        assert!(!read_only.writable, "read_only must not be writable");
+        assert!(
+            !read_only.artifact_access,
+            "read_only must not grant artifact access"
+        );
+        let read_write = Capabilities::read_write(&root);
+        assert!(read_write.writable, "read_write must be writable");
+        assert!(
+            !read_write.artifact_access,
+            "read_write must not grant artifact access"
+        );
+
+        // Re-rooting preserves both flags.
+        let diagnostic = Capabilities::for_phase(Phase::Diagnose).with_root(&re_rooted);
+        assert!(!diagnostic.writable, "the diagnostic phase is not writable");
+        assert!(
+            diagnostic.artifact_access,
+            "the diagnostic phase reads artifacts"
+        );
+        assert_eq!(diagnostic.root, re_rooted);
+
+        let code = Capabilities::for_phase(Phase::Code).with_root(&re_rooted);
+        assert!(code.writable, "the code phase is writable");
+        assert!(
+            !code.artifact_access,
+            "the code phase does not read artifacts"
+        );
+        assert_eq!(code.root, re_rooted);
+
+        let enabled = Capabilities::read_only(&root)
+            .with_artifact_access(true)
+            .with_root(&re_rooted);
+        assert!(
+            !enabled.writable,
+            "enabling artifact access changed write access"
+        );
+        assert!(
+            enabled.artifact_access,
+            "the enabled flag was lost on re-root"
+        );
+        assert_eq!(enabled.root, re_rooted);
+
+        // The builder sets the flag to exactly the requested value, both ways,
+        // on read-only and read-write capabilities, leaving writable/root alone.
+        let read_only_on = Capabilities::read_only(&root).with_artifact_access(true);
+        assert!(
+            read_only_on.artifact_access,
+            "read_only builder did not enable"
+        );
+        assert!(!read_only_on.writable, "the builder changed writable");
+        assert_eq!(read_only_on.root, root, "the builder changed the root");
+
+        let read_only_off = read_only_on.with_artifact_access(false);
+        assert!(
+            !read_only_off.artifact_access,
+            "read_only builder did not disable"
+        );
+        assert!(!read_only_off.writable, "the builder changed writable");
+        assert_eq!(read_only_off.root, root, "the builder changed the root");
+
+        let read_write_on = Capabilities::read_write(&root).with_artifact_access(true);
+        assert!(
+            read_write_on.artifact_access,
+            "read_write builder did not enable"
+        );
+        assert!(read_write_on.writable, "the builder changed writable");
+        assert_eq!(read_write_on.root, root, "the builder changed the root");
+
+        let read_write_off = read_write_on.with_artifact_access(false);
+        assert!(
+            !read_write_off.artifact_access,
+            "read_write builder did not disable"
+        );
+        assert!(read_write_off.writable, "the builder changed writable");
+        assert_eq!(read_write_off.root, root, "the builder changed the root");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3194,6 +4464,179 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Regression at the empty and minimum boundaries: artifact access widens
+    /// only the explicit artifact globs. With no glob and with the minimum
+    /// ordinary `*.md` glob, listing and search still hide every run artifact,
+    /// the change set still carries only ordinary tracked and untracked
+    /// changes, and a read-only capability keeps the pre-existing exclusion for
+    /// every explicit `.ejaj` glob.
+    #[test]
+    fn when_discovering_files_given_ordinary_or_omitted_glob_then_still_omits_artifacts() {
+        let dir = scratch_dir("artifact-access-no-widening");
+        init_git_repo(&dir);
+        fs::write(dir.join(".gitignore"), ".ejaj/\n").unwrap();
+        fs::write(dir.join("tracked.md"), "findme in tracked ordinary\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(
+            dir.join("tracked.md"),
+            "findme in tracked ordinary\nordinary change\n",
+        )
+        .unwrap();
+        fs::write(dir.join("notes.md"), "# findme in untracked ordinary\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run/tools-output")).unwrap();
+        fs::write(
+            dir.join(".ejaj/run/handoff.md"),
+            "findme in artifact handoff\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".ejaj/run/tools-output/step-1-call-1.log"),
+            "findme in artifact spill\n",
+        )
+        .unwrap();
+
+        let engine = QuickJsEngine::new();
+        let enabled = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        let listed_all = engine
+            .run("return tools.list().sort();", &enabled)
+            .expect("tools.list with no glob should succeed");
+        assert_eq!(listed_all, r#"[".gitignore","notes.md","tracked.md"]"#);
+
+        let listed_md = engine
+            .run(r#"return tools.list("*.md").sort();"#, &enabled)
+            .expect("tools.list with an ordinary glob should succeed");
+        assert_eq!(listed_md, r#"["notes.md","tracked.md"]"#);
+
+        let expected_matches = serde_json::json!([
+            { "path": "notes.md", "line": 1, "text": "# findme in untracked ordinary" },
+            { "path": "tracked.md", "line": 1, "text": "findme in tracked ordinary" },
+        ]);
+        for code in [
+            r#"return tools.grep("findme");"#,
+            r#"return tools.grep("findme", "*.md");"#,
+        ] {
+            let found = engine
+                .run(code, &enabled)
+                .expect("tools.grep should succeed");
+            let parsed: serde_json::Value = serde_json::from_str(&found).unwrap();
+            assert_eq!(
+                parsed, expected_matches,
+                "artifact access widened `{code}`: {found}"
+            );
+        }
+
+        let diff = engine
+            .run("return tools.diff();", &enabled)
+            .expect("tools.diff should succeed");
+        assert!(
+            diff.contains("tracked.md") && diff.contains("+ordinary change"),
+            "the ordinary tracked change is missing: {diff}"
+        );
+        assert!(
+            diff.contains("notes.md") && diff.contains("+# findme in untracked ordinary"),
+            "the ordinary untracked file is missing: {diff}"
+        );
+        for artifact in [
+            ".ejaj",
+            "handoff.md",
+            "artifact handoff",
+            "step-1-call-1.log",
+            "artifact spill",
+        ] {
+            assert!(
+                !diff.contains(artifact),
+                "artifact access leaked `{artifact}` into tools.diff: {diff}"
+            );
+        }
+
+        let read_only = Capabilities::read_only(&dir);
+        for glob in [
+            ".ejaj",
+            ".ejaj/**",
+            ".ejaj/*",
+            ".ejaj/**/*.md",
+            ".ejaj/**/*.log",
+        ] {
+            let listed = engine
+                .run(&format!("return tools.list({glob:?});"), &read_only)
+                .expect("listing with an explicit artifact glob should succeed");
+            assert_eq!(
+                listed, "[]",
+                "read-only tools.list({glob:?}) revealed artifacts"
+            );
+
+            let found = engine
+                .run(
+                    &format!(r#"return tools.grep("findme", {glob:?});"#),
+                    &read_only,
+                )
+                .expect("searching with an explicit artifact glob should succeed");
+            assert_eq!(
+                found, "[]",
+                "read-only tools.grep(findme, {glob:?}) revealed artifacts"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Unauthorized/forbidden boundary: the diagnostic phase exposes exactly the
+    /// four read-only bindings, so the writable ones do not exist at all and no
+    /// file is changed by the attempt.
+    #[test]
+    fn when_inspecting_repository_given_diagnostic_phase_then_exposes_only_read_only_bindings() {
+        let dir = scratch_dir("diagnose-readonly");
+        fs::write(dir.join("note.txt"), "original").unwrap();
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::for_phase(Phase::Diagnose).with_root(&dir);
+
+        assert!(!caps.writable, "the diagnostic phase must be read-only");
+        assert!(
+            caps.artifact_access,
+            "the diagnostic phase must carry artifact access"
+        );
+
+        let keys = engine
+            .run("return Object.keys(tools).sort();", &caps)
+            .expect("the keys query should succeed");
+        assert_eq!(keys, r#"["diff","grep","list","read"]"#);
+
+        let inspection = engine
+            .run(r#"return tools.read("note.txt");"#, &caps)
+            .expect("tools.read stays available");
+        assert_eq!(inspection, "original");
+
+        for code in [
+            r#"tools.write("note.txt", "mutated");"#,
+            r#"tools.replace("note.txt", "original", "mutated");"#,
+        ] {
+            let error = engine
+                .run(code, &caps)
+                .expect_err("a writable binding must be refused in the diagnostic phase");
+            assert!(
+                error.starts_with("[ERROR: execute_script failed]"),
+                "unexpected error shape: {error}"
+            );
+            assert!(
+                error.contains("not a function"),
+                "the binding must not exist at all: {error}"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("note.txt")).unwrap(),
+                "original"
+            );
+            let inspection = engine
+                .run(r#"return tools.read("note.txt");"#, &caps)
+                .expect("tools.read stays available after the refused mutation");
+            assert_eq!(inspection, "original");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Unauthorized/forbidden boundary: a read that leaves the project root is
     /// still rejected, while the in-root spill read above stays direct.
     #[test]
@@ -3278,6 +4721,1397 @@ mod tests {
                 { "path": "b.md", "line": 1, "text": "# findme in docs" },
                 { "path": "notes.txt", "line": 1, "text": "findme in notes" },
             ])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A scratch repository whose root ignore rules hide `.ejaj/`, holding a
+    /// tracked artifact beside untracked artifacts and an ordinary tracked file.
+    fn artifact_repo(label: &str, tracked: &str, ignored: &str, untracked: &str) -> PathBuf {
+        let dir = scratch_dir(label);
+        init_git_repo(&dir);
+        fs::write(dir.join(".gitignore"), ".ejaj/\n").unwrap();
+        fs::write(dir.join("ordinary.md"), "findme in ordinary\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run")).unwrap();
+        fs::write(dir.join(".ejaj/run/tracked.md"), tracked).unwrap();
+        fs::write(dir.join(".ejaj/run/ignored.md"), ignored).unwrap();
+        fs::write(dir.join(".ejaj/run/untracked.md"), untracked).unwrap();
+        run_git(&dir, &["add", ".gitignore", "ordinary.md"]);
+        run_git(&dir, &["add", "-f", ".ejaj/run/tracked.md"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        dir
+    }
+
+    /// Core entry-point behavior: explicit artifact globs reveal tracked,
+    /// untracked and root-ignored run artifacts while ordinary files stay
+    /// hidden, and discovery leaves the repository byte-for-byte unchanged.
+    #[test]
+    fn when_listing_files_given_explicit_artifact_glob_then_returns_ignored_and_untracked_artifacts()
+     {
+        let dir = artifact_repo(
+            "artifact-list",
+            "findme tracked one\nfindme tracked two\n",
+            "findme ignored\n",
+            "findme untracked\n",
+        );
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        let before_state = repo_state(&dir);
+        let before_tracked = fs::read_to_string(dir.join(".ejaj/run/tracked.md")).unwrap();
+        let before_ignored = fs::read_to_string(dir.join(".ejaj/run/ignored.md")).unwrap();
+        let before_untracked = fs::read_to_string(dir.join(".ejaj/run/untracked.md")).unwrap();
+        let before_ordinary = fs::read_to_string(dir.join("ordinary.md")).unwrap();
+
+        let expected =
+            r#"[".ejaj/run/ignored.md",".ejaj/run/tracked.md",".ejaj/run/untracked.md"]"#;
+        for glob in [".ejaj/**", ".ejaj", "./.ejaj/**"] {
+            let code = format!("return tools.list({glob:?}).sort();");
+            let listed = engine
+                .run(&code, &caps)
+                .unwrap_or_else(|e| panic!("tools.list({glob:?}) should succeed: {e}"));
+            assert_eq!(
+                listed, expected,
+                "tools.list({glob:?}) must reveal every artifact"
+            );
+            assert!(
+                !listed.contains("ordinary.md"),
+                "an ordinary file leaked into tools.list({glob:?}): {listed}"
+            );
+        }
+
+        let narrowed = engine
+            .run(r#"return tools.list(".ejaj/**/*.md").sort();"#, &caps)
+            .expect("the narrowed artifact glob should succeed");
+        assert_eq!(
+            narrowed, expected,
+            "only `.md` artifacts are listed: {narrowed}"
+        );
+
+        assert_eq!(
+            repo_state(&dir),
+            before_state,
+            "listing artifact globs changed the repository status"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".ejaj/run/tracked.md")).unwrap(),
+            before_tracked,
+            "listing rewrote the tracked artifact"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".ejaj/run/ignored.md")).unwrap(),
+            before_ignored,
+            "listing rewrote the ignored artifact"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".ejaj/run/untracked.md")).unwrap(),
+            before_untracked,
+            "listing rewrote the untracked artifact"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("ordinary.md")).unwrap(),
+            before_ordinary,
+            "listing rewrote an ordinary file"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Core entry-point behavior: an explicit artifact glob searches tracked,
+    /// untracked and root-ignored artifacts in Git order with 1-based line
+    /// numbers, keeps the match and line caps, and never returns ordinary
+    /// files or errors on no matches.
+    #[test]
+    fn when_searching_files_given_explicit_artifact_glob_then_returns_ignored_and_untracked_matches()
+     {
+        let dir = artifact_repo(
+            "artifact-grep",
+            "first line\nfindme tracked one\nfindme tracked two\n",
+            "findme ignored\n",
+            "findme untracked\n",
+        );
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        let found = engine
+            .run(r#"return tools.grep("findme", ".ejaj/**");"#, &caps)
+            .expect("an explicit artifact glob search should succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&found).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                { "path": ".ejaj/run/ignored.md", "line": 1, "text": "findme ignored" },
+                { "path": ".ejaj/run/tracked.md", "line": 2, "text": "findme tracked one" },
+                { "path": ".ejaj/run/tracked.md", "line": 3, "text": "findme tracked two" },
+                { "path": ".ejaj/run/untracked.md", "line": 1, "text": "findme untracked" },
+            ]),
+            "every artifact line is returned with its 1-based line number: {found}"
+        );
+        assert!(
+            !found.contains("ordinary.md"),
+            "an ordinary file matched the artifact search: {found}"
+        );
+
+        let no_matches = engine
+            .run(
+                r#"return tools.grep("definitely-not-present", ".ejaj/**");"#,
+                &caps,
+            )
+            .expect("a no-match artifact search is an empty array");
+        assert_eq!(no_matches, "[]");
+
+        // Maximum-limit fixture: more matching lines than the public cap.
+        let limit_dir = scratch_dir("artifact-grep-limit");
+        init_git_repo(&limit_dir);
+        fs::write(limit_dir.join(".gitignore"), ".ejaj/\n").unwrap();
+        fs::create_dir_all(limit_dir.join(".ejaj/run")).unwrap();
+        let total = GREP_MATCH_LIMIT + 1;
+        let body: String = (1..=total)
+            .map(|line| format!("artifact needle {line}\n"))
+            .collect();
+        fs::write(limit_dir.join(".ejaj/run/many.md"), body).unwrap();
+        let limit_caps = Capabilities::read_only(&limit_dir).with_artifact_access(true);
+        let limited = engine
+            .run(
+                r#"
+                const matches = tools.grep("artifact needle", ".ejaj/**");
+                const last = matches[matches.length - 1];
+                return {
+                    count: matches.length,
+                    firstPath: matches[0].path,
+                    firstLine: matches[0].line,
+                    firstText: matches[0].text,
+                    lastLine: last.line,
+                    lastText: last.text,
+                    beyondCap: matches.filter((match) => match.line === 1001).length,
+                };
+                "#,
+                &limit_caps,
+            )
+            .expect("tools.grep over the cap should succeed");
+        let limited: serde_json::Value = serde_json::from_str(&limited).unwrap();
+        assert_eq!(limited["count"], serde_json::json!(GREP_MATCH_LIMIT));
+        assert_eq!(limited["firstPath"], serde_json::json!(".ejaj/run/many.md"));
+        assert_eq!(limited["firstLine"], serde_json::json!(1));
+        assert_eq!(limited["firstText"], serde_json::json!("artifact needle 1"));
+        assert_eq!(limited["lastLine"], serde_json::json!(1_000));
+        assert_eq!(
+            limited["lastText"],
+            serde_json::json!("artifact needle 1000")
+        );
+        assert_eq!(limited["beyondCap"], serde_json::json!(0));
+
+        // UTF-8 boundary fixture: a matched line over the per-line cap.
+        let long_dir = scratch_dir("artifact-grep-line-cap");
+        init_git_repo(&long_dir);
+        fs::write(long_dir.join(".gitignore"), ".ejaj/\n").unwrap();
+        fs::create_dir_all(long_dir.join(".ejaj/run")).unwrap();
+        let prefix = format!("needle {}", "b".repeat(1_992));
+        let long_line = format!("{prefix}€{}", "c".repeat(100));
+        assert_eq!(long_line.len(), 2_102);
+        fs::write(long_dir.join(".ejaj/run/long.md"), format!("{long_line}\n")).unwrap();
+        let long_caps = Capabilities::read_only(&long_dir).with_artifact_access(true);
+        let capped = engine
+            .run(
+                r#"return tools.grep("needle", ".ejaj/run/long.md");"#,
+                &long_caps,
+            )
+            .expect("a long artifact line search should succeed");
+        let capped: serde_json::Value = serde_json::from_str(&capped).unwrap();
+        let expected_text = format!("{prefix}... [line truncated to 2000 bytes; +103 bytes]");
+        assert_eq!(
+            capped,
+            serde_json::json!([
+                { "path": ".ejaj/run/long.md", "line": 1, "text": expected_text },
+            ]),
+            "an over-limit artifact line keeps the ordinary truncation marker: {capped}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&limit_dir);
+        let _ = fs::remove_dir_all(&long_dir);
+    }
+
+    /// Contract/invariant: the artifact directory's own ignore file never
+    /// appears in an artifact listing or search, even though its contents match
+    /// the pattern, while every other artifact at every depth is revealed.
+    #[test]
+    fn when_discovering_files_given_artifact_ignore_file_then_filters_it_from_listing_and_search() {
+        let dir = scratch_dir("artifact-ignore-file");
+        init_git_repo(&dir);
+        fs::write(dir.join(".gitignore"), ".ejaj/\n").unwrap();
+        fs::create_dir_all(dir.join(".ejaj/run")).unwrap();
+        fs::create_dir_all(dir.join(".ejaj/deep/nested")).unwrap();
+        fs::write(
+            dir.join(".ejaj/.gitignore"),
+            "findme inside the artifact ignore file\n",
+        )
+        .unwrap();
+        fs::write(dir.join(".ejaj/top.md"), "findme top\n").unwrap();
+        fs::write(dir.join(".ejaj/run/a.md"), "findme alpha\n").unwrap();
+        fs::write(dir.join(".ejaj/deep/nested/b.md"), "findme beta\n").unwrap();
+        run_git(&dir, &["add", ".gitignore"]);
+        run_git(&dir, &["add", "-f", ".ejaj/run/a.md"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        let expected_listing = r#"[".ejaj/deep/nested/b.md",".ejaj/run/a.md",".ejaj/top.md"]"#;
+        for glob in [".ejaj/**", "./.ejaj/**"] {
+            let code = format!("return tools.list({glob:?}).sort();");
+            let listed = engine
+                .run(&code, &caps)
+                .unwrap_or_else(|e| panic!("tools.list({glob:?}) should succeed: {e}"));
+            assert_eq!(
+                listed, expected_listing,
+                "the artifact ignore file leaked into tools.list({glob:?}): {listed}"
+            );
+            assert!(
+                !listed.contains(".gitignore"),
+                "the artifact ignore file was listed: {listed}"
+            );
+        }
+
+        let expected_search = serde_json::json!([
+            { "path": ".ejaj/deep/nested/b.md", "line": 1, "text": "findme beta" },
+            { "path": ".ejaj/run/a.md", "line": 1, "text": "findme alpha" },
+            { "path": ".ejaj/top.md", "line": 1, "text": "findme top" },
+        ]);
+        for glob in [".ejaj/**", "./.ejaj/**"] {
+            let code = format!("return tools.grep(\"findme\", {glob:?});");
+            let found = engine
+                .run(&code, &caps)
+                .unwrap_or_else(|e| panic!("tools.grep({glob:?}) should succeed: {e}"));
+            let parsed: serde_json::Value = serde_json::from_str(&found).unwrap();
+            assert_eq!(
+                parsed, expected_search,
+                "the artifact ignore file matched tools.grep({glob:?}): {found}"
+            );
+            assert!(
+                !found.contains(".ejaj/.gitignore"),
+                "the artifact ignore file produced a grep record: {found}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Empty/zero boundary: a repository with no `.ejaj/` directory yields an
+    /// empty array from both artifact discovery bindings rather than an error.
+    #[test]
+    fn when_discovering_files_given_missing_artifact_directory_then_returns_empty_results() {
+        let dir = scratch_dir("artifact-missing-dir");
+        init_git_repo(&dir);
+        fs::write(dir.join("ordinary.md"), "findme in ordinary\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        for glob in [".ejaj/**", ".ejaj", "./.ejaj/**"] {
+            let code = format!("return tools.list({glob:?});");
+            let listed = engine
+                .run(&code, &caps)
+                .unwrap_or_else(|e| panic!("tools.list({glob:?}) should succeed: {e}"));
+            assert_eq!(
+                listed, "[]",
+                "an absent artifact directory lists nothing for {glob:?}"
+            );
+        }
+
+        for glob in [".ejaj/**", "./.ejaj/**"] {
+            let code = format!("return tools.grep(\"findme\", {glob:?});");
+            let found = engine
+                .run(&code, &caps)
+                .unwrap_or_else(|e| panic!("tools.grep({glob:?}) should succeed: {e}"));
+            assert_eq!(
+                found, "[]",
+                "an absent artifact directory matches nothing for {glob:?}"
+            );
+        }
+
+        assert!(
+            !dir.join(".ejaj").exists(),
+            "discovery created the absent artifact directory"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Malformed/invalid boundary: traversal and absolute artifact globs keep
+    /// their established wordings before Git runs or the absent-directory
+    /// shortcut applies, and an empty pattern is rejected before glob
+    /// validation on the search path.
+    #[test]
+    fn when_discovering_files_given_invalid_artifact_glob_then_rejects_before_searching() {
+        let dir = scratch_dir("artifact-invalid-glob");
+        init_git_repo(&dir);
+        fs::write(dir.join("ordinary.md"), "findme in ordinary\n").unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        assert!(
+            !dir.join(".ejaj").exists(),
+            "the fixture must not have an artifact directory"
+        );
+
+        let engine = QuickJsEngine::new();
+        let caps = Capabilities::read_only(&dir).with_artifact_access(true);
+
+        let list_traversal = engine
+            .run(r#"return tools.list("../.ejaj/**");"#, &caps)
+            .expect_err("a parent-traversal artifact glob must be rejected");
+        assert!(
+            list_traversal.contains("may not reference parent or root directories"),
+            "the listing traversal error keeps its wording: {list_traversal}"
+        );
+
+        let grep_traversal = engine
+            .run(r#"return tools.grep("findme", "../.ejaj/**");"#, &caps)
+            .expect_err("a parent-traversal artifact glob must be rejected");
+        assert!(
+            grep_traversal.contains("may not reference parent or root directories"),
+            "the search traversal error keeps its wording: {grep_traversal}"
+        );
+
+        let list_absolute = engine
+            .run(r#"return tools.list("/.ejaj/**");"#, &caps)
+            .expect_err("an absolute artifact glob must be rejected");
+        assert!(
+            list_absolute.contains("must be relative to the project root"),
+            "the listing absolute error keeps its wording: {list_absolute}"
+        );
+
+        let grep_absolute = engine
+            .run(r#"return tools.grep("findme", "/.ejaj/**");"#, &caps)
+            .expect_err("an absolute artifact glob must be rejected");
+        assert!(
+            grep_absolute.contains("must be relative to the project root"),
+            "the search absolute error keeps its wording: {grep_absolute}"
+        );
+
+        let empty_explicit = engine
+            .run(r#"return tools.grep("", ".ejaj/**");"#, &caps)
+            .expect_err("an empty pattern must stay an error");
+        assert!(
+            empty_explicit.contains("`pattern` must not be empty"),
+            "the empty-pattern error keeps its wording: {empty_explicit}"
+        );
+
+        let empty_before_glob = engine
+            .run(r#"return tools.grep("", "../.ejaj/**");"#, &caps)
+            .expect_err("an empty pattern must stay an error");
+        assert!(
+            empty_before_glob.contains("`pattern` must not be empty"),
+            "the empty-pattern error precedes glob validation: {empty_before_glob}"
+        );
+        assert!(
+            !empty_before_glob.contains("may not reference parent or root directories"),
+            "the glob wording must not replace the empty-pattern wording: {empty_before_glob}"
+        );
+
+        assert!(
+            !dir.join(".ejaj").exists(),
+            "rejected discovery created the absent artifact directory"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The trait-boundary fake: mirrors the decisions module's fake runner,
+    /// recording every batch it is asked to decide and returning a fixed
+    /// result sequence. Interior mutability is test-harness scaffolding, not
+    /// production state.
+    struct FakeRunner {
+        results: Vec<Result<DecisionResponse, String>>,
+        calls: Mutex<Vec<(Vec<JsonValue>, Vec<DecisionQuestion>)>>,
+        delay: Duration,
+    }
+
+    impl FakeRunner {
+        fn new(results: Vec<Result<DecisionResponse, String>>) -> FakeRunner {
+            FakeRunner {
+                results,
+                calls: Mutex::new(Vec::new()),
+                delay: Duration::ZERO,
+            }
+        }
+
+        /// The same recording fake, but every batch it handles takes the given
+        /// amount of host time before it answers.
+        fn sleeping(results: Vec<Result<DecisionResponse, String>>, delay: Duration) -> FakeRunner {
+            FakeRunner {
+                results,
+                calls: Mutex::new(Vec::new()),
+                delay,
+            }
+        }
+
+        fn calls(&self) -> Vec<(Vec<JsonValue>, Vec<DecisionQuestion>)> {
+            self.calls
+                .lock()
+                .expect("the fake runner's call log is never poisoned")
+                .clone()
+        }
+    }
+
+    impl DecisionRunner for FakeRunner {
+        fn decide_batch(
+            &self,
+            states: &[JsonValue],
+            questions: &[DecisionQuestion],
+        ) -> Vec<Result<DecisionResponse, String>> {
+            self.calls
+                .lock()
+                .expect("the fake runner's call log is never poisoned")
+                .push((states.to_vec(), questions.to_vec()));
+            std::thread::sleep(self.delay);
+            self.results.clone()
+        }
+    }
+
+    /// One decoded decisions response carrying exactly the given answers.
+    fn decision_response(answers: Vec<(&str, DecisionAnswer)>) -> DecisionResponse {
+        DecisionResponse {
+            answers: answers
+                .into_iter()
+                .map(|(id, answer)| (id.to_string(), answer))
+                .collect(),
+            usage: TokenUsage::default(),
+        }
+    }
+
+    /// The eight state objects used by the conversion tests, in input order.
+    const DECIDE_STATES: &str = r#"[
+        {"index": 0, "label": "alpha"},
+        {"index": 1, "label": "beta"},
+        {"index": 2, "label": "gamma"},
+        {"index": 3, "label": "delta"},
+        {"index": 4, "label": "epsilon"},
+        {"index": 5, "label": "zeta"},
+        {"index": 6, "label": "eta"},
+        {"index": 7, "label": "theta"}
+    ]"#;
+
+    /// One question of each kind, in the JavaScript object's key order.
+    const THREE_QUESTIONS: &str = r#"{
+        "is_helpful": {"type": "bool", "instructions": "Judge the state carefully.", "true_criteria": "the state is helpful", "false_criteria": "the state is not helpful"},
+        "next_step": {"type": "choice", "instructions": "Pick the next step.", "choices": {"first": "do the first thing", "second": "do the second thing"}},
+        "quality": {"type": "score", "instructions": "Rate the quality.", "criteria": ["poor", "fair", "excellent"]}
+    }"#;
+
+    /// Contract and invariant check: the runner sees the state slice exactly as
+    /// the caller supplied it and the questions as typed values in JavaScript
+    /// key order, with choice pairs and score criteria in their source order.
+    #[test]
+    fn when_decide_called_given_three_question_kinds_then_runner_receives_ordered_typed_questions_and_exact_state_slices()
+     {
+        let dir = scratch_dir("decide-ordered-inputs");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let code = format!("return tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});");
+        engine
+            .run(&code, &caps)
+            .expect("a valid batch of three question kinds must run");
+
+        let calls = fake.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "the batch must reach the runner exactly once"
+        );
+        let (states, questions) = &calls[0];
+
+        let expected_states = vec![
+            serde_json::json!({"index": 0, "label": "alpha"}),
+            serde_json::json!({"index": 1, "label": "beta"}),
+            serde_json::json!({"index": 2, "label": "gamma"}),
+            serde_json::json!({"index": 3, "label": "delta"}),
+            serde_json::json!({"index": 4, "label": "epsilon"}),
+            serde_json::json!({"index": 5, "label": "zeta"}),
+            serde_json::json!({"index": 6, "label": "eta"}),
+            serde_json::json!({"index": 7, "label": "theta"}),
+        ];
+        assert_eq!(
+            states, &expected_states,
+            "states must keep their input order"
+        );
+
+        let expected_questions = vec![
+            DecisionQuestion::Bool {
+                name: "is_helpful".to_string(),
+                instructions: "Judge the state carefully.".to_string(),
+                true_criteria: "the state is helpful".to_string(),
+                false_criteria: "the state is not helpful".to_string(),
+            },
+            DecisionQuestion::Choice {
+                name: "next_step".to_string(),
+                instructions: "Pick the next step.".to_string(),
+                choices: vec![
+                    ("first".to_string(), "do the first thing".to_string()),
+                    ("second".to_string(), "do the second thing".to_string()),
+                ],
+            },
+            DecisionQuestion::Score {
+                name: "quality".to_string(),
+                instructions: "Rate the quality.".to_string(),
+                criteria: vec![
+                    "poor".to_string(),
+                    "fair".to_string(),
+                    "excellent".to_string(),
+                ],
+            },
+        ];
+        assert_eq!(
+            questions, &expected_questions,
+            "questions must be typed and keep JavaScript key order"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Core entry-point behavior: every successful entry is self-describing and
+    /// carries the runner's exact bool, choice and score answer values under the
+    /// question ids.
+    #[test]
+    fn when_decide_returns_given_runner_answers_then_each_entry_carries_exact_typed_answer_values()
+    {
+        let dir = scratch_dir("decide-answer-conversion");
+        let engine = QuickJsEngine::new();
+        let response = decision_response(vec![
+            ("is_helpful", DecisionAnswer::Bool { probability: 0.875 }),
+            (
+                "next_step",
+                DecisionAnswer::Choice {
+                    choice: "second".to_string(),
+                    confidence: 0.75,
+                    probabilities: BTreeMap::from([
+                        ("first".to_string(), 0.125),
+                        ("second".to_string(), 0.875),
+                    ]),
+                },
+            ),
+            (
+                "quality",
+                DecisionAnswer::Score {
+                    score: 7.5,
+                    confidence: 0.625,
+                },
+            ),
+        ]);
+        let fake = Arc::new(FakeRunner::new(vec![Ok(response); 8]));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let code = format!("return tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});");
+        let output = engine
+            .run(&code, &caps)
+            .expect("a successful batch must return its result array");
+        let parsed: JsonValue = serde_json::from_str(&output)
+            .unwrap_or_else(|error| panic!("the result must be JSON, got {output}: {error}"));
+
+        let expected_entry = serde_json::json!({
+            "ok": true,
+            "answers": {
+                "is_helpful": {"type": "bool", "probability": 0.875},
+                "next_step": {
+                    "type": "choice",
+                    "choice": "second",
+                    "confidence": 0.75,
+                    "probabilities": {"first": 0.125, "second": 0.875}
+                },
+                "quality": {"type": "score", "score": 7.5, "confidence": 0.625}
+            }
+        });
+        let expected = JsonValue::Array(vec![expected_entry; 8]);
+        assert_eq!(
+            parsed, expected,
+            "each entry must carry ok:true and the exact typed answers"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: a mixed runner result keeps index alignment, with each
+    /// Ok entry in the success shape and each Err entry carrying the runner's
+    /// exact error text unchanged.
+    #[test]
+    fn when_decide_returns_given_mixed_results_then_entries_are_index_aligned_with_ok_and_error_shapes()
+     {
+        let dir = scratch_dir("decide-mixed-results");
+        let engine = QuickJsEngine::new();
+        let results = (0..8)
+            .map(|index| match index {
+                1 => Err("runner error: item 1 failed".to_string()),
+                4 => Err("runner error: item 4 failed".to_string()),
+                _ => Ok(decision_response(vec![(
+                    "is_helpful",
+                    DecisionAnswer::Bool { probability: 0.5 },
+                )])),
+            })
+            .collect();
+        let fake = Arc::new(FakeRunner::new(results));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let code = format!("return tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});");
+        let output = engine
+            .run(&code, &caps)
+            .expect("a mixed batch must still return a full result array");
+        let parsed: JsonValue = serde_json::from_str(&output)
+            .unwrap_or_else(|error| panic!("the result must be JSON, got {output}: {error}"));
+        let entries = parsed
+            .as_array()
+            .unwrap_or_else(|| panic!("the result must be an array, got {output}"));
+        assert_eq!(entries.len(), 8, "the result must stay the input length");
+
+        let success = serde_json::json!({
+            "ok": true,
+            "answers": {"is_helpful": {"type": "bool", "probability": 0.5}}
+        });
+        for index in [0usize, 2, 3, 5, 6, 7] {
+            assert_eq!(entries[index], success, "index {index} must be a success");
+        }
+        assert_eq!(
+            entries[1],
+            serde_json::json!({"ok": false, "error": "runner error: item 1 failed"}),
+            "index 1 must carry the runner's exact error"
+        );
+        assert_eq!(
+            entries[4],
+            serde_json::json!({"ok": false, "error": "runner error: item 4 failed"}),
+            "index 4 must carry the runner's exact error"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: a short runner result fills the missing tail with
+    /// per-item failures at exactly the input length, and a long result is
+    /// truncated to the input length.
+    #[test]
+    fn when_decide_returns_given_runner_result_count_mismatch_then_missing_indices_fail_and_extra_results_are_ignored()
+     {
+        let dir = scratch_dir("decide-result-count-mismatch");
+        let engine = QuickJsEngine::new();
+        let code = format!("return tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});");
+        let success = serde_json::json!({
+            "ok": true,
+            "answers": {"is_helpful": {"type": "bool", "probability": 0.5}}
+        });
+
+        let short = (0..5)
+            .map(|_| {
+                Ok(decision_response(vec![(
+                    "is_helpful",
+                    DecisionAnswer::Bool { probability: 0.5 },
+                )]))
+            })
+            .collect();
+        let short_caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(Arc::new(FakeRunner::new(short)))));
+        let output = engine
+            .run(&code, &short_caps)
+            .expect("a short runner result must not panic");
+        let parsed: JsonValue = serde_json::from_str(&output)
+            .unwrap_or_else(|error| panic!("the result must be JSON, got {output}: {error}"));
+        let entries = parsed
+            .as_array()
+            .unwrap_or_else(|| panic!("the result must be an array, got {output}"));
+        assert_eq!(
+            entries.len(),
+            8,
+            "a short result must not shorten the array"
+        );
+        for (index, entry) in entries.iter().take(5).enumerate() {
+            assert_eq!(entry, &success, "index {index} must be a success");
+        }
+        for (index, message) in [
+            (
+                5usize,
+                "tools.decide: decision runner returned no result for state at index 5",
+            ),
+            (
+                6,
+                "tools.decide: decision runner returned no result for state at index 6",
+            ),
+            (
+                7,
+                "tools.decide: decision runner returned no result for state at index 7",
+            ),
+        ] {
+            assert_eq!(
+                entries[index],
+                serde_json::json!({"ok": false, "error": message}),
+                "index {index} must be a locally generated failure"
+            );
+        }
+
+        let long = (0..10)
+            .map(|index| {
+                Ok(decision_response(vec![(
+                    "is_helpful",
+                    DecisionAnswer::Bool {
+                        probability: f64::from(index) + 1.5,
+                    },
+                )]))
+            })
+            .collect();
+        let long_caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(Arc::new(FakeRunner::new(long)))));
+        let output = engine
+            .run(&code, &long_caps)
+            .expect("an extra-long runner result must not panic");
+        let parsed: JsonValue = serde_json::from_str(&output)
+            .unwrap_or_else(|error| panic!("the result must be JSON, got {output}: {error}"));
+        let expected: Vec<JsonValue> = (0..8)
+            .map(|index| {
+                serde_json::json!({
+                    "ok": true,
+                    "answers": {
+                        "is_helpful": {
+                            "type": "bool",
+                            "probability": f64::from(index) + 1.5
+                        }
+                    }
+                })
+            })
+            .collect();
+        assert_eq!(
+            parsed,
+            JsonValue::Array(expected),
+            "results beyond the input length must be ignored"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Core entry-point behavior: every existing constructor keeps exactly the
+    /// tool keys it exposed before decision support existed, with no `decide`
+    /// key anywhere.
+    #[test]
+    fn when_tool_keys_enumerated_given_existing_constructors_then_no_decide_key_and_phase_arrays_unchanged()
+     {
+        let dir = scratch_dir("existing-constructor-keys");
+        let engine = QuickJsEngine::new();
+        let read_only_keys = r#"["diff","grep","list","read"]"#;
+        let code_keys = r#"["diff","grep","list","read","replace","write"]"#;
+
+        let phases = [
+            (Phase::Plan, read_only_keys),
+            (Phase::Spec, read_only_keys),
+            (Phase::Tickets, read_only_keys),
+            (Phase::Triage, read_only_keys),
+            (Phase::Code, code_keys),
+            (Phase::Review, read_only_keys),
+            (Phase::Summary, read_only_keys),
+            (Phase::Diagnose, read_only_keys),
+        ];
+        for (phase, expected) in phases {
+            let caps = Capabilities::for_phase(phase).with_root(&dir);
+            let keys = engine
+                .run("return Object.keys(tools).sort();", &caps)
+                .expect("keys query should succeed");
+            assert_eq!(keys, expected, "phase {phase:?}");
+            assert!(!keys.contains("decide"), "phase {phase:?} exposed decide");
+        }
+
+        let read_only_keys_seen = engine
+            .run(
+                "return Object.keys(tools).sort();",
+                &Capabilities::read_only(&dir),
+            )
+            .expect("keys query should succeed");
+        assert_eq!(read_only_keys_seen, read_only_keys);
+        assert!(!read_only_keys_seen.contains("decide"));
+
+        let read_write_keys_seen = engine
+            .run(
+                "return Object.keys(tools).sort();",
+                &Capabilities::read_write(&dir),
+            )
+            .expect("keys query should succeed");
+        assert_eq!(read_write_keys_seen, code_keys);
+        assert!(!read_write_keys_seen.contains("decide"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Unauthorized/forbidden boundary: without a decision handle the binding
+    /// does not exist at all, so the call fails as an ordinary non-function
+    /// call and the runner behind the seam is never reached.
+    #[test]
+    fn when_decide_called_given_no_handle_present_then_not_a_function_and_zero_runner_calls() {
+        let dir = scratch_dir("decide-absent");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+
+        let shapes = [
+            Capabilities::read_only(&dir),
+            Capabilities::read_write(&dir),
+            Capabilities::for_phase(Phase::Code).with_root(&dir),
+            Capabilities::for_phase(Phase::Diagnose).with_root(&dir),
+        ];
+        for caps in shapes {
+            let error = engine
+                .run(
+                    r#"return tools.decide([{"index": 0}], [{"name": "is_helpful"}]);"#,
+                    &caps,
+                )
+                .expect_err("decide must not be a function without a handle");
+            assert!(
+                error.contains("not a function"),
+                "unexpected error shape: {error}"
+            );
+            assert!(
+                fake.calls().is_empty(),
+                "the runner must not be called without a handle"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Core entry-point behavior: a decision handle makes `decide` visible
+    /// next to the phase's existing bindings, and clearing the handle removes
+    /// the key again without disturbing the rest.
+    #[test]
+    fn when_decide_visibility_checked_given_handle_set_then_decide_present_and_clearing_it_removes_the_key()
+     {
+        let dir = scratch_dir("decide-visibility");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let handle = DecisionHandle::new(fake);
+
+        let read_only_caps =
+            Capabilities::read_only(&dir).with_decision_handle(Some(handle.clone()));
+        let with_decide = engine
+            .run("return Object.keys(tools).sort();", &read_only_caps)
+            .expect("keys query should succeed");
+        assert_eq!(with_decide, r#"["decide","diff","grep","list","read"]"#);
+
+        let cleared = read_only_caps.clone().with_decision_handle(None);
+        assert_eq!(
+            cleared.decision_handle, None,
+            "clearing the handle must leave no handle behind"
+        );
+        let without_decide = engine
+            .run("return Object.keys(tools).sort();", &cleared)
+            .expect("keys query should succeed");
+        assert_eq!(without_decide, r#"["diff","grep","list","read"]"#);
+
+        let code_caps = Capabilities::for_phase(Phase::Code)
+            .with_root(&dir)
+            .with_decision_handle(Some(handle));
+        let code_keys = engine
+            .run("return Object.keys(tools).sort();", &code_caps)
+            .expect("keys query should succeed");
+        assert_eq!(
+            code_keys,
+            r#"["decide","diff","grep","list","read","replace","write"]"#
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Contract and invariant check: re-rooting and artifact scoping leave the
+    /// handle attached, and capability equality follows the runner identity the
+    /// handle wraps.
+    #[test]
+    fn when_capabilities_rerooted_given_handle_present_then_decide_preserved_and_equality_follows_runner_identity()
+     {
+        let root = scratch_dir("decide-reroot");
+        let re_rooted = root.join("re-rooted");
+        let engine = QuickJsEngine::new();
+        let runner: Arc<dyn DecisionRunner> = Arc::new(FakeRunner::new(Vec::new()));
+        let same_runner_handle = DecisionHandle::new(Arc::clone(&runner));
+        let different_runner_handle = DecisionHandle::new(Arc::new(FakeRunner::new(Vec::new())));
+
+        let base =
+            Capabilities::read_only(&root).with_decision_handle(Some(same_runner_handle.clone()));
+
+        let rerooted = base.clone().with_root(&re_rooted);
+        let rerooted_keys = engine
+            .run("return Object.keys(tools).sort();", &rerooted)
+            .expect("keys query should succeed after re-rooting");
+        assert_eq!(rerooted_keys, r#"["decide","diff","grep","list","read"]"#);
+
+        let artifact_scoped = rerooted.clone().with_artifact_access(true);
+        let artifact_keys = engine
+            .run("return Object.keys(tools).sort();", &artifact_scoped)
+            .expect("keys query should succeed with artifact access");
+        assert_eq!(artifact_keys, r#"["decide","diff","grep","list","read"]"#);
+
+        assert_eq!(
+            artifact_scoped,
+            Capabilities::read_only(&re_rooted)
+                .with_artifact_access(true)
+                .with_decision_handle(Some(same_runner_handle.clone())),
+            "capabilities built with the same runner must compare equal"
+        );
+        assert_ne!(
+            artifact_scoped,
+            Capabilities::read_only(&re_rooted)
+                .with_artifact_access(true)
+                .with_decision_handle(Some(different_runner_handle)),
+            "capabilities built with different runners must compare unequal"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Edge-case table: batch cardinality is confined to the decisions
+    /// module's inclusive 8..=64 bound, and every rejected batch makes zero
+    /// runner calls.
+    #[test]
+    fn when_decide_called_given_batch_below_minimum_or_above_maximum_then_throws_and_makes_no_decision_call()
+     {
+        let dir = scratch_dir("decide-batch-bounds");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+        const QUESTIONS: &str = r#"{"is_helpful":{"type":"bool","instructions":"Judge the state.","true_criteria":"helpful","false_criteria":"not helpful"}}"#;
+
+        for (count, fragment) in [
+            (0usize, "at least 8"),
+            (7, "at least 8"),
+            (65, "at most 64"),
+        ] {
+            let code = format!(
+                "const states = Array.from({{ length: {count} }}, (_, i) => ({{ index: i }}));\nreturn tools.decide(states, {QUESTIONS});"
+            );
+            let error = engine
+                .run(&code, &caps)
+                .expect_err("a batch outside 8..=64 must be rejected");
+            assert!(error.contains("tools.decide:"), "count {count}: {error}");
+            assert!(error.contains(fragment), "count {count}: {error}");
+            assert!(
+                error.contains(&format!("(got {count})")),
+                "count {count}: {error}"
+            );
+            assert!(
+                fake.calls().is_empty(),
+                "count {count} reached the decision runner"
+            );
+        }
+
+        for count in [8usize, 64] {
+            let code = format!(
+                "const states = Array.from({{ length: {count} }}, (_, i) => ({{ index: i }}));\ntools.decide(states, {QUESTIONS});\nreturn states.length;"
+            );
+            let output = engine
+                .run(&code, &caps)
+                .expect("a batch inside 8..=64 must be accepted");
+            assert_eq!(output, count.to_string(), "accepted batch of {count}");
+        }
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "each accepted batch makes exactly one call");
+        assert_eq!(calls[0].0.len(), 8);
+        assert_eq!(calls[0].0[0], serde_json::json!({ "index": 0 }));
+        assert_eq!(calls[0].0[7], serde_json::json!({ "index": 7 }));
+        assert_eq!(calls[1].0.len(), 64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: the per-item size bound is inclusive at exactly 32 KiB
+    /// of serialized UTF-8 and rejects a single byte more before any runner
+    /// call.
+    #[test]
+    fn when_decide_called_given_state_item_at_size_boundary_then_exact_limit_passes_and_one_byte_over_fails_without_decision_call()
+     {
+        let dir = scratch_dir("decide-size-boundary");
+        let engine = QuickJsEngine::new();
+        // JSON.stringify adds the ten bytes of '{"pad":"' and '"}' around the
+        // padding, so these padding lengths serialize to 32768 and 32769.
+        let at_limit_padding = 32_758usize;
+        let over_limit_padding = 32_759usize;
+        const QUESTIONS: &str = r#"{"is_helpful":{"type":"bool","instructions":"Judge the state.","true_criteria":"helpful","false_criteria":"not helpful"}}"#;
+
+        let accepted = Arc::new(FakeRunner::new(Vec::new()));
+        let accepted_caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(accepted.clone())));
+        let code = format!(
+            "const pad = \"x\".repeat({at_limit_padding});\nconst states = Array.from({{ length: 8 }}, () => ({{ pad }}));\ntools.decide(states, {QUESTIONS});\nreturn \"accepted\";"
+        );
+        let output = engine
+            .run(&code, &accepted_caps)
+            .expect("an item at exactly the size limit must be accepted");
+        assert_eq!(output, "accepted");
+        let calls = accepted.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0.len(), 8);
+        assert_eq!(
+            serde_json::to_string(&calls[0].0[0])
+                .expect("a parsed state serializes")
+                .len(),
+            32_768
+        );
+
+        let rejected = Arc::new(FakeRunner::new(Vec::new()));
+        let rejected_caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(rejected.clone())));
+        let code = format!(
+            "const pad = \"x\".repeat({over_limit_padding});\nconst states = Array.from({{ length: 8 }}, () => ({{ pad }}));\nreturn tools.decide(states, {QUESTIONS});"
+        );
+        let error = engine
+            .run(&code, &rejected_caps)
+            .expect_err("an item one byte over the size limit must be rejected");
+        assert!(
+            error.contains("state at index 0 is 32769 bytes serialized"),
+            "{error}"
+        );
+        assert!(error.contains("32768-byte per-state limit"), "{error}");
+        assert!(
+            rejected.calls().is_empty(),
+            "the oversized batch reached the decision runner"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: every state item that is not a JSON-serializable
+    /// object kind is rejected at the binder, before any runner call.
+    #[test]
+    fn when_decide_called_given_non_object_state_item_then_throws_validation_error_and_makes_no_decision_call()
+     {
+        let dir = scratch_dir("decide-non-object-states");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+        const QUESTIONS: &str = r#"{"is_helpful":{"type":"bool","instructions":"Judge the state.","true_criteria":"helpful","false_criteria":"not helpful"}}"#;
+
+        let items = [
+            ("null", "null"),
+            ("array", "[1, 2, 3]"),
+            ("number", "42"),
+            ("string", "\"state\""),
+            ("boolean", "true"),
+            ("undefined", "undefined"),
+            ("function", "(function () {})"),
+            ("bigint", "10n"),
+            (
+                "self reference",
+                "(() => { const cyclic = {}; cyclic.self = cyclic; return cyclic; })()",
+            ),
+        ];
+        for (label, expression) in items {
+            let code = format!(
+                "const bad = {expression};\nconst states = [bad];\nfor (let i = 0; i < 7; i += 1) {{ states.push({{ index: i }}); }}\nreturn tools.decide(states, {QUESTIONS});"
+            );
+            let error = engine
+                .run(&code, &caps)
+                .expect_err("a non-object state must be rejected");
+            assert!(
+                error.contains("state at index 0 must be a JSON-serializable object"),
+                "{label}: {error}"
+            );
+            assert!(
+                fake.calls().is_empty(),
+                "the {label} state reached the decision runner"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: the questions argument must be a non-empty object and
+    /// every definition must name a known kind and carry its required fields,
+    /// all rejected before any runner call.
+    #[test]
+    fn when_decide_called_given_invalid_questions_argument_then_throws_and_makes_no_decision_call()
+    {
+        let dir = scratch_dir("decide-invalid-questions");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let shape = "tools.decide: questions must be a non-empty object mapping question ids to question definitions";
+        let definition = "tools.decide: question \"bad\" must have type \"bool\", \"choice\", or \"score\" with its required fields";
+        let cases = [
+            ("null questions", "null", shape),
+            ("array questions", "[]", shape),
+            ("empty questions", "{}", shape),
+            ("primitive questions", "42", shape),
+            (
+                "unknown type",
+                r#"{"bad":{"type":"unknown","instructions":"x"}}"#,
+                definition,
+            ),
+            (
+                "bool without instructions",
+                r#"{"bad":{"type":"bool","true_criteria":"y","false_criteria":"n"}}"#,
+                definition,
+            ),
+            (
+                "bool missing true criteria",
+                r#"{"bad":{"type":"bool","instructions":"x","false_criteria":"n"}}"#,
+                definition,
+            ),
+            (
+                "bool mistyped false criteria",
+                r#"{"bad":{"type":"bool","instructions":"x","true_criteria":"y","false_criteria":3}}"#,
+                definition,
+            ),
+            (
+                "bool empty true criteria",
+                r#"{"bad":{"type":"bool","instructions":"x","true_criteria":"","false_criteria":"n"}}"#,
+                definition,
+            ),
+            (
+                "choice missing choices",
+                r#"{"bad":{"type":"choice","instructions":"x"}}"#,
+                definition,
+            ),
+            (
+                "choice mistyped choices",
+                r#"{"bad":{"type":"choice","instructions":"x","choices":[]}}"#,
+                definition,
+            ),
+            (
+                "choice empty choices",
+                r#"{"bad":{"type":"choice","instructions":"x","choices":{}}}"#,
+                definition,
+            ),
+            (
+                "choice non-string description",
+                r#"{"bad":{"type":"choice","instructions":"x","choices":{"yes":1}}}"#,
+                definition,
+            ),
+            (
+                "choice empty description",
+                r#"{"bad":{"type":"choice","instructions":"x","choices":{"yes":""}}}"#,
+                definition,
+            ),
+            (
+                "score missing criteria",
+                r#"{"bad":{"type":"score","instructions":"x"}}"#,
+                definition,
+            ),
+            (
+                "score mistyped criteria",
+                r#"{"bad":{"type":"score","instructions":"x","criteria":"high"}}"#,
+                definition,
+            ),
+            (
+                "score empty criteria",
+                r#"{"bad":{"type":"score","instructions":"x","criteria":[]}}"#,
+                definition,
+            ),
+            (
+                "score non-string criterion",
+                r#"{"bad":{"type":"score","instructions":"x","criteria":["low",2]}}"#,
+                definition,
+            ),
+            (
+                "score empty criterion",
+                r#"{"bad":{"type":"score","instructions":"x","criteria":[""]}}"#,
+                definition,
+            ),
+        ];
+        for (label, questions, expected) in cases {
+            let code = format!(
+                "const states = Array.from({{ length: 8 }}, (_, i) => ({{ index: i }}));\nreturn tools.decide(states, {questions});"
+            );
+            let error = engine
+                .run(&code, &caps)
+                .expect_err("invalid questions must be rejected");
+            assert!(error.contains(expected), "{label}: {error}");
+            assert!(
+                fake.calls().is_empty(),
+                "the {label} case reached the decision runner"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Edge-case table: the per-run call budget is four, counted from the
+    /// first invocation, rejects the fifth before parsing, and resets on the
+    /// next run.
+    #[test]
+    fn when_decide_called_given_fifth_call_in_one_run_then_throws_limit_error_and_records_exactly_four_calls()
+     {
+        let dir = scratch_dir("decide-call-limit");
+        let engine = QuickJsEngine::new();
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+        const QUESTIONS: &str = r#"{"is_helpful":{"type":"bool","instructions":"Judge the state.","true_criteria":"helpful","false_criteria":"not helpful"}}"#;
+        let setup = "const states = Array.from({ length: 8 }, (_, i) => ({ index: i }));\n";
+
+        let code = format!(
+            "{setup}for (let i = 0; i < 4; i += 1) {{ tools.decide(states, {QUESTIONS}); }}\ntry {{ tools.decide(states, {QUESTIONS}); return \"the fifth call was accepted\"; }} catch (error) {{ return String(error); }}"
+        );
+        let output = engine
+            .run(&code, &caps)
+            .expect("the first four calls in one run must succeed");
+        assert!(
+            output.contains("at most 4 decide calls are allowed in a single script run"),
+            "{output}"
+        );
+        assert_eq!(
+            fake.calls().len(),
+            4,
+            "the rejected fifth call must not reach the runner"
+        );
+
+        let code = format!(
+            "{setup}for (let i = 0; i < 4; i += 1) {{ tools.decide(states, {QUESTIONS}); }}\nreturn \"four calls\";"
+        );
+        let output = engine
+            .run(&code, &caps)
+            .expect("the next run must start with a fresh counter");
+        assert_eq!(output, "four calls");
+        assert_eq!(fake.calls().len(), 8);
+
+        let code = format!(
+            "{setup}for (let i = 0; i < 5; i += 1) {{ tools.decide(states, {QUESTIONS}); }}\nreturn \"five calls\";"
+        );
+        let error = engine
+            .run(&code, &caps)
+            .expect_err("the fifth call of a later run must be rejected");
+        assert!(error.contains("at most 4 decide calls"), "{error}");
+        assert_eq!(fake.calls().len(), 12);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Core entry-point behavior: the decision runner's host time is charged
+    /// back to the run, so a runner that sleeps longer than the engine's
+    /// deadline still returns its structured answers.
+    #[test]
+    fn when_decide_call_sleeps_beyond_deadline_given_handle_present_then_structured_answers_return_instead_of_deadline_error()
+     {
+        let dir = scratch_dir("decide-host-io-offset");
+        let engine = QuickJsEngine::new().with_deadline(Duration::from_millis(100));
+        let response = decision_response(vec![(
+            "is_helpful",
+            DecisionAnswer::Bool { probability: 0.5 },
+        )]);
+        let fake = Arc::new(FakeRunner::sleeping(
+            vec![Ok(response); 8],
+            Duration::from_millis(300),
+        ));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        // A short JavaScript burst after the decision stays well inside the
+        // base deadline, so only the runner's host time can push the run past
+        // the wall clock.
+        let code = format!(
+            "const answers = tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});\n\
+             const until = Date.now() + 50;\n\
+             while (Date.now() < until) {{}}\n\
+             return answers;"
+        );
+        let output = engine
+            .run(&code, &caps)
+            .expect("a decision runner slower than the deadline must still return its answers");
+
+        let parsed: JsonValue = serde_json::from_str(&output)
+            .unwrap_or_else(|error| panic!("the result must be JSON, got {output}: {error}"));
+        let expected_entry = serde_json::json!({
+            "ok": true,
+            "answers": {"is_helpful": {"type": "bool", "probability": 0.5}}
+        });
+        assert_eq!(
+            parsed,
+            JsonValue::Array(vec![expected_entry; 8]),
+            "the sleeping runner's answers must come back in the structured shape"
+        );
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "the batch must reach the runner exactly once"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a handle alone must not loosen the wall-clock deadline; a
+    /// pure JavaScript loop that never asks for a decision is still interrupted
+    /// at the configured deadline.
+    #[test]
+    fn when_pure_javascript_loop_given_handle_present_then_wall_clock_deadline_error_still_occurs()
+    {
+        let dir = scratch_dir("decide-host-io-pure-loop");
+        let engine = QuickJsEngine::new().with_deadline(Duration::from_millis(100));
+        let fake = Arc::new(FakeRunner::new(Vec::new()));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let started = Instant::now();
+        let error = engine
+            .run("while (true) {}", &caps)
+            .expect_err("a pure loop must still be interrupted at the deadline");
+        let elapsed = started.elapsed();
+
+        assert!(
+            error.contains("script exceeded the 100ms wall-clock deadline"),
+            "the existing deadline error must be preserved: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the loop must be interrupted at the configured deadline, not the default one: {elapsed:?}"
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "a pure loop must not reach the decision runner"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Contract and invariant check: the host-I/O offset belongs to one run,
+    /// so a decide call in one run never extends the next run's deadline.
+    #[test]
+    fn when_script_run_followed_by_another_run_given_prior_decide_call_then_host_offset_does_not_leak_between_runs()
+     {
+        let dir = scratch_dir("decide-host-io-no-leak");
+        let engine = QuickJsEngine::new().with_deadline(Duration::from_millis(100));
+        let response = decision_response(vec![(
+            "is_helpful",
+            DecisionAnswer::Bool { probability: 0.5 },
+        )]);
+        let fake = Arc::new(FakeRunner::sleeping(
+            vec![Ok(response); 8],
+            Duration::from_millis(500),
+        ));
+        let caps = Capabilities::read_only(&dir)
+            .with_decision_handle(Some(DecisionHandle::new(fake.clone())));
+
+        let code = format!("return tools.decide({DECIDE_STATES}, {THREE_QUESTIONS});");
+        engine
+            .run(&code, &caps)
+            .expect("the run that made a sleeping decide call must complete");
+
+        let started = Instant::now();
+        let error = engine
+            .run("while (true) {}", &caps)
+            .expect_err("the next run must keep the original deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            error.contains("script exceeded the 100ms wall-clock deadline"),
+            "the prior run's host time must not extend this run: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "a leaked 500ms offset would postpone this run's 100ms deadline: {elapsed:?}"
+        );
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "the pure loop must not call the decision runner"
         );
 
         let _ = fs::remove_dir_all(&dir);

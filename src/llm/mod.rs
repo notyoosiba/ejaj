@@ -17,6 +17,7 @@
 
 pub mod anthropic;
 pub mod chat_completions;
+pub mod decisions;
 pub mod factory;
 pub mod responses_api;
 

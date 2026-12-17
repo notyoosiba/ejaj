@@ -48,7 +48,12 @@ pub(crate) fn to_spec_in(
     invocation: InvocationContext<'_>,
 ) -> Outcome {
     let mut messages = vec![
-        Message::system(format!("{}{}", prompts::SPEC_SYSTEM_PROMPT, scope)),
+        Message::system(format!(
+            "{}{}{}",
+            prompts::SPEC_SYSTEM_PROMPT,
+            scope,
+            prompts::decision_guidance(Phase::Spec, config.has_jeff())
+        )),
         Message::user(format!(
             "{}{}",
             prompts::SPEC_KICKOFF_PROMPT,
@@ -75,5 +80,135 @@ pub(crate) fn to_spec_in(
         Stop::Review(_) => unreachable!("the spec agent offers no review handoff"),
         Stop::Triage(_) => unreachable!("the spec agent offers no triage handoff"),
         Stop::Complete => unreachable!("the spec agent offers no completion"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{CallError, Outgoing, RawResponse, Transport};
+    use crate::loops::test_support::JEFF_GUIDANCE;
+    use crate::plan_document::Plan;
+    use std::sync::{Arc, Mutex};
+
+    /// A transport that serves canned chat-completions replies in order and
+    /// records every request body it saw.
+    struct Script {
+        bodies: Mutex<Vec<String>>,
+        requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl Script {
+        fn new(bodies: Vec<String>) -> Arc<Script> {
+            Arc::new(Script {
+                bodies: Mutex::new(bodies),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<serde_json::Value> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Transport for Script {
+        fn send(&self, outgoing: &Outgoing) -> Result<RawResponse, CallError> {
+            self.requests.lock().unwrap().push(outgoing.body.clone());
+            let mut bodies = self.bodies.lock().unwrap();
+            assert!(
+                !bodies.is_empty(),
+                "the spec pass made an unexpected extra request"
+            );
+            Ok(RawResponse {
+                status: 200,
+                body: bodies.remove(0),
+            })
+        }
+    }
+
+    fn answer(text: &str) -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": text,
+                    "tool_calls": [],
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    fn config(script: Arc<Script>) -> Config {
+        Config::new(
+            "http://script.test/v1/chat/completions",
+            "test-model",
+            Some("test-key".to_string()),
+        )
+        .with_transport(script)
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            goal: "Append startup guidance".to_string(),
+            decisions: Vec::new(),
+            defaults: Vec::new(),
+            constraints: Vec::new(),
+            open_questions: Vec::new(),
+        }
+    }
+
+    /// The first system message the spec pass sends is the unchanged spec
+    /// prompt, then the scope, then the spec phase's guidance, in that order.
+    #[test]
+    fn when_session_started_given_jeff_configured_then_first_message_is_prompt_scope_and_guidance_in_order()
+     {
+        let script = Script::new(vec![answer("ready for the spec")]);
+        let config = config(script.clone()).with_jeff(
+            "http://jeff.test/v1/chat/completions",
+            "jeff-model",
+            Some("jeff-key".to_string()),
+        );
+        let scope = "# the approved spec scope";
+
+        assert!(matches!(to_spec(&config, scope, &plan()), Outcome::TurnEnd));
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 1, "the spec pass sent one request");
+        let first = requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("the first request carries a system message");
+        assert_eq!(
+            first,
+            format!("{}{}{}", prompts::SPEC_SYSTEM_PROMPT, scope, JEFF_GUIDANCE),
+            "the spec system prompt, scope and spec guidance keep their order"
+        );
+    }
+
+    /// Empty/zero/nil boundary: without Jeff configured the appended guidance is
+    /// empty, so the first system message is exactly the prompt followed by the
+    /// scope, byte for byte.
+    #[test]
+    fn when_session_started_given_jeff_not_configured_then_first_message_is_byte_identical_to_before()
+     {
+        let script = Script::new(vec![answer("ready for the spec")]);
+        let config = config(script.clone());
+        let scope = "# the approved spec scope";
+
+        assert!(matches!(to_spec(&config, scope, &plan()), Outcome::TurnEnd));
+
+        let requests = script.requests();
+        let first = requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("the first request carries a system message");
+        assert_eq!(
+            first,
+            format!("{}{}", prompts::SPEC_SYSTEM_PROMPT, scope),
+            "no guidance is appended while Jeff is not configured"
+        );
+        assert!(
+            !first.contains("tools.decide"),
+            "the disabled first message carries no decision guidance"
+        );
     }
 }

@@ -303,6 +303,60 @@ pub fn giga_from_environment(
     Ok(Some(resolved))
 }
 
+/// Resolve the Jeff provider's settings from already-read values. The block has
+/// no defaults: both coordinates must carry a non-blank value, and a
+/// half-written block resolves to `None`. Jeff has no reasoning-effort knob, so
+/// the effort is always absent.
+fn jeff_from_values(
+    url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    auth: Option<String>,
+) -> Option<ProviderSettings> {
+    settings(url, model, api_key, auth, None)
+}
+
+/// The Jeff provider's settings from the process environment.
+pub fn jeff_from_env() -> Result<Option<ProviderSettings>, String> {
+    jeff_from_environment(&env_value)
+}
+
+/// The Jeff provider's settings from `environment`. The key and auth come only
+/// from `LLM_JEFF_API_KEY` and `LLM_JEFF_AUTH`; both `LLM_JEFF_URL` and
+/// `LLM_JEFF_MODEL` are required. The optional input, cached-input and output
+/// prices come only from their own `LLM_JEFF_*_PRICE_PER_MILLION_USD`
+/// variables and are validated only once the block is known complete, so an
+/// absent block never fails on a stray price. No other provider's variable is
+/// ever consulted.
+pub fn jeff_from_environment(
+    environment: Environment<'_>,
+) -> Result<Option<ProviderSettings>, String> {
+    let Some(mut resolved) = jeff_from_values(
+        environment("LLM_JEFF_URL"),
+        environment("LLM_JEFF_MODEL"),
+        environment("LLM_JEFF_API_KEY"),
+        environment("LLM_JEFF_AUTH"),
+    ) else {
+        return Ok(None);
+    };
+    resolved.input_price_per_million_usd = token_price(
+        "LLM_JEFF_INPUT_PRICE_PER_MILLION_USD",
+        "input",
+        environment("LLM_JEFF_INPUT_PRICE_PER_MILLION_USD"),
+    )?;
+    resolved.cached_input_price_per_million_usd = token_price(
+        "LLM_JEFF_CACHED_INPUT_PRICE_PER_MILLION_USD",
+        "cached input",
+        environment("LLM_JEFF_CACHED_INPUT_PRICE_PER_MILLION_USD"),
+    )?;
+    resolved.output_price_per_million_usd = token_price(
+        "LLM_JEFF_OUTPUT_PRICE_PER_MILLION_USD",
+        "output",
+        environment("LLM_JEFF_OUTPUT_PRICE_PER_MILLION_USD"),
+    )?;
+    Ok(Some(resolved))
+}
+
 /// The Smoll coordinate that is missing when either required value is absent
 /// or blank: the model first, then the key. `None` means both carry a usable
 /// value. Pure, over already-read strings.
@@ -405,6 +459,20 @@ pub fn missing_giga_variable(url: Option<&str>, model: Option<&str>) -> Option<&
     }
 }
 
+/// The Jeff coordinate that is missing when exactly one of `url` and `model`
+/// carries a non-blank value, and `None` when the block is complete or wholly
+/// absent. A present-but-blank value counts as absent, like every other blank
+/// in this module. Pure, over already-read strings.
+pub fn missing_jeff_variable(url: Option<&str>, model: Option<&str>) -> Option<&'static str> {
+    let url = url.filter(|value| !value.trim().is_empty());
+    let model = model.filter(|value| !value.trim().is_empty());
+    match (url, model) {
+        (Some(_), None) => Some("LLM_JEFF_MODEL"),
+        (None, Some(_)) => Some("LLM_JEFF_URL"),
+        _ => None,
+    }
+}
+
 /// The fatal message when `mode` needs the giga provider but `has_giga` is
 /// false, `None` otherwise. Pure, so the requirement is unit-tested without
 /// building a configuration.
@@ -441,6 +509,8 @@ mod tests {
     const MODEL: &str = "test-model";
     const SMOLL_URL: &str = "https://smoll.test/v1/messages";
     const SMOLL_MODEL: &str = "smoll-model";
+    const JEFF_URL: &str = "https://jeff.test/v1/chat/completions";
+    const JEFF_MODEL: &str = "jeff-model";
 
     /// An isolated environment: a table consulted by canonical variable name.
     fn environment<'a>(
@@ -1398,6 +1468,282 @@ mod tests {
                     "variable {variable} value {invalid:?}"
                 );
             }
+        }
+    }
+
+    /// Core entry-point behavior: a complete Jeff block carries the URL and
+    /// model as supplied, the key from `LLM_JEFF_API_KEY` with a blank treated
+    /// as unset, the auth switch only for a trimmed, case-insensitive `none`,
+    /// and never a reasoning effort.
+    #[test]
+    fn when_resolving_jeff_given_both_coordinates_non_blank_then_returns_settings_with_key_auth_switch_and_no_reasoning_effort()
+     {
+        // (auth, key, expected auth_disabled, expected key)
+        let cases = [
+            (Some("none"), Some("jeff-key"), true, Some("jeff-key")),
+            (Some("  NoNe  "), Some("jeff-key"), true, Some("jeff-key")),
+            (Some("bearer"), Some("jeff-key"), false, Some("jeff-key")),
+            (None, Some("jeff-key"), false, Some("jeff-key")),
+            (Some("none"), Some("   "), true, None),
+            (Some("NONE"), None, true, None),
+        ];
+
+        for (auth, key, expected_disabled, expected_key) in cases {
+            let mut values = vec![("LLM_JEFF_URL", JEFF_URL), ("LLM_JEFF_MODEL", JEFF_MODEL)];
+            if let Some(auth) = auth {
+                values.push(("LLM_JEFF_AUTH", auth));
+            }
+            if let Some(key) = key {
+                values.push(("LLM_JEFF_API_KEY", key));
+            }
+
+            let resolved = jeff_from_environment(&environment(&values))
+                .expect("the complete Jeff block resolves")
+                .expect("the Jeff block is configured");
+
+            assert_eq!(resolved.url, JEFF_URL, "auth {auth:?} key {key:?}");
+            assert_eq!(resolved.model, JEFF_MODEL, "auth {auth:?} key {key:?}");
+            assert_eq!(
+                resolved.api_key.as_deref(),
+                expected_key,
+                "auth {auth:?} key {key:?}"
+            );
+            assert_eq!(
+                resolved.auth_disabled, expected_disabled,
+                "auth {auth:?} key {key:?}"
+            );
+            assert_eq!(resolved.reasoning_effort, None, "auth {auth:?} key {key:?}");
+            assert_eq!(resolved.input_price_per_million_usd, None);
+            assert_eq!(resolved.cached_input_price_per_million_usd, None);
+            assert_eq!(resolved.output_price_per_million_usd, None);
+        }
+    }
+
+    /// A padded Jeff block keeps its URL and model exactly as supplied: only
+    /// blankness is judged, never a rewrite of the configured values.
+    #[test]
+    fn when_resolving_jeff_given_padded_coordinates_then_carries_them_as_supplied() {
+        let values = [
+            ("LLM_JEFF_URL", " https://jeff.test/v1/chat/completions "),
+            ("LLM_JEFF_MODEL", " jeff-model "),
+        ];
+
+        let resolved = jeff_from_environment(&environment(&values))
+            .expect("the complete Jeff block resolves")
+            .expect("the Jeff block is configured");
+
+        assert_eq!(resolved.url, " https://jeff.test/v1/chat/completions ");
+        assert_eq!(resolved.model, " jeff-model ");
+    }
+
+    /// Edge-case table: an absent, empty or whitespace-only Jeff block is
+    /// absent, even when its key or auth is set, and a stray invalid price
+    /// alone never fails resolution.
+    #[test]
+    fn when_resolving_jeff_given_absent_or_blank_coordinates_then_returns_absent() {
+        let cases: [Vec<(&'static str, &'static str)>; 5] = [
+            vec![],
+            vec![("LLM_JEFF_URL", ""), ("LLM_JEFF_MODEL", "")],
+            vec![("LLM_JEFF_URL", "   "), ("LLM_JEFF_MODEL", "\t \n")],
+            vec![
+                ("LLM_JEFF_URL", "   "),
+                ("LLM_JEFF_MODEL", ""),
+                ("LLM_JEFF_API_KEY", "jeff-key"),
+                ("LLM_JEFF_AUTH", "none"),
+            ],
+            vec![("LLM_JEFF_URL", "\n"), ("LLM_JEFF_MODEL", " \t")],
+        ];
+
+        for values in &cases {
+            assert!(
+                jeff_from_environment(&environment(values))
+                    .expect("an absent Jeff block is not an error")
+                    .is_none(),
+                "{values:?}"
+            );
+        }
+
+        for (variable, invalid) in [
+            ("LLM_JEFF_INPUT_PRICE_PER_MILLION_USD", "not-a-rate"),
+            ("LLM_JEFF_CACHED_INPUT_PRICE_PER_MILLION_USD", "-1"),
+            ("LLM_JEFF_OUTPUT_PRICE_PER_MILLION_USD", "NaN"),
+        ] {
+            let values = [
+                ("LLM_JEFF_URL", "  "),
+                ("LLM_JEFF_MODEL", ""),
+                (variable, invalid),
+            ];
+            assert!(
+                jeff_from_environment(&environment(&values))
+                    .expect("a stray Jeff price never fails an absent block")
+                    .is_none(),
+                "variable {variable} value {invalid:?}"
+            );
+        }
+    }
+
+    /// Edge-case table: a complete Jeff block validates each of its three
+    /// prices after the block is known complete. Malformed, negative and
+    /// non-finite values name the exact variable; blank and absent values stay
+    /// unset, and zero is the minimum valid rate.
+    #[test]
+    fn when_resolving_jeff_given_complete_block_with_invalid_price_then_fails_naming_that_variable()
+    {
+        let variables = [
+            ("LLM_JEFF_INPUT_PRICE_PER_MILLION_USD", "input"),
+            (
+                "LLM_JEFF_CACHED_INPUT_PRICE_PER_MILLION_USD",
+                "cached input",
+            ),
+            ("LLM_JEFF_OUTPUT_PRICE_PER_MILLION_USD", "output"),
+        ];
+
+        for (variable, token_kind) in variables {
+            for invalid in ["abc", "-1", "-0.5", "NaN", "inf", "-inf"] {
+                let values = [
+                    ("LLM_JEFF_URL", JEFF_URL),
+                    ("LLM_JEFF_MODEL", JEFF_MODEL),
+                    (variable, invalid),
+                ];
+                let error = jeff_from_environment(&environment(&values))
+                    .err()
+                    .unwrap_or_else(|| panic!("Jeff must refuse {variable}={invalid:?}"));
+
+                assert_eq!(
+                    error,
+                    format!(
+                        "{variable} must be a finite, non-negative number of USD per million {token_kind} tokens."
+                    ),
+                    "variable {variable} value {invalid:?}"
+                );
+            }
+        }
+
+        for (slot, (variable, _)) in variables.into_iter().enumerate() {
+            let absent = [("LLM_JEFF_URL", JEFF_URL), ("LLM_JEFF_MODEL", JEFF_MODEL)];
+            let resolved = jeff_from_environment(&environment(&absent))
+                .expect("the absent Jeff price is unset")
+                .expect("the Jeff block is configured");
+            assert_eq!(jeff_rate(&resolved, slot), None, "absent {variable}");
+
+            for blank in ["", "   ", "\t \n"] {
+                let values = [
+                    ("LLM_JEFF_URL", JEFF_URL),
+                    ("LLM_JEFF_MODEL", JEFF_MODEL),
+                    (variable, blank),
+                ];
+                let resolved = jeff_from_environment(&environment(&values))
+                    .expect("a blank Jeff price is unset")
+                    .expect("the Jeff block is configured");
+                assert_eq!(
+                    jeff_rate(&resolved, slot),
+                    None,
+                    "variable {variable} blank {blank:?}"
+                );
+            }
+
+            let values = [
+                ("LLM_JEFF_URL", JEFF_URL),
+                ("LLM_JEFF_MODEL", JEFF_MODEL),
+                (variable, " 0.0 "),
+            ];
+            let resolved = jeff_from_environment(&environment(&values))
+                .expect("zero is a configured Jeff price")
+                .expect("the Jeff block is configured");
+            assert_eq!(
+                jeff_rate(&resolved, slot),
+                Some(0.0),
+                "variable {variable} zero"
+            );
+        }
+    }
+
+    /// Contract: exactly one non-blank Jeff coordinate names the missing
+    /// canonical variable; a complete or wholly absent block names none, and a
+    /// present-but-blank coordinate counts as absent.
+    #[test]
+    fn when_resolving_jeff_given_exactly_one_coordinate_non_blank_then_names_the_missing_variable()
+    {
+        assert_eq!(
+            missing_jeff_variable(Some(JEFF_URL), None),
+            Some("LLM_JEFF_MODEL")
+        );
+        assert_eq!(
+            missing_jeff_variable(None, Some(JEFF_MODEL)),
+            Some("LLM_JEFF_URL")
+        );
+        assert_eq!(
+            missing_jeff_variable(Some("   "), Some(JEFF_MODEL)),
+            Some("LLM_JEFF_URL")
+        );
+        assert_eq!(
+            missing_jeff_variable(Some(JEFF_URL), Some("\t ")),
+            Some("LLM_JEFF_MODEL")
+        );
+        assert_eq!(
+            missing_jeff_variable(Some(JEFF_URL), Some(JEFF_MODEL)),
+            None
+        );
+        assert_eq!(missing_jeff_variable(None, None), None);
+        assert_eq!(missing_jeff_variable(Some("  "), Some("   ")), None);
+    }
+
+    /// Maximum limit and ordinary rates: the largest finite f64 and a padded
+    /// ordinary number are valid Jeff rates carried through unchanged.
+    #[test]
+    fn when_resolving_jeff_given_maximum_finite_and_padded_prices_then_carries_each_rate() {
+        let values = [
+            ("LLM_JEFF_URL", JEFF_URL),
+            ("LLM_JEFF_MODEL", JEFF_MODEL),
+            (
+                "LLM_JEFF_INPUT_PRICE_PER_MILLION_USD",
+                "1.7976931348623157e308",
+            ),
+            ("LLM_JEFF_CACHED_INPUT_PRICE_PER_MILLION_USD", " 0.25 "),
+            ("LLM_JEFF_OUTPUT_PRICE_PER_MILLION_USD", "10"),
+        ];
+
+        let resolved = jeff_from_environment(&environment(&values))
+            .expect("finite non-negative Jeff prices resolve")
+            .expect("the Jeff block is configured");
+
+        assert_eq!(resolved.input_price_per_million_usd, Some(f64::MAX));
+        assert_eq!(resolved.cached_input_price_per_million_usd, Some(0.25));
+        assert_eq!(resolved.output_price_per_million_usd, Some(10.0));
+    }
+
+    /// Unauthorized/forbidden boundary: the Mid and Giga coordinates, keys and
+    /// auth switches cannot configure Jeff, so no Jeff block is resolved.
+    #[test]
+    fn when_resolving_jeff_given_only_other_provider_credentials_then_returns_absent() {
+        let values = [
+            ("LLM_MID_URL", URL),
+            ("LLM_MID_MODEL", MODEL),
+            ("LLM_MID_API_KEY", "mid-key"),
+            ("LLM_MID_AUTH", "none"),
+            ("LLM_GIGA_URL", "https://giga.test/v1/responses"),
+            ("LLM_GIGA_MODEL", "giga-model"),
+            ("LLM_GIGA_API_KEY", "giga-key"),
+            ("LLM_GIGA_AUTH", "none"),
+            ("LLM_SMOLL_URL", SMOLL_URL),
+            ("LLM_SMOLL_MODEL", SMOLL_MODEL),
+            ("LLM_SMOLL_API_KEY", "smoll-key"),
+        ];
+
+        assert!(
+            jeff_from_environment(&environment(&values))
+                .expect("other provider credentials do not configure Jeff")
+                .is_none()
+        );
+    }
+
+    /// One of the three Jeff rates by table slot, observed through the public
+    /// settings.
+    fn jeff_rate(settings: &ProviderSettings, slot: usize) -> Option<f64> {
+        match slot {
+            0 => settings.input_price_per_million_usd,
+            1 => settings.cached_input_price_per_million_usd,
+            _ => settings.output_price_per_million_usd,
         }
     }
 }

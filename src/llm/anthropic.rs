@@ -198,6 +198,7 @@ impl LlmProvider for AnthropicProvider {
             extra: Map::new(),
             usage,
             truncated,
+            commentary: false,
         })
     }
 }
@@ -215,6 +216,7 @@ fn empty_assistant(truncated: bool, usage: Option<TokenUsage>) -> Message {
         extra: Map::new(),
         usage,
         truncated,
+        commentary: false,
     }
 }
 
@@ -635,6 +637,7 @@ mod tests {
             extra: Map::new(),
             usage: None,
             truncated: false,
+            commentary: false,
         }
     }
 

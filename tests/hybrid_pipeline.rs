@@ -18,6 +18,7 @@ use ejaj::plan_document::Plan;
 use ejaj::specification::Specification;
 use ejaj::tickets::TicketSet;
 use ejaj::tools::Phase;
+use ejaj::triage::TriageState;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -268,6 +269,90 @@ fn when_running_given_recorded_hybrid_pipeline_then_preserves_giga_mid_and_smoll
     );
 }
 
+#[test]
+fn when_repairing_tickets_given_hybrid_mode_then_routes_repair_to_tickets_provider() {
+    let repaired = common::repaired_ticket_set();
+    let (config, transport) = common::scripted_hybrid_repair_pipeline(
+        common::multi_ticket_set(),
+        common::TriageScript::OneBlocked(TriageState::ReadyForHuman),
+        repaired.clone(),
+        common::TriageScript::AllReady,
+    );
+
+    let dir = scratch_dir();
+    let repository = common::TempRepo::at(dir.clone());
+    repository.commit_baseline();
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &dir);
+    repository.keep();
+    assert!(
+        matches!(step, Step::Complete),
+        "the authorized repaired set must complete: {step:?}"
+    );
+
+    let requests = transport.requests.lock().unwrap().clone();
+    let urls = transport.urls_called.lock().unwrap().clone();
+    let repairs: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.to_string().contains(common::REPAIR_MARKER))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(repairs.len(), 1, "exactly one repair pass runs");
+    assert_eq!(
+        urls[repairs[0]],
+        common::test_giga_url(),
+        "the repair pass must use the tickets phase's giga provider"
+    );
+    assert_ne!(
+        urls[repairs[0]],
+        common::test_url(),
+        "the repair pass must not route through the code provider"
+    );
+
+    // The follow-up audit stays on the triage phase's provider, and every code
+    // request after the repair still runs on the mid provider.
+    let triages: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.to_string().contains(common::TRIAGE_MARKER))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        triages.len(),
+        2,
+        "the initial audit and one follow-up audit"
+    );
+    assert!(
+        triages[1] > repairs[0],
+        "the follow-up audit must run after the repair"
+    );
+    assert_eq!(urls[triages[1]], common::test_giga_url());
+    let code_indices: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.to_string().contains(common::CODE_MARKER))
+        .map(|(index, _)| index)
+        .collect();
+    assert!(!code_indices.is_empty(), "the repaired ticket must run");
+    for index in code_indices {
+        assert_eq!(
+            urls[index],
+            common::test_url(),
+            "the code phase must stay on the mid provider"
+        );
+    }
+
+    let status: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("tickets/queue-status.json"))
+            .expect("the queue status is written"),
+    )
+    .expect("the queue status is JSON");
+    assert_eq!(status["1-repaired-verify-command-output"], "completed");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Edge-case table: every hybrid phase has exactly one established endpoint,
 /// whichever phase comes before or after it in a run.
 #[test]
@@ -402,6 +487,33 @@ fn triage_request_index(transport: &common::ScriptedTransport) -> usize {
         .expect("the run made a triage request")
 }
 
+/// The position of the one clarification request the run made, located by its
+/// terminal user message on either wire format.
+fn clarification_request_index(transport: &common::ScriptedTransport) -> usize {
+    transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|body| {
+            let items = body["messages"]
+                .as_array()
+                .or_else(|| body["input"].as_array());
+            let terminal = items.and_then(|items| {
+                items.iter().rev().find_map(|message| {
+                    if message["role"] == "user" {
+                        message["content"].as_str().map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            });
+            terminal
+                .is_some_and(|text| text.starts_with(ejaj::prompts::CLARIFICATION_KICKOFF_MARKER))
+        })
+        .expect("the run made a clarification request")
+}
+
 /// The mode still splits by what a phase does: the additional triage audit
 /// inspects and designs, so hybrid routes it to the giga beside plan, spec,
 /// tickets and review, while the code phase stays on the mid. Summary always
@@ -473,6 +585,82 @@ fn when_triaging_tickets_given_hybrid_mode_then_routes_the_audit_to_giga() {
     // The report the audit produced landed beside the plan and the spec.
     assert!(dir.join("ticket-triage.md").is_file());
     assert_eq!(config.provider(Phase::Triage).name(), "responses");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A blocked needs-info triage stop runs one clarification turn, and hybrid
+/// routes that turn to the giga provider immediately after the triage audit
+/// instead of falling back to the mid provider or running the queue.
+#[test]
+fn when_triaging_given_needs_info_stop_in_hybrid_mode_then_routes_clarification_to_giga() {
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_triage(common::TriageScript::Blocked(TriageState::NeedsInfo))
+            .with_clarification(common::ClarificationScript::AsksQuestion),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone())
+        .with_giga(
+            common::test_giga_url(),
+            common::test_giga_model(),
+            Some(common::TEST_API_KEY.to_string()),
+        )
+        .with_mode(Mode::Hybrid);
+    assert_hybrid_routing(&config);
+
+    let dir = scratch_dir();
+    let repository = common::TempRepo::at(dir.clone());
+    repository.commit_baseline();
+
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &dir);
+    assert!(
+        matches!(step, Step::Retry),
+        "a needs-info triage stop with an asking clarification leaves a clean retry: {step:?}"
+    );
+
+    let requests = transport.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        5,
+        "plan, spec, tickets, triage and clarification -- no code or summary request"
+    );
+    assert!(
+        requests[0].to_string().contains(common::PLAN_MARKER),
+        "the first request is the plan pass"
+    );
+    assert!(
+        requests[1].to_string().contains(common::SPEC_MARKER),
+        "the second request is the spec pass"
+    );
+    assert!(
+        requests[2].to_string().contains(common::TICKETS_MARKER),
+        "the third request is the tickets pass"
+    );
+    assert_eq!(
+        triage_request_index(&transport),
+        3,
+        "the triage request follows the three handoff writes"
+    );
+    assert_eq!(
+        clarification_request_index(&transport),
+        4,
+        "the clarification request immediately follows triage and is the last request"
+    );
+
+    let urls = transport.urls_called.lock().unwrap().clone();
+    assert_eq!(urls.len(), 5, "one URL recorded per provider request");
+    assert_eq!(
+        urls[3],
+        common::test_giga_url(),
+        "the triage request must run on the giga provider"
+    );
+    assert_eq!(
+        urls[4],
+        common::test_giga_url(),
+        "the clarification turn must run on the giga provider"
+    );
+    assert_hybrid_routing(&config);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1346,4 +1534,130 @@ fn when_hybrid_code_work_retries_given_configured_code_phase_then_records_initia
     assert_eq!(retry["model"], serde_json::json!(common::TEST_GIGA_MODEL));
 
     let _ = fs::remove_dir_all(&state);
+}
+
+// ---------------------------------------------------------------------------
+// Specification reuse across an equal clean retry
+// ---------------------------------------------------------------------------
+
+/// How many requests the transport was handed whose body carries `marker`.
+fn request_count(transport: &common::ScriptedTransport, marker: &str) -> usize {
+    transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|body| body.to_string().contains(marker))
+        .count()
+}
+
+/// Regression: a clean downstream retry whose next handoff carries the same
+/// typed plan reuses the retained specification, so no second spec-phase
+/// request runs. The retry still proceeds to tickets, and every phase request
+/// that does run keeps the configured hybrid route: giga for plan, tickets and
+/// triage, mid for code, giga for review and Smoll for the summary.
+#[test]
+fn when_retrying_given_equal_plan_in_hybrid_mode_then_preserves_phase_provider_routing() {
+    let workspace = scratch_dir();
+    let repository = common::TempRepo::at(workspace.clone());
+    let first_dir = repository.path().join(".ejaj/run-1");
+    let second_dir = repository.path().join(".ejaj/run-2");
+    fs::create_dir_all(&first_dir).expect("the first run directory is creatable");
+    fs::create_dir_all(&second_dir).expect("the second run directory is creatable");
+    repository.commit_baseline();
+
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_plan_handoffs(vec![common::harmless_plan_fixture()])
+            .with_tickets_handoff(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::TurnEnd,
+                common::HandoffReply::Handoff,
+            ]))
+            // The retry's completed queue must record a real change, so the
+            // finished run has something the repository can commit.
+            .with_bash_command("printf 'hybrid change\n' > hybrid-change.txt"),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone())
+        .with_giga(
+            common::test_giga_url(),
+            common::test_giga_model(),
+            Some(common::TEST_API_KEY.to_string()),
+        )
+        .with_mode(Mode::Hybrid);
+    assert_hybrid_routing(&config);
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+
+    let first = pipeline.ask(&common::harmless_plan_request(), &first_dir);
+    assert!(
+        matches!(first, Step::Retry),
+        "the tickets stop leaves a clean retry: {first:?}"
+    );
+    let spec_requests_after_first = request_count(&transport, common::SPEC_MARKER);
+    assert_eq!(
+        spec_requests_after_first, 1,
+        "the first ask runs exactly one specification pass"
+    );
+    assert_eq!(
+        request_count(&transport, common::TICKETS_MARKER),
+        2,
+        "the first ask's tickets attempt and its fresh-session retry both run"
+    );
+
+    let second = pipeline.ask(&common::harmless_plan_request(), &second_dir);
+    assert!(
+        matches!(second, Step::Complete),
+        "the equal-plan retry reuses the specification and finishes the queue: {second:?}"
+    );
+
+    assert_eq!(
+        request_count(&transport, common::SPEC_MARKER),
+        spec_requests_after_first,
+        "the equal-plan retry sends no additional specification-phase request"
+    );
+    assert_eq!(
+        request_count(&transport, common::TICKETS_MARKER),
+        3,
+        "the retry continues to the tickets phase"
+    );
+
+    let requests = transport.requests.lock().unwrap().clone();
+    let tickets_requests: Vec<&serde_json::Value> = requests
+        .iter()
+        .filter(|body| body.to_string().contains(common::TICKETS_MARKER))
+        .collect();
+    let reused_tickets = tickets_requests
+        .last()
+        .expect("the retry made a tickets request");
+    assert!(
+        reused_tickets
+            .to_string()
+            .contains("The solution involves executing the command"),
+        "the tickets request carries the reused specification: {reused_tickets}"
+    );
+
+    let urls = transport.urls_called.lock().unwrap().clone();
+    let expected = vec![
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_giga_url(),
+        common::test_url(),
+        common::test_url(),
+        common::test_giga_url(),
+        common::TEST_SMOLL_URL.to_string(),
+    ];
+    assert_eq!(
+        *urls, expected,
+        "plan, the one spec pass, every tickets attempt, triage, both code turns, review and summary keep their configured hybrid routes"
+    );
+    assert!(
+        second_dir.join("spec.md").is_file(),
+        "the reused run writes its own canonical specification artifact"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
 }
