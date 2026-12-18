@@ -5,6 +5,7 @@ use ejaj::pipeline::{DirtyPolicy, Pipeline, Step};
 use ejaj::status;
 use rustyline::error::ReadlineError;
 use rustyline::{Cmd, DefaultEditor, EventHandler, KeyCode, KeyEvent, Modifiers};
+use std::cell::RefCell;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
@@ -389,10 +390,14 @@ fn git_failure_message(stage: &str, reason: &str) -> String {
     }
 }
 
-/// One prompt cycle: read, classify, and handle the line or the stop.
-fn repl_action(rl: &mut DefaultEditor, pipeline: &mut Pipeline) -> ReplAction {
-    match classify_readline(rl.readline("plan>> ")) {
-        ReplRead::Line(line) => handle_line(rl, pipeline, &line),
+/// One prompt cycle dispatch: hand a submitted line to the injected handler
+/// unchanged, or select continue or exit without calling it.
+fn repl_cycle_action<F>(read: ReplRead, handle_line: F) -> ReplAction
+where
+    F: FnOnce(&str) -> ReplAction,
+{
+    match read {
+        ReplRead::Line(line) => handle_line(&line),
         ReplRead::Interrupted => ReplAction::Continue,
         ReplRead::Eof => ReplAction::Exit,
         ReplRead::Failed(e) => {
@@ -402,16 +407,38 @@ fn repl_action(rl: &mut DefaultEditor, pipeline: &mut Pipeline) -> ReplAction {
     }
 }
 
-/// Add one nonblank trimmed line to history and hand it to the pipeline once.
-/// A dirty working tree asks at the REPL's own prompt before anything runs;
-/// without a terminal the abort path silently keeps today's fatal failure.
-fn handle_line(rl: &mut DefaultEditor, pipeline: &mut Pipeline, line: &str) -> ReplAction {
+/// One prompt cycle: read, classify, and handle the line or the stop.
+fn repl_action(rl: &mut DefaultEditor, pipeline: &mut Pipeline) -> ReplAction {
+    let read = classify_readline(rl.readline("plan>> "));
+    repl_cycle_action(read, |line| handle_line(rl, pipeline, line))
+}
+
+/// Add one nonblank trimmed line to history and hand it to the injected ask
+/// path once. A dirty working tree asks through the injected prompt before
+/// anything runs; without a terminal the abort path silently keeps today's
+/// fatal failure. Blank lines never reach any injected closure.
+fn handle_line_with<F, G, P, T, D>(
+    rl: &mut DefaultEditor,
+    line: &str,
+    handoff_dir: D,
+    mut ask: F,
+    mut apply_dirty_choice: G,
+    mut prompt_choice: P,
+    stdin_is_terminal: T,
+) -> ReplAction
+where
+    D: FnOnce() -> PathBuf,
+    F: FnMut(&str, &Path) -> Step,
+    G: FnMut(DirtyPolicy, &str) -> Result<(), Step>,
+    P: FnMut(&mut DefaultEditor, bool) -> Option<DirtyPolicy>,
+    T: FnOnce() -> bool,
+{
     let Some(input) = normalized_input(line) else {
         return ReplAction::Continue;
     };
     let _ = rl.add_history_entry(input);
     let dir = handoff_dir();
-    let step = pipeline.ask(input, &dir);
+    let step = ask(input, &dir);
     let (summary, changes, stash_available) = match step {
         Step::NeedsDirtyChoice {
             summary,
@@ -420,22 +447,38 @@ fn handle_line(rl: &mut DefaultEditor, pipeline: &mut Pipeline, line: &str) -> R
         } => (summary, changes, stash_available),
         other => return handle_step(other),
     };
-    if !std::io::stdin().is_terminal() {
-        let fatal = match pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+    if !stdin_is_terminal() {
+        let fatal = match apply_dirty_choice(DirtyPolicy::Abort, &changes) {
             Err(step) => step,
             Ok(()) => Step::Retry,
         };
         return handle_step(fatal);
     }
     let _ = status::shared().stdout_log(&summary);
-    let Some(choice) = prompt_dirty_choice(rl, stash_available) else {
+    let Some(choice) = prompt_choice(rl, stash_available) else {
         return ReplAction::Continue;
     };
-    let next = match pipeline.apply_dirty_choice(choice, &changes) {
-        Ok(()) => pipeline.ask(input, &dir),
+    let next = match apply_dirty_choice(choice, &changes) {
+        Ok(()) => ask(input, &dir),
         Err(step) => step,
     };
     handle_step(next)
+}
+
+/// Add one nonblank trimmed line to history and hand it to the pipeline once.
+/// A dirty working tree asks at the REPL's own prompt before anything runs;
+/// without a terminal the abort path silently keeps today's fatal failure.
+fn handle_line(rl: &mut DefaultEditor, pipeline: &mut Pipeline, line: &str) -> ReplAction {
+    let pipeline = RefCell::new(pipeline);
+    handle_line_with(
+        rl,
+        line,
+        handoff_dir,
+        |input, dir| pipeline.borrow_mut().ask(input, dir),
+        |choice, changes| pipeline.borrow_mut().apply_dirty_choice(choice, changes),
+        prompt_dirty_choice,
+        || std::io::stdin().is_terminal(),
+    )
 }
 
 /// Log the one fatal line a failed step maps to and exit, or keep going for a
@@ -1149,6 +1192,402 @@ mod tests {
         );
     }
 
+    /// The history entries remembered by a real line editor, observed through
+    /// its public accessor.
+    fn remembered_lines(editor: &DefaultEditor) -> Vec<String> {
+        editor
+            .history()
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn when_a_line_is_submitted_given_blank_input_then_the_prompt_continues_without_asking() {
+        let mut editor = DefaultEditor::new().expect("the test line editor is created");
+        let _ = editor.add_history_entry("previous command");
+        let mut asked: Vec<String> = Vec::new();
+        let mut applied: Vec<(DirtyPolicy, String)> = Vec::new();
+        let mut prompted: Vec<bool> = Vec::new();
+
+        for line in ["", "   ", "\t\n "] {
+            let action = handle_line_with(
+                &mut editor,
+                line,
+                || -> PathBuf {
+                    panic!("blank input {line:?} must not resolve a handoff directory")
+                },
+                |input: &str, _dir: &Path| -> Step {
+                    asked.push(input.to_string());
+                    Step::Retry
+                },
+                |choice: DirtyPolicy, changes: &str| -> Result<(), Step> {
+                    applied.push((choice, changes.to_string()));
+                    Ok(())
+                },
+                |_rl: &mut DefaultEditor, stash_available: bool| -> Option<DirtyPolicy> {
+                    prompted.push(stash_available);
+                    None
+                },
+                || -> bool {
+                    panic!("blank input {line:?} must not check whether stdin is a terminal")
+                },
+            );
+
+            assert_eq!(
+                action,
+                ReplAction::Continue,
+                "blank input {line:?} keeps the prompt"
+            );
+            assert!(
+                asked.is_empty(),
+                "blank input {line:?} must never reach the ask path"
+            );
+            assert!(
+                applied.is_empty(),
+                "blank input {line:?} must never apply a dirty choice"
+            );
+            assert!(
+                prompted.is_empty(),
+                "blank input {line:?} must never prompt for a dirty choice"
+            );
+            assert_eq!(
+                remembered_lines(&editor),
+                vec!["previous command".to_string()],
+                "blank input {line:?} must not enter history"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_line_is_submitted_given_non_dirty_outcome_then_records_trimmed_line_and_applies_outcome()
+     {
+        let dummy_dir = PathBuf::from("/tmp/ejaj-handoff-fixture");
+        let cases = [
+            (Step::Retry, ReplAction::Continue),
+            (Step::Complete, ReplAction::Exit),
+        ];
+
+        for (step, expected) in cases {
+            let mut editor = DefaultEditor::new().expect("the test line editor is created");
+            let mut handoff_calls = 0usize;
+            let mut asks: Vec<(String, PathBuf)> = Vec::new();
+            let mut applied: Vec<(DirtyPolicy, String)> = Vec::new();
+            let mut prompted: Vec<bool> = Vec::new();
+            let mut step = Some(step);
+
+            let action = handle_line_with(
+                &mut editor,
+                "  write a plan  \n",
+                || -> PathBuf {
+                    handoff_calls += 1;
+                    dummy_dir.clone()
+                },
+                |input: &str, dir: &Path| -> Step {
+                    asks.push((input.to_string(), dir.to_path_buf()));
+                    step.take().expect("the ask path runs once")
+                },
+                |choice: DirtyPolicy, changes: &str| -> Result<(), Step> {
+                    applied.push((choice, changes.to_string()));
+                    Ok(())
+                },
+                |_rl: &mut DefaultEditor, stash_available: bool| -> Option<DirtyPolicy> {
+                    prompted.push(stash_available);
+                    None
+                },
+                || -> bool {
+                    panic!("a non-dirty outcome must not check whether stdin is a terminal")
+                },
+            );
+
+            assert_eq!(
+                action, expected,
+                "the pipeline outcome decides whether the prompt continues or exits"
+            );
+            assert_eq!(
+                asks,
+                vec![("write a plan".to_string(), dummy_dir.clone())],
+                "the trimmed line and handoff directory reach the ask path exactly once"
+            );
+            assert_eq!(
+                handoff_calls, 1,
+                "the handoff directory is resolved exactly once"
+            );
+            assert_eq!(
+                remembered_lines(&editor),
+                vec!["write a plan".to_string()],
+                "the trimmed line is the single history entry"
+            );
+            assert!(
+                applied.is_empty(),
+                "a non-dirty outcome must never apply a dirty choice"
+            );
+            assert!(
+                prompted.is_empty(),
+                "a non-dirty outcome must never prompt for a dirty choice"
+            );
+        }
+    }
+
+    fn dirty_choice(summary: &str, changes: &str, stash_available: bool) -> Step {
+        Step::NeedsDirtyChoice {
+            summary: summary.to_string(),
+            changes: changes.to_string(),
+            stash_available,
+        }
+    }
+
+    fn dirty_handoff_dir() -> PathBuf {
+        PathBuf::from("/tmp/ejaj-dirty-tree-fixture")
+    }
+
+    struct DirtyLineRun {
+        action: ReplAction,
+        handoff_calls: usize,
+        asks: Vec<(String, PathBuf)>,
+        applied: Vec<(DirtyPolicy, String)>,
+        prompted: Vec<bool>,
+        history: Vec<String>,
+    }
+
+    fn run_dirty_line(
+        line: &str,
+        steps: Vec<Step>,
+        apply_results: Vec<Result<(), Step>>,
+        prompt_results: Vec<Option<DirtyPolicy>>,
+        stdin_is_terminal: bool,
+    ) -> DirtyLineRun {
+        let mut editor = DefaultEditor::new().expect("the test line editor is created");
+        let mut handoff_calls = 0usize;
+        let mut asks: Vec<(String, PathBuf)> = Vec::new();
+        let mut applied: Vec<(DirtyPolicy, String)> = Vec::new();
+        let mut prompted: Vec<bool> = Vec::new();
+        let mut steps = steps.into_iter();
+        let mut apply_results = apply_results.into_iter();
+        let mut prompt_results = prompt_results.into_iter();
+
+        let action = handle_line_with(
+            &mut editor,
+            line,
+            || {
+                handoff_calls += 1;
+                dirty_handoff_dir()
+            },
+            |input: &str, dir: &Path| {
+                asks.push((input.to_string(), dir.to_path_buf()));
+                steps.next().unwrap_or(Step::Retry)
+            },
+            |choice: DirtyPolicy, changes: &str| {
+                applied.push((choice, changes.to_string()));
+                apply_results.next().unwrap_or(Ok(()))
+            },
+            |_rl: &mut DefaultEditor, stash_available: bool| {
+                prompted.push(stash_available);
+                prompt_results.next().unwrap_or(None)
+            },
+            || stdin_is_terminal,
+        );
+
+        DirtyLineRun {
+            action,
+            handoff_calls,
+            asks,
+            applied,
+            prompted,
+            history: remembered_lines(&editor),
+        }
+    }
+
+    #[test]
+    fn when_a_dirty_tree_needs_a_choice_given_no_terminal_then_aborts_without_prompting() {
+        let summary = "untracked (1):\n?? left-behind.txt";
+        let changes = "?? left-behind.txt\n";
+        let cases = [
+            (true, Err(Step::Retry), ReplAction::Continue),
+            (true, Ok(()), ReplAction::Continue),
+            (false, Err(Step::Complete), ReplAction::Exit),
+        ];
+
+        for (stash_available, apply_result, expected) in cases {
+            let run = run_dirty_line(
+                "  continue the run  \n",
+                vec![dirty_choice(summary, changes, stash_available)],
+                vec![apply_result],
+                Vec::new(),
+                false,
+            );
+
+            assert_eq!(
+                run.action, expected,
+                "the applied outcome decides whether the prompt continues or exits"
+            );
+            assert_eq!(
+                run.asks,
+                vec![("continue the run".to_string(), dirty_handoff_dir())],
+                "the pipeline is asked exactly once with the trimmed input and resolved directory"
+            );
+            assert_eq!(
+                run.applied,
+                vec![(DirtyPolicy::Abort, changes.to_string())],
+                "the non-terminal path aborts once with the exact changes string"
+            );
+            assert!(
+                run.prompted.is_empty(),
+                "a non-terminal stdin must never prompt for a dirty choice"
+            );
+            assert_eq!(
+                run.handoff_calls, 1,
+                "the handoff directory is resolved exactly once"
+            );
+            assert_eq!(
+                run.history,
+                vec!["continue the run".to_string()],
+                "the trimmed line is the single history entry"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_dirty_tree_needs_a_choice_given_terminal_and_no_choice_then_continues_without_applying()
+     {
+        let summary = "untracked (1):\n?? left-behind.txt";
+        let changes = "?? left-behind.txt\n";
+
+        for stash_available in [true, false] {
+            let run = run_dirty_line(
+                "  ship the plan  \n",
+                vec![dirty_choice(summary, changes, stash_available)],
+                Vec::new(),
+                vec![None],
+                true,
+            );
+
+            assert_eq!(
+                run.action,
+                ReplAction::Continue,
+                "cancelling the dirty prompt returns to the prompt"
+            );
+            assert_eq!(
+                run.prompted,
+                vec![stash_available],
+                "the prompt receives the step's stash availability exactly once"
+            );
+            assert!(
+                run.applied.is_empty(),
+                "cancelling the dirty prompt must never apply a choice"
+            );
+            assert_eq!(
+                run.asks,
+                vec![("ship the plan".to_string(), dirty_handoff_dir())],
+                "the pipeline is asked exactly once with the trimmed input and resolved directory"
+            );
+            assert_eq!(
+                run.handoff_calls, 1,
+                "the handoff directory is resolved exactly once"
+            );
+            assert_eq!(
+                run.history,
+                vec!["ship the plan".to_string()],
+                "the trimmed line is the single history entry"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_choice_is_applied_given_success_then_the_pipeline_is_asked_again() {
+        let summary = "untracked (1):\n?? left-behind.txt";
+        let changes = "?? left-behind.txt\n";
+        let cases = [
+            (DirtyPolicy::Continue, Step::Retry, ReplAction::Continue),
+            (DirtyPolicy::Stash, Step::Complete, ReplAction::Exit),
+        ];
+
+        for (choice, second_step, expected) in cases {
+            let run = run_dirty_line(
+                "\t settle the tree \n",
+                vec![dirty_choice(summary, changes, true), second_step],
+                vec![Ok(())],
+                vec![Some(choice)],
+                true,
+            );
+
+            assert_eq!(
+                run.action, expected,
+                "the second pipeline outcome decides whether the prompt continues or exits"
+            );
+            assert_eq!(
+                run.applied,
+                vec![(choice, changes.to_string())],
+                "the chosen policy is applied once with the exact changes string"
+            );
+            assert_eq!(
+                run.asks,
+                vec![
+                    ("settle the tree".to_string(), dirty_handoff_dir()),
+                    ("settle the tree".to_string(), dirty_handoff_dir()),
+                ],
+                "the pipeline is asked exactly twice with the same trimmed input and directory"
+            );
+            assert_eq!(
+                run.prompted,
+                vec![true],
+                "the prompt receives the step's stash availability exactly once"
+            );
+            assert_eq!(
+                run.handoff_calls, 1,
+                "the handoff directory is resolved exactly once"
+            );
+            assert_eq!(
+                run.history,
+                vec!["settle the tree".to_string()],
+                "the re-ask does not add a second history entry"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_choice_is_applied_given_failure_then_the_pipeline_is_not_asked_again() {
+        let summary = "untracked (1):\n?? left-behind.txt";
+        let changes = "?? left-behind.txt\n";
+        let run = run_dirty_line(
+            "  rescue the run  \n",
+            vec![dirty_choice(summary, changes, true)],
+            vec![Err(Step::Retry)],
+            vec![Some(DirtyPolicy::Abort)],
+            true,
+        );
+
+        assert_eq!(
+            run.action,
+            ReplAction::Continue,
+            "the failed application's step decides the next prompt action"
+        );
+        assert_eq!(
+            run.applied,
+            vec![(DirtyPolicy::Abort, changes.to_string())],
+            "the chosen abort policy is applied once with the exact changes string"
+        );
+        assert_eq!(
+            run.prompted,
+            vec![true],
+            "the prompt receives the step's stash availability exactly once"
+        );
+        assert_eq!(
+            run.asks,
+            vec![("rescue the run".to_string(), dirty_handoff_dir())],
+            "a failed application must not ask the pipeline again"
+        );
+        assert_eq!(
+            run.handoff_calls, 1,
+            "the handoff directory is resolved exactly once"
+        );
+        assert_eq!(
+            run.history,
+            vec!["rescue the run".to_string()],
+            "the trimmed line is the single history entry"
+        );
+    }
+
     #[test]
     fn when_cli_arguments_are_parsed_given_supported_forms_then_selects_interactive_or_metrics_action()
      {
@@ -1340,6 +1779,62 @@ mod tests {
             assert_eq!(
                 action, expected,
                 "the diagnose>> cycle must act on the readline outcome"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_prompt_cycle_reads_given_non_line_outcome_then_selects_continue_or_exit_without_submitting() {
+        let cases = [
+            (ReplRead::Interrupted, ReplAction::Continue),
+            (ReplRead::Eof, ReplAction::Exit),
+            (
+                ReplRead::Failed(ReadlineError::Io(io::Error::other("broken pipe"))),
+                ReplAction::Exit,
+            ),
+        ];
+
+        for (read, expected) in cases {
+            let action = repl_cycle_action(read, |_| {
+                panic!("a non-line outcome must not reach the line handler")
+            });
+            assert_eq!(
+                action, expected,
+                "the prompt cycle must act on the readline outcome without submitting a line"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_prompt_cycle_reads_given_a_submitted_line_then_passes_it_unchanged_to_the_handler() {
+        for expected_exit in [false, true] {
+            let expected = if expected_exit {
+                ReplAction::Exit
+            } else {
+                ReplAction::Continue
+            };
+            let mut received: Vec<String> = Vec::new();
+
+            let action = repl_cycle_action(
+                ReplRead::Line("  some plan  ".to_string()),
+                |line| {
+                    received.push(line.to_string());
+                    if expected_exit {
+                        ReplAction::Exit
+                    } else {
+                        ReplAction::Continue
+                    }
+                },
+            );
+
+            assert_eq!(
+                received,
+                vec!["  some plan  ".to_string()],
+                "the handler is invoked exactly once with the untrimmed submitted line"
+            );
+            assert_eq!(
+                action, expected,
+                "the handler's returned action passes through unchanged"
             );
         }
     }
