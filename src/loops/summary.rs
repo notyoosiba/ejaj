@@ -70,6 +70,18 @@ pub(crate) struct SummaryAttempt {
     pub(crate) metrics: crate::metrics::SummaryMetrics,
 }
 
+/// The run-specific inputs one summary pass is handed, as borrowed views only:
+/// the scope, the queue outcome and report, the review report, the generated
+/// ticket ids and the run's pre-existing paths.
+pub(crate) struct SummaryRequest<'a> {
+    pub(crate) scope: &'a str,
+    pub(crate) outcome: &'a str,
+    pub(crate) report: &'a str,
+    pub(crate) review: &'a str,
+    pub(crate) ticket_ids: &'a [String],
+    pub(crate) preexisting_paths: &'a [String],
+}
+
 /// Write one change summary for the run the queue just finished.
 ///
 /// One fresh transcript per call: the scope, the queue outcome and the queue
@@ -103,11 +115,14 @@ pub fn summarize(
 ) -> Outcome {
     summarize_in(
         config,
-        scope,
-        outcome,
-        report,
-        review,
-        ticket_ids,
+        SummaryRequest {
+            scope,
+            outcome,
+            report,
+            review,
+            ticket_ids,
+            preexisting_paths: &[],
+        },
         InvocationContext::default(),
     )
 }
@@ -116,17 +131,10 @@ pub fn summarize(
 /// every tool dispatch the pass makes and to every correction it sends.
 pub(crate) fn summarize_in(
     config: &Config,
-    scope: &str,
-    outcome: &str,
-    report: &str,
-    review: &str,
-    ticket_ids: &[String],
+    request: SummaryRequest<'_>,
     invocation: InvocationContext<'_>,
 ) -> Outcome {
-    summarize_with_metrics_in(
-        config, scope, outcome, report, review, ticket_ids, invocation,
-    )
-    .outcome
+    summarize_with_metrics_in(config, request, invocation).outcome
 }
 
 /// The same summary pass as [`summarize`], also returning what its candidate
@@ -140,24 +148,35 @@ pub(crate) fn summarize_in(
 /// rejected candidate is classified before the pass corrects it or ends.
 pub(crate) fn summarize_with_metrics_in(
     config: &Config,
-    scope: &str,
-    outcome: &str,
-    report: &str,
-    review: &str,
-    ticket_ids: &[String],
+    request: SummaryRequest<'_>,
     invocation: InvocationContext<'_>,
 ) -> SummaryAttempt {
     let mut metrics = crate::metrics::SummaryMetrics::default();
     let (outcome, elapsed) = crate::timing::measured(|| {
         let mut messages = vec![
-            Message::system(format!("{}{}", prompts::SUMMARY_SYSTEM_PROMPT, scope)),
+            Message::system(format!(
+                "{}{}",
+                prompts::SUMMARY_SYSTEM_PROMPT,
+                request.scope
+            )),
             Message::user(format!(
                 "{}{}",
                 prompts::SUMMARY_KICKOFF_PROMPT,
-                kickoff(outcome, report, review)
+                kickoff(
+                    request.outcome,
+                    request.report,
+                    request.review,
+                    request.preexisting_paths
+                )
             )),
         ];
-        summary_pass_with_metrics(&mut messages, config, ticket_ids, invocation, &mut metrics)
+        summary_pass_with_metrics(
+            &mut messages,
+            config,
+            request.ticket_ids,
+            invocation,
+            &mut metrics,
+        )
     });
     metrics.elapsed_ms = crate::metrics::duration_ms(elapsed);
     metrics.outcome = match &outcome {
@@ -303,11 +322,18 @@ fn absent_answer_reason() -> String {
 /// The payload the pass is handed after the kickoff: the queue's own outcome,
 /// then the report it wrote. Each half falls back to a named placeholder, so an
 /// empty half is visible to the agent instead of silently vanishing.
-fn kickoff(outcome: &str, report: &str, review: &str) -> String {
+fn kickoff(outcome: &str, report: &str, review: &str, preexisting_paths: &[String]) -> String {
     let outcome = non_empty_or(outcome, "(the queue reported no outcome)");
     let report = non_empty_or(report, "(the queue wrote no report)");
     let review = non_empty_or(review, "(no review report was written)");
-    format!("## Outcome\n\n{outcome}\n\n## Report\n\n{report}\n\n## Review\n\n{review}\n")
+    let mut message =
+        format!("## Outcome\n\n{outcome}\n\n## Report\n\n{report}\n\n## Review\n\n{review}\n");
+    let disclosure = prompts::preexisting_changes_section(preexisting_paths);
+    if !disclosure.is_empty() {
+        message.push('\n');
+        message.push_str(&disclosure);
+    }
+    message
 }
 
 /// `text` when it carries something, `fallback` when it is only whitespace.
@@ -1014,10 +1040,10 @@ mod tests {
     #[test]
     fn the_kickoff_payload_carries_the_outcome_and_the_report() {
         assert_eq!(
-            kickoff("resolved", "# Report\n", "# Review report\n"),
+            kickoff("resolved", "# Report\n", "# Review report\n", &[]),
             "## Outcome\n\nresolved\n\n## Report\n\n# Report\n\n## Review\n\n# Review report\n"
         );
-        let placeholders = kickoff("  ", "   ", " ");
+        let placeholders = kickoff("  ", "   ", " ", &[]);
         assert!(placeholders.contains("no outcome"), "{placeholders}");
         assert!(placeholders.contains("no report"), "{placeholders}");
         assert!(placeholders.contains("no review report"), "{placeholders}");
@@ -1120,11 +1146,14 @@ mod tests {
         let config = mid_config(script);
         summarize_with_metrics_in(
             &config,
-            "# scope",
-            "resolved: every ticket completed",
-            "# Report\n",
-            "# Review report\n",
-            &[],
+            SummaryRequest {
+                scope: "# scope",
+                outcome: "resolved: every ticket completed",
+                report: "# Report\n",
+                review: "# Review report\n",
+                ticket_ids: &[],
+                preexisting_paths: &[],
+            },
             InvocationContext::default(),
         )
     }
@@ -1323,11 +1352,14 @@ mod tests {
             .with_transport(Arc::new(ApiFailure));
         let attempt = summarize_with_metrics_in(
             &config,
-            "# scope",
-            "resolved: every ticket completed",
-            "# Report\n",
-            "# Review report\n",
-            &[],
+            SummaryRequest {
+                scope: "# scope",
+                outcome: "resolved: every ticket completed",
+                report: "# Report\n",
+                review: "# Review report\n",
+                ticket_ids: &[],
+                preexisting_paths: &[],
+            },
             InvocationContext::default(),
         );
 

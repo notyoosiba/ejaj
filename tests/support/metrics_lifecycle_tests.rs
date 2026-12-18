@@ -13,7 +13,7 @@ use ejaj::metrics::{
     PassMetrics, PassOutcome, QueueRoundOutcome, RunMetrics, SummaryOutcome,
     SummaryRejectionCategory, TerminalOutcome,
 };
-use ejaj::pipeline::{Pipeline, Step};
+use ejaj::pipeline::{DirtyPolicy, Pipeline, Step};
 use ejaj::specification::Specification;
 use ejaj::tickets::TicketSet;
 use ejaj::timing::QueueTimingBreakdown;
@@ -41,15 +41,27 @@ fn config_for(transport: Arc<dyn Transport>) -> Config {
 }
 
 /// Run one production pipeline anchored at the repository and artifact
+/// directory the caller prepared, also handing the pipeline back so a
+/// dirty-tree test can apply its recoverable choice on the same instance.
+fn run_pipeline_retaining_pipeline(
+    repository: &common::TempRepo,
+    run_dir: &Path,
+    transport: Arc<dyn Transport>,
+) -> (Step, Pipeline) {
+    let config = config_for(transport);
+    let mut pipeline = Pipeline::new(&config, "scripted metrics scope", repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), run_dir);
+    (step, pipeline)
+}
+
+/// Run one production pipeline anchored at the repository and artifact
 /// directory the caller prepared.
 fn run_pipeline(
     repository: &common::TempRepo,
     run_dir: &Path,
     transport: Arc<dyn Transport>,
 ) -> Step {
-    let config = config_for(transport);
-    let mut pipeline = Pipeline::new(&config, "scripted metrics scope", repository.path());
-    pipeline.ask(&common::harmless_plan_request(), run_dir)
+    run_pipeline_retaining_pipeline(repository, run_dir, transport).0
 }
 
 /// Read the metrics document the run persisted at the run directory's top
@@ -350,27 +362,72 @@ fn when_run_directory_varies_given_exact_ejaj_and_lookalike_ancestors_then_persi
 /// nor a metrics document.
 #[test]
 fn when_run_is_pre_handoff_given_preflight_turn_end_or_plan_failure_then_creates_no_run_metrics() {
-    // Preflight failure: an ordinary uncommitted change gates the run before
-    // the plan agent is asked anything.
+    // Preflight: an ordinary uncommitted change asks for a dirty-tree choice
+    // before the plan agent is asked anything, and aborting reproduces the
+    // fatal preflight without creating the run directory.
     let repository = common::TempRepo::new();
     repository.commit_baseline();
     repository.write("dirty.txt", "uncommitted change\n");
     let run_dir = repository.path().join(".ejaj/preflight-run");
     let transport = Arc::new(common::ScriptedTransport::new());
-    let step = run_pipeline(&repository, &run_dir, transport);
+    let (step, mut pipeline) =
+        run_pipeline_retaining_pipeline(&repository, &run_dir, transport.clone());
+    let (summary, changes, stash_available) = match step {
+        Step::NeedsDirtyChoice {
+            summary,
+            changes,
+            stash_available,
+        } => (summary, changes, stash_available),
+        other => panic!("a dirty tree asks for a dirty-tree choice: {other:?}"),
+    };
     assert!(
-        matches!(
-            step,
-            Step::GitFailed {
-                stage: "preflight",
-                ..
-            }
-        ),
-        "a dirty tree fails preflight: {step:?}"
+        summary.contains("dirty.txt"),
+        "the askable summary must name the dirty file: {summary}"
+    );
+    assert_eq!(
+        changes, "?? dirty.txt\n",
+        "the step carries the full untruncated porcelain output"
+    );
+    assert!(stash_available, "a baselined repository can stash");
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "asking for the dirty choice reaches no agent"
+    );
+    assert!(
+        transport.urls_called.lock().unwrap().is_empty(),
+        "asking for the dirty choice reaches no endpoint"
     );
     assert!(
         !run_dir.exists(),
-        "a preflight failure creates no run directory"
+        "asking for the dirty choice creates no run directory"
+    );
+
+    let failed = match pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+        Err(step) => step,
+        Ok(()) => panic!("abort must return the fatal preflight failure"),
+    };
+    match &failed {
+        Step::GitFailed { stage, .. } => assert_eq!(
+            *stage, "preflight",
+            "the abort failure is the preflight stage"
+        ),
+        other => panic!("a dirty tree abort fails preflight: {other:?}"),
+    }
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "aborting reaches no agent"
+    );
+    assert!(
+        transport.urls_called.lock().unwrap().is_empty(),
+        "aborting reaches no endpoint"
+    );
+    assert!(
+        !run_dir.exists(),
+        "a preflight abort creates no run directory"
+    );
+    assert!(
+        !run_dir.join("metrics.json").exists(),
+        "a preflight abort writes no metrics file"
     );
 
     // A plan turn end and a provider refusal both stop before the handoff.

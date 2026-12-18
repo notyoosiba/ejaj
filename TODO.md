@@ -4,6 +4,7 @@
 
 ```text
 [T01]
+[T02] -> [T03] -> [T04] -> [T05] -> [T06]
 ```
 
 ## Status
@@ -11,6 +12,10 @@
 | ID | Status | Depends On | Task |
 | --- | --- | --- | --- |
 | `T01` | `[x]` | — | [Proposal 39: Run full Plan agent on `needs-info` triage stop to gather user input](#proposal-39-run-full-plan-agent-on-needs-info-triage-stop-to-gather-user-input) |
+| `T02` | `[x]` | — | Askable dirty step and abort |
+| `T03` | `[x]` | `T02` | Preflight stash choice |
+| `T04` | `[x]` | `T02` | Continue episode and disclosure |
+| `T05` | `[x]` | `T03`, `T04` | Stash pop, dirty-handling metrics, and documentation |
 
 ---
 

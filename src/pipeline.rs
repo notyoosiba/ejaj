@@ -87,9 +87,9 @@ fn attempt_with_fresh_session_retry<O>(
     }
 }
 use crate::metrics::{
-    PassMetrics, PassOutcome, PlanInterviewMetrics, QueueRoundOutcome, QueueRoundRecord,
-    ReviewRoundMetrics, ReviewRoundOutcome, RunMetrics, SummaryMetrics, TerminalOutcome,
-    TransitionGateMetrics, TriageMetrics, collect_trajectory_usage, duration_ms,
+    DirtyHandling, PassMetrics, PassOutcome, PlanInterviewMetrics, QueueRoundOutcome,
+    QueueRoundRecord, ReviewRoundMetrics, ReviewRoundOutcome, RunMetrics, SummaryMetrics,
+    TerminalOutcome, TransitionGateMetrics, TriageMetrics, collect_trajectory_usage, duration_ms,
     persist_run_metrics,
 };
 use crate::orchestrator;
@@ -118,6 +118,18 @@ pub const MAX_REVIEW_ROUNDS: usize = MAX_FIX_QUEUE_ROUNDS + 1;
 /// Consecutive review rounds (or transition-gate attempts) that may fail on
 /// the same finding or target before the circuit breaker stops the loop.
 pub const MAX_STALLED_REVIEW_ROUNDS: usize = 3;
+
+/// What the user chose for a dirty working tree before a run starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyPolicy {
+    /// Stash the visible changes before the run starts.
+    Stash,
+    /// Let the visible changes ride along with the run.
+    Continue,
+    /// Abort the run with the fatal preflight failure.
+    Abort,
+}
+
 /// What the REPL should do after one [`Pipeline::ask`].
 #[derive(Debug)]
 pub enum Step {
@@ -161,6 +173,15 @@ pub enum Step {
     /// this is fatal rather than a recoverable `Retry`. `reason` names what was
     /// wrong -- an agent failure, or an answer the format refused.
     SummaryFailed { reason: String },
+    /// The working tree is dirty before any agent request or artifact write.
+    /// `summary` is the grouped, 200-entry-capped view of the visible changes;
+    /// `changes` is the full untruncated porcelain output; `stash_available` is
+    /// false on an unborn HEAD where stashing is impossible.
+    NeedsDirtyChoice {
+        summary: String,
+        changes: String,
+        stash_available: bool,
+    },
 }
 
 /// The five agents composed into one run. The plan agent's transcript lives for
@@ -188,6 +209,20 @@ pub struct Pipeline {
     /// queue and returned `Step::Retry` without committing its working-tree
     /// changes.
     dirty_from_retry: bool,
+    /// The explicit dirty-tree policy, configured through
+    /// [`Pipeline::with_dirty_policy`].
+    dirty_policy: Option<DirtyPolicy>,
+    /// Whether a chosen `Continue` dirty episode is still live.
+    dirty_episode: bool,
+    /// The visible paths captured for disclosure when `Continue` was chosen.
+    preexisting_paths: Vec<String>,
+    /// The retained entry identity of a preflight stash, when one was taken
+    /// by this run and has not yet been popped or left at its exit.
+    preflight_stash: Option<String>,
+    /// How this run is known to have handled a dirty tree before it started,
+    /// set by the preflight-stash pop hook at the run's exit; None until
+    /// then and for a clean-start run.
+    dirty_handling: Option<DirtyHandling>,
     /// The one successful typed specification handoff retained for a later
     /// exactly-equal plan on an eligible clean retry, together with the plan
     /// that produced it. Private to this pipeline instance: it is never
@@ -255,6 +290,64 @@ fn finish_timed_queue_round<R: crate::timing::Reporter + ?Sized>(
     result
 }
 
+/// Maximum number of visible-change entries rendered in the dirty-choice
+/// summary before the remaining entries collapse into one `+N more` line.
+const DIRTY_SUMMARY_MAX_ENTRIES: usize = 200;
+
+/// Render the grouped, deterministic view of a non-empty porcelain status.
+///
+/// Each entry is classified untracked (`??`), else staged, else unstaged. The
+/// non-empty groups are rendered in staged, unstaged, untracked order with
+/// their full counts, preserving porcelain order within each group, and at
+/// most [`DIRTY_SUMMARY_MAX_ENTRIES`] entry lines are shown before one
+/// `+N more` line.
+fn grouped_dirty_summary(changes: &str) -> String {
+    let mut staged = Vec::new();
+    let mut unstaged = Vec::new();
+    let mut untracked = Vec::new();
+    for entry in changes.lines().filter(|line| !line.is_empty()) {
+        if entry.starts_with("??") {
+            untracked.push(entry);
+        } else if entry.starts_with(' ') {
+            unstaged.push(entry);
+        } else {
+            staged.push(entry);
+        }
+    }
+    let total = staged.len() + unstaged.len() + untracked.len();
+    let mut lines = Vec::new();
+    let mut shown = 0usize;
+    for (label, entries) in [
+        ("staged", staged),
+        ("unstaged", unstaged),
+        ("untracked", untracked),
+    ] {
+        if entries.is_empty() {
+            continue;
+        }
+        lines.push(format!("{label} ({}):", entries.len()));
+        for entry in entries {
+            if shown >= DIRTY_SUMMARY_MAX_ENTRIES {
+                break;
+            }
+            lines.push(entry.to_string());
+            shown += 1;
+        }
+    }
+    if total > shown {
+        lines.push(format!("+{} more", total - shown));
+    }
+    lines.join("\n")
+}
+
+/// The staged Git failure shape a preflight status read reports.
+fn git_failure_step(failure: git::GitFailure) -> Step {
+    Step::GitFailed {
+        stage: failure.stage,
+        reason: failure.reason,
+    }
+}
+
 impl Pipeline {
     /// Seed the plan agent and hold the config, the scope and the project root
     /// the spec and tickets passes and the queue need. They each own their own
@@ -279,6 +372,11 @@ impl Pipeline {
             root: root.as_ref().to_path_buf(),
             plan_agent: plan::Session::new(config, scope),
             dirty_from_retry: false,
+            dirty_policy: None,
+            dirty_episode: false,
+            preexisting_paths: Vec::new(),
+            preflight_stash: None,
+            dirty_handling: None,
             specification_cache: None,
             clock,
             run_started: None,
@@ -294,6 +392,48 @@ impl Pipeline {
             run_terminal_detail: None,
             pending_clarification: None,
         }
+    }
+
+    /// Configure the explicit dirty-tree policy for this pipeline.
+    pub fn with_dirty_policy(mut self, policy: DirtyPolicy) -> Self {
+        self.dirty_policy = Some(policy);
+        self
+    }
+
+    /// Apply the user's answer to a recoverable dirty-tree preflight step.
+    ///
+    /// `Abort` reproduces the exact fatal preflight failure the strict
+    /// preflight used to return. `Stash` saves the visible tree under a
+    /// preflight stash and retains the new entry identity for this run.
+    /// `Continue` captures the pre-existing visible paths and admits the dirty
+    /// episode for this run and the following runs while it persists.
+    pub fn apply_dirty_choice(&mut self, choice: DirtyPolicy, changes: &str) -> Result<(), Step> {
+        match choice {
+            DirtyPolicy::Abort => Err(Step::GitFailed {
+                stage: "preflight",
+                reason: git::dirty_preflight_reason(&self.root, changes),
+            }),
+            DirtyPolicy::Stash => self.apply_stash_choice(),
+            DirtyPolicy::Continue => self.apply_continue_choice(),
+        }
+    }
+
+    /// Save the visible tree under the preflight stash and retain the new
+    /// entry identity for the rest of this run.
+    fn apply_stash_choice(&mut self) -> Result<(), Step> {
+        let identity = git::preflight_stash(&self.root).map_err(git_failure_step)?;
+        self.preflight_stash = Some(identity);
+        Ok(())
+    }
+
+    /// Capture the pre-existing visible paths and set the dirty-episode flag
+    /// together, so re-asks and following runs proceed leniently only while
+    /// that captured episode persists.
+    fn apply_continue_choice(&mut self) -> Result<(), Step> {
+        let paths = git::visible_paths(&self.root).map_err(git_failure_step)?;
+        self.preexisting_paths = paths;
+        self.dirty_episode = true;
+        Ok(())
     }
 
     /// Drive one REPL line: project-root preflight → plan interview → plan
@@ -318,11 +458,8 @@ impl Pipeline {
         // as the staging and the commit that record a finished run, so every
         // fatal Git failure reaches the caller as one result, distinguished only
         // by the stage it names.
-        if let Err(failure) = self.preflight_root() {
-            return Step::GitFailed {
-                stage: failure.stage,
-                reason: failure.reason,
-            };
+        if let Err(step) = self.preflight_root() {
+            return step;
         }
 
         if self.run_started.is_none() {
@@ -331,7 +468,13 @@ impl Pipeline {
 
         let plan = match self.plan_handoff(input, dir) {
             Ok(plan) => plan,
-            Err(step) => return step,
+            Err(step) => {
+                self.pop_preflight_stash(false, !matches!(step, Step::GitFailed { .. }));
+                // A pre-handoff exit writes no metrics document, so this run's
+                // pop outcome must not leak into the next run.
+                self.dirty_handling = None;
+                return step;
+            }
         };
 
         // A validated handoff ends the interview. The plan session keeps only
@@ -342,6 +485,9 @@ impl Pipeline {
         self.plan_agent.accept_handoff(&plan);
 
         let step = self.run_after_handoff(&plan, dir);
+        let recorded = matches!(step, Step::Complete);
+        let finalize_failed = matches!(step, Step::GitFailed { .. });
+        self.pop_preflight_stash(recorded, !finalize_failed);
         let step = self.finalize_run(dir, step);
         match self.pending_clarification.take() {
             Some(pending) => self.run_triage_clarification(pending, dir),
@@ -473,6 +619,46 @@ impl Pipeline {
         self.finish(run, plan, &text)
     }
 
+    /// Pop the retained preflight stash at the run's exit when it is safe to
+    /// do so, and record the handling outcome for the metrics document.
+    ///
+    /// 'recorded' is true exactly for the step that claims completion: such
+    /// a run pops only on a clean-after-finalize tree. A run that recorded
+    /// nothing pops only when the strict preflight confirms a clean tree; a
+    /// tree the run itself dirtied, or one whose status cannot be read, leaves
+    /// the entry in place. 'may_pop' is false exactly when recording returned
+    /// a Git failure, in which case the pop never runs. Every skip or failed
+    /// pop emits exactly one non-fatal stderr notice, clears the retained
+    /// identity, and never alters the caller's step.
+    fn pop_preflight_stash(&mut self, recorded: bool, may_pop: bool) {
+        let _ = recorded;
+        let Some(identity) = self.preflight_stash.take() else {
+            return;
+        };
+        let clean = git::preflight(&self.root).is_ok();
+        let outcome = if may_pop && clean {
+            match git::try_pop_stash(&self.root, &identity) {
+                Ok(()) => DirtyHandling::StashedRestored,
+                Err(_) => DirtyHandling::StashedLeft,
+            }
+        } else {
+            DirtyHandling::StashedLeft
+        };
+        if outcome == DirtyHandling::StashedLeft {
+            let _ = status::shared().stderr_log(
+                "warning: the ejaj preflight stash was not restored and remains in the stash list. Find it with `git stash list` (look for `ejaj preflight stash`) and restore it when ready with `git stash pop`.",
+            );
+        }
+        self.dirty_handling = Some(outcome);
+    }
+
+    /// The dirty handling this run records: continued when the episode was
+    /// live at this run's start without a preflight stash, the pop outcome when
+    /// a stash was created this run, and absent otherwise.
+    fn derive_dirty_handling(&self) -> Option<DirtyHandling> {
+        self.dirty_handling
+    }
+
     /// Finalize one post-handoff run on a best-effort basis: collect usable
     /// trajectory usage, compose the run document and attempt exact-.ejaj
     /// persistence. Any collection or persistence failure is diagnostic only,
@@ -496,8 +682,10 @@ impl Pipeline {
             transition_gate: std::mem::take(&mut self.transition_gate_metrics),
             review_rounds: std::mem::take(&mut self.review_rounds),
             summary: self.summary_metrics.take(),
+            dirty_handling: self.derive_dirty_handling(),
             ..RunMetrics::default()
         };
+        self.dirty_handling = None;
         metrics.record_provider_models(&self.config);
         let base = if dir.is_absolute() {
             dir.to_path_buf()
@@ -530,6 +718,7 @@ impl Pipeline {
             Step::WriteFailed { .. } => TerminalOutcome::WriteFailed,
             Step::SummaryFailed { .. } => TerminalOutcome::SummaryFailed,
             Step::GitFailed { .. } => TerminalOutcome::GitFailed,
+            Step::NeedsDirtyChoice { .. } => TerminalOutcome::Retry,
         }
     }
 
@@ -541,19 +730,51 @@ impl Pipeline {
             Step::WriteFailed { artifact, .. } => Some((*artifact).to_string()),
             Step::SummaryFailed { .. } => Some("summary".to_string()),
             Step::GitFailed { stage, .. } => Some((*stage).to_string()),
+            Step::NeedsDirtyChoice { .. } => Some("dirty-choice".to_string()),
         }
     }
 
-    /// Check the project root before a new REPL line starts. A fresh session
-    /// requires a clean tree; a session resuming after its own incomplete
-    /// queue/review run allows the uncommitted changes that run left behind
-    /// while still requiring a readable Git repository.
-    fn preflight_root(&self) -> Result<(), git::GitFailure> {
+    /// Check the project root before a new REPL line starts. A session
+    /// resuming after its own incomplete queue/review run only requires a
+    /// readable Git repository; otherwise the status read must succeed and a
+    /// clean tree proceeds. At a dirty encounter an explicit policy applies
+    /// directly without asking, a live continued episode proceeds, and every
+    /// other fresh session gets the recoverable dirty-choice step instead of a
+    /// fatal failure.
+    fn preflight_root(&mut self) -> Result<(), Step> {
+        // Each run derives its own handling from this preflight and the pop
+        // outcome at its exit; nothing from an earlier run or an earlier
+        // askable step carries into it.
+        self.dirty_handling = None;
         if self.dirty_from_retry {
-            git::preflight_repository(&self.root)
-        } else {
-            git::preflight(&self.root)
+            if self.dirty_episode {
+                self.dirty_handling = Some(DirtyHandling::Continued);
+            }
+            return git::preflight_repository(&self.root).map_err(git_failure_step);
         }
+        let changes = git::preflight_status(&self.root).map_err(git_failure_step)?;
+        if changes.trim().is_empty() {
+            self.dirty_episode = false;
+            self.preexisting_paths.clear();
+            self.dirty_handling = None;
+            return Ok(());
+        }
+        if let Some(policy) = self.dirty_policy {
+            self.apply_dirty_choice(policy, &changes)?;
+            if self.dirty_episode && self.preflight_stash.is_none() {
+                self.dirty_handling = Some(DirtyHandling::Continued);
+            }
+            return Ok(());
+        }
+        if self.dirty_episode {
+            self.dirty_handling = Some(DirtyHandling::Continued);
+            return Ok(());
+        }
+        Err(Step::NeedsDirtyChoice {
+            summary: grouped_dirty_summary(&changes),
+            changes,
+            stash_available: git::has_initial_commit(&self.root),
+        })
     }
 
     /// Ask the plan interview one turn and keep only a validated handoff.
@@ -967,7 +1188,8 @@ impl Pipeline {
     ) -> Step {
         if Self::contains_needs_info(report) {
             let blocked = report.to_blocked_markdown(set);
-            let _ = status::shared().stdout_markdown(blocked.strip_suffix('\n').unwrap_or(&blocked));
+            let _ =
+                status::shared().stdout_markdown(blocked.strip_suffix('\n').unwrap_or(&blocked));
             let _ = status::shared().stderr_log("[WARN] Triage stopped on needs-info, so no subset of the draft set executed. Returning to the Plan agent to gather user input before the next run.");
             let step = self.downstream_retry(plan, "triage", triage_blockers(report));
             self.pending_clarification = Some(TriageClarification {
@@ -1254,7 +1476,8 @@ impl Pipeline {
             return Ok(TransitionGate::Passed);
         };
 
-        let _ = status::shared().stdout_markdown(&format!("\n=== Transition gate ({command}) ===\n"));
+        let _ =
+            status::shared().stdout_markdown(&format!("\n=== Transition gate ({command}) ===\n"));
         // The measured interval encloses the command invocation alone: the
         // header above and every result line below stay outside it, and nothing
         // is reported -- the gate adds accounting, never output. A missing
@@ -1504,11 +1727,14 @@ impl Pipeline {
         let attempt = status::timed("summary pass", || {
             summary::summarize_with_metrics_in(
                 &self.config,
-                &self.scope,
-                &termination_outcome(&run.termination),
-                &run.report,
-                &run.review_markdown,
-                &run.generated_ids,
+                summary::SummaryRequest {
+                    scope: &self.scope,
+                    outcome: &termination_outcome(&run.termination),
+                    report: &run.report,
+                    review: &run.review_markdown,
+                    ticket_ids: &run.generated_ids,
+                    preexisting_paths: &self.preexisting_paths,
+                },
                 invocation,
             )
         });
@@ -1566,6 +1792,8 @@ impl Pipeline {
             RunTermination::Queue(orchestrator::Outcome::Resolved)
         ) {
             self.dirty_from_retry = false;
+            self.dirty_episode = false;
+            self.preexisting_paths.clear();
             self.specification_cache = None;
             return Step::Complete;
         }
@@ -1579,6 +1807,8 @@ impl Pipeline {
         // repository for the next ask.
         if git::preflight(&self.root).is_ok() {
             self.dirty_from_retry = false;
+            self.dirty_episode = false;
+            self.preexisting_paths.clear();
         } else {
             self.dirty_from_retry = true;
             self.specification_cache = None;

@@ -111,25 +111,112 @@ fn git_command(root: &Path) -> Command {
 /// stashed, discarded or ignored, or the reason the status could not be read at
 /// all.
 pub(crate) fn preflight(root: &Path) -> Result<(), GitFailure> {
-    let status = status(root).map_err(preflight_failure)?;
+    let status = preflight_status(root)?;
     if status.trim().is_empty() {
         return Ok(());
     }
 
-    Err(preflight_failure(format!(
+    Err(preflight_failure(dirty_preflight_reason(root, &status)))
+}
+
+/// The porcelain status text of `root`, which is empty when the working tree
+/// is clean. A status that could not be produced stays the same fatal
+/// `"preflight"` failure as before.
+pub(crate) fn preflight_status(root: &Path) -> Result<String, GitFailure> {
+    status(root).map_err(preflight_failure)
+}
+
+/// Capture the pre-existing visible paths of `root` without quoting, space
+/// stripping or truncation, using NUL-delimited porcelain v1 output.
+///
+/// The read applies the same `.ejaj` exclusion as the strict status read, so
+/// artifact changes are never mistaken for pre-existing work. For rename and
+/// copy entries the destination path is kept and the following NUL-delimited
+/// source-path token is consumed and discarded. The result is sorted and
+/// deduplicated; an unreadable status is a fatal `"preflight"` failure, never
+/// an empty list.
+pub(crate) fn visible_paths(root: &Path) -> Result<Vec<String>, GitFailure> {
+    let output = git_command(root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            WHOLE_TREE_PATHSPEC,
+            RUN_ARTIFACT_PATHSPEC,
+        ])
+        .output()
+        .map_err(|error| {
+            preflight_failure(format!(
+                "could not run `git status --porcelain=v1 -z --untracked-files=all` in {}: \
+                 {error}. A readable status is required before the agents start: without it the \
+                 pre-existing changes cannot be captured.",
+                root.display(),
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(preflight_failure(format!(
+            "`git status --porcelain=v1 -z --untracked-files=all` failed in {} ({}): {}. A \
+             readable status is required before the agents start: an unreadable status is never \
+             treated as an empty pre-existing change list.",
+            root.display(),
+            output.status,
+            stderr(&output.stderr),
+        )));
+    }
+
+    let mut paths = BTreeSet::new();
+    let mut tokens = output.stdout.split(|byte| *byte == 0);
+    while let Some(token) = tokens.next() {
+        if token.is_empty() {
+            continue;
+        }
+        if token.len() < 3 {
+            return Err(preflight_failure(format!(
+                "`git status --porcelain=v1 -z --untracked-files=all` returned a malformed \
+                 entry in {}: {:?}",
+                root.display(),
+                String::from_utf8_lossy(token),
+            )));
+        }
+        let x = token[0];
+        let y = token[1];
+        paths.insert(String::from_utf8_lossy(&token[3..]).into_owned());
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _ = tokens.next();
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// The exact fatal reason formatter used when the strict preflight finds a
+/// dirty working tree, shared by the strict preflight and the explicit abort.
+pub(crate) fn dirty_preflight_reason(root: &Path, changes: &str) -> String {
+    format!(
         "the project root {} has uncommitted changes; a clean working tree is required before the \
          agents start. Commit, stash or discard them -- or ignore files that are not part of the \
          project -- and start again. `git status --porcelain --untracked-files=all` reports:\n{}",
         root.display(),
-        status.trim_end_matches('\n'),
-    )))
+        changes.trim_end_matches('\n'),
+    )
 }
 
 /// Verify that `root` is a readable Git repository without requiring a clean
 /// working tree, used when a pipeline session resumes at `plan>>` after its
 /// own incomplete queue/review run left uncommitted changes.
 pub(crate) fn preflight_repository(root: &Path) -> Result<(), GitFailure> {
-    status(root).map_err(preflight_failure).map(|_| ())
+    preflight_status(root).map(|_| ())
+}
+
+/// Whether `root` has an initial commit. A quiet `git rev-parse --verify HEAD`
+/// probe: every non-success -- an unborn HEAD, a missing repository, or a
+/// Git that cannot run -- reports false, because none of them can stash.
+pub(crate) fn has_initial_commit(root: &Path) -> bool {
+    git_command(root)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 /// A failed preflight, in the same staged shape as the operations that record a
@@ -823,7 +910,11 @@ fn finalize_default(root: &Path, default: &str, message: &str) -> Result<(), Git
     let stash = if visible.trim().is_empty() {
         None
     } else {
-        Some(stash_push(root)?)
+        Some(stash_push(
+            root,
+            "ejaj run changes",
+            "before switching to the default branch",
+        )?)
     };
 
     switch(root, default)?;
@@ -894,12 +985,20 @@ fn summary_branch(message: &str) -> String {
 /// push that leaves any visible change behind: the caller retains the returned
 /// identity and reapplies exactly that entry, so a pre-existing stash is never
 /// the one that is popped.
-fn stash_push(root: &Path) -> Result<String, GitFailure> {
+fn stash_push(root: &Path, message: &str, before_clause: &str) -> Result<String, GitFailure> {
+    // The finalize route's historical wording uses both "before switching to
+    // the default branch" and "before the default branch is switched"; keep
+    // those bytes for it while the preflight reuses "before the run starts".
+    let passive_clause = if before_clause == "before switching to the default branch" {
+        "before the default branch is switched"
+    } else {
+        before_clause
+    };
     let before = stash_entries(root).map_err(|reason| GitFailure {
         stage: "stash",
         reason: format!(
             "could not read the stash entries in {} before saving this run's changes: {reason}. \
-             The run's own entry must be identifiable before the default branch is switched.",
+             The run's own entry must be identifiable {passive_clause}.",
             root.display(),
         ),
     })?;
@@ -909,9 +1008,8 @@ fn stash_push(root: &Path) -> Result<String, GitFailure> {
         return Err(GitFailure {
             stage: "stash",
             reason: format!(
-                "no visible change outside .ejaj was found in {} to save before switching to \
-                 the default branch. The run's changes must be identifiable before the default \
-                 branch is switched, so the sequence stops here.",
+                "no visible change outside .ejaj was found in {} to save {before_clause}. The \
+                 run's changes must be identifiable {passive_clause}, so the sequence stops here.",
                 root.display(),
             ),
         });
@@ -922,7 +1020,7 @@ fn stash_push(root: &Path) -> Result<String, GitFailure> {
         "--include-untracked",
         "--quiet",
         "--message",
-        "ejaj run changes",
+        message,
         "--",
     ]
     .iter()
@@ -934,13 +1032,13 @@ fn stash_push(root: &Path) -> Result<String, GitFailure> {
         root,
         &stash_args,
         "stash",
-        "save the run's visible changes before switching to the default branch",
+        &format!("save the run's visible changes {before_clause}"),
     )?;
     let after = stash_entries(root).map_err(|reason| GitFailure {
         stage: "stash",
         reason: format!(
             "could not read the stash entries in {} after saving this run's changes: {reason}. \
-             The run's own entry must be identified before the default branch is switched.",
+             The run's own entry must be identified {passive_clause}.",
             root.display(),
         ),
     })?;
@@ -948,10 +1046,9 @@ fn stash_push(root: &Path) -> Result<String, GitFailure> {
         return Err(GitFailure {
             stage: "stash",
             reason: format!(
-                "'git stash push --include-untracked --quiet --message ejaj run changes' in {} \
-                 reported success but did not create exactly one new stash entry. The run's \
-                 changes must be saved before the default branch is switched, so the sequence \
-                 stops here.",
+                "'git stash push --include-untracked --quiet --message {message}' in {} reported \
+                 success but did not create exactly one new stash entry. The run's changes must \
+                 be saved {passive_clause}, so the sequence stops here.",
                 root.display(),
             ),
         });
@@ -967,8 +1064,7 @@ fn stash_push(root: &Path) -> Result<String, GitFailure> {
         stage: "stash",
         reason: format!(
             "could not read the working tree status in {} after saving this run's changes: \
-             {reason}. The run's changes must be verified as saved before the default branch is \
-             switched.",
+             {reason}. The run's changes must be verified as saved {passive_clause}.",
             root.display(),
         ),
     })?;
@@ -976,10 +1072,10 @@ fn stash_push(root: &Path) -> Result<String, GitFailure> {
         return Err(GitFailure {
             stage: "stash",
             reason: format!(
-                "'git stash push --include-untracked --quiet --message ejaj run changes' in {} \
-                 reported success but visible changes remain in the working tree. The run's \
-                 changes must be saved before the default branch is switched, so the sequence \
-                 stops here. `git status --porcelain --untracked-files=all` reports:\n{}",
+                "'git stash push --include-untracked --quiet --message {message}' in {} reported \
+                 success but visible changes remain in the working tree. The run's changes must \
+                 be saved {passive_clause}, so the sequence stops here. `git status \
+                 --porcelain --untracked-files=all` reports:\n{}",
                 root.display(),
                 remaining.trim_end_matches('\n'),
             ),
@@ -987,6 +1083,26 @@ fn stash_push(root: &Path) -> Result<String, GitFailure> {
     }
 
     Ok(stash)
+}
+
+/// Stash the visible tree for the preflight dirty choice, returning the new
+/// entry's object identity.
+///
+/// An unborn HEAD has nothing to stash against, so it is refused up front
+/// before the index or working tree is touched. Otherwise this shares the
+/// default-branch stash machinery with the preflight message and clauses.
+pub(crate) fn preflight_stash(root: &Path) -> Result<String, GitFailure> {
+    if !has_initial_commit(root) {
+        return Err(GitFailure {
+            stage: "stash",
+            reason: format!(
+                "cannot stash the uncommitted changes in {} because stashing needs an initial \
+                 commit. Make an initial commit or choose continue or abort before the run starts.",
+                root.display(),
+            ),
+        });
+    }
+    stash_push(root, "ejaj preflight stash", "before the run starts")
 }
 
 /// The stash entries, newest first, as the object id each reflog entry names.
@@ -1052,6 +1168,44 @@ fn stash_pop(root: &Path, stash: &str) -> Result<(), GitFailure> {
         &["stash", "pop", "--quiet", &reference],
         "stash-pop",
         "reapply the run's changes on the new summary branch",
+    )
+    .map(|_| ())
+}
+
+/// Reapply the retained preflight stash entry and drop it when its object
+/// identity still resolves in the stash reflog.
+///
+/// The identity is resolved to its current `stash@{n}` reference so another
+/// process's newer entry is never popped. A missing entry or a failed pop is
+/// returned as an ordinary error for the caller to report; it is never made
+/// fatal here.
+#[allow(dead_code)]
+pub(crate) fn try_pop_stash(root: &Path, identity: &str) -> Result<(), GitFailure> {
+    let entries = stash_entries(root).map_err(|reason| GitFailure {
+        stage: "stash-pop",
+        reason: format!(
+            "could not read the stash entries in {} before reapplying the preflight stash: \
+             {reason}. The retained entry must be found before it can be reapplied.",
+            root.display(),
+        ),
+    })?;
+    let index = entries
+        .iter()
+        .position(|entry| entry == identity)
+        .ok_or_else(|| GitFailure {
+            stage: "stash-pop",
+            reason: format!(
+                "the retained preflight stash entry (`{identity}`) is no longer in {}'s stash \
+                 reflog, so it cannot be reapplied.",
+                root.display(),
+            ),
+        })?;
+    let reference = format!("stash@{{{index}}}");
+    run_git(
+        root,
+        &["stash", "pop", "--quiet", &reference],
+        "stash-pop",
+        "reapply the preflight stash",
     )
     .map(|_| ())
 }

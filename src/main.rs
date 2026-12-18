@@ -1,12 +1,14 @@
 use ejaj::Config;
 use ejaj::loops::diagnose::{Outcome, Session};
 use ejaj::metrics::DiagnoseTarget;
-use ejaj::pipeline::{Pipeline, Step};
+use ejaj::pipeline::{DirtyPolicy, Pipeline, Step};
 use ejaj::status;
 use rustyline::error::ReadlineError;
 use rustyline::{Cmd, DefaultEditor, EventHandler, KeyCode, KeyEvent, Modifiers};
+use std::cell::RefCell;
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -261,6 +263,98 @@ enum ReplAction {
     Exit,
 }
 
+/// The dirty-tree confirmation prompt read at on the same line editor.
+const DIRTY_PROMPT: &str = "dirty>> ";
+
+/// One answer read at the dirty prompt, classified without side effects.
+#[derive(Debug, PartialEq, Eq)]
+enum DirtyAnswer {
+    Choice(DirtyPolicy),
+    StashUnavailable,
+    Unrecognized,
+}
+
+/// Classify one line answered at the dirty prompt. Answers are trimmed and
+/// matched case-insensitively; stash is only a choice when the repository has
+/// an initial commit to stash against.
+fn parse_dirty_answer(line: &str, stash_available: bool) -> DirtyAnswer {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "s" | "stash" if stash_available => DirtyAnswer::Choice(DirtyPolicy::Stash),
+        "s" | "stash" => DirtyAnswer::StashUnavailable,
+        "c" | "continue" => DirtyAnswer::Choice(DirtyPolicy::Continue),
+        "a" | "abort" => DirtyAnswer::Choice(DirtyPolicy::Abort),
+        _ => DirtyAnswer::Unrecognized,
+    }
+}
+
+/// One guidance line for a re-prompt, naming the answers that can be chosen
+/// and explaining why stash is unavailable when there is no initial commit.
+fn dirty_guidance(answer: DirtyAnswer, stash_available: bool) -> String {
+    match (answer, stash_available) {
+        (DirtyAnswer::StashUnavailable, _) => {
+            "[WARN] Stashing requires an initial commit; answer c/continue or a/abort.".to_string()
+        }
+        (_, true) => {
+            "[WARN] Unrecognized answer; answer s/stash, c/continue, or a/abort.".to_string()
+        }
+        (_, false) => {
+            "[WARN] Unrecognized answer; answer c/continue or a/abort (stashing requires an \
+             initial commit)."
+                .to_string()
+        }
+    }
+}
+
+/// What one classified read at the dirty prompt asks the prompt loop to do.
+#[derive(Debug, PartialEq, Eq)]
+enum DirtyPromptDecision {
+    Choice(DirtyPolicy),
+    Reprompt(DirtyAnswer),
+    Cancelled,
+    Abort,
+}
+
+/// Classify one readline outcome at the dirty prompt. Ctrl-C cancels back to
+/// plan>>, while end of input and read errors take the abort path.
+fn dirty_prompt_decision(read: ReplRead, stash_available: bool) -> DirtyPromptDecision {
+    match read {
+        ReplRead::Line(line) => match parse_dirty_answer(&line, stash_available) {
+            DirtyAnswer::Choice(choice) => DirtyPromptDecision::Choice(choice),
+            answer => DirtyPromptDecision::Reprompt(answer),
+        },
+        ReplRead::Interrupted => DirtyPromptDecision::Cancelled,
+        ReplRead::Eof | ReplRead::Failed(_) => DirtyPromptDecision::Abort,
+    }
+}
+
+/// Drive the dirty prompt from classified reads: the chosen policy, or none
+/// when Ctrl-C cancelled back to plan>> without applying any choice. Answers
+/// are never added to REPL history.
+fn drive_dirty_prompt<F>(stash_available: bool, mut next_read: F) -> Option<DirtyPolicy>
+where
+    F: FnMut() -> ReplRead,
+{
+    loop {
+        match dirty_prompt_decision(next_read(), stash_available) {
+            DirtyPromptDecision::Choice(choice) => return Some(choice),
+            DirtyPromptDecision::Cancelled => return None,
+            DirtyPromptDecision::Abort => return Some(DirtyPolicy::Abort),
+            DirtyPromptDecision::Reprompt(answer) => {
+                let _ = status::shared().stdout_log(&dirty_guidance(answer, stash_available));
+            }
+        }
+    }
+}
+
+/// Ask for the dirty-tree policy at `dirty>> ` on the same editor. Ctrl-C
+/// cancels back to `plan>>`, end of input and read errors abort, and an
+/// answer is never recorded in history.
+fn prompt_dirty_choice(rl: &mut DefaultEditor, stash_available: bool) -> Option<DirtyPolicy> {
+    drive_dirty_prompt(stash_available, || {
+        classify_readline(rl.readline(DIRTY_PROMPT))
+    })
+}
+
 /// The nonempty trimmed input, or none for blank and whitespace-only lines.
 /// Blank lines are not history entries and never reach the pipeline.
 fn normalized_input(line: &str) -> Option<&str> {
@@ -296,10 +390,14 @@ fn git_failure_message(stage: &str, reason: &str) -> String {
     }
 }
 
-/// One prompt cycle: read, classify, and handle the line or the stop.
-fn repl_action(rl: &mut DefaultEditor, pipeline: &mut Pipeline) -> ReplAction {
-    match classify_readline(rl.readline("plan>> ")) {
-        ReplRead::Line(line) => handle_line(rl, pipeline, &line),
+/// One prompt cycle dispatch: hand a submitted line to the injected handler
+/// unchanged, or select continue or exit without calling it.
+fn repl_cycle_action<F>(read: ReplRead, handle_line: F) -> ReplAction
+where
+    F: FnOnce(&str) -> ReplAction,
+{
+    match read {
+        ReplRead::Line(line) => handle_line(&line),
         ReplRead::Interrupted => ReplAction::Continue,
         ReplRead::Eof => ReplAction::Exit,
         ReplRead::Failed(e) => {
@@ -309,13 +407,78 @@ fn repl_action(rl: &mut DefaultEditor, pipeline: &mut Pipeline) -> ReplAction {
     }
 }
 
-/// Add one nonblank trimmed line to history and hand it to the pipeline once.
-fn handle_line(rl: &mut DefaultEditor, pipeline: &mut Pipeline, line: &str) -> ReplAction {
+/// One prompt cycle: read, classify, and handle the line or the stop.
+fn repl_action(rl: &mut DefaultEditor, pipeline: &mut Pipeline) -> ReplAction {
+    let read = classify_readline(rl.readline("plan>> "));
+    repl_cycle_action(read, |line| handle_line(rl, pipeline, line))
+}
+
+/// Add one nonblank trimmed line to history and hand it to the injected ask
+/// path once. A dirty working tree asks through the injected prompt before
+/// anything runs; without a terminal the abort path silently keeps today's
+/// fatal failure. Blank lines never reach any injected closure.
+fn handle_line_with<F, G, P, T, D>(
+    rl: &mut DefaultEditor,
+    line: &str,
+    handoff_dir: D,
+    mut ask: F,
+    mut apply_dirty_choice: G,
+    mut prompt_choice: P,
+    stdin_is_terminal: T,
+) -> ReplAction
+where
+    D: FnOnce() -> PathBuf,
+    F: FnMut(&str, &Path) -> Step,
+    G: FnMut(DirtyPolicy, &str) -> Result<(), Step>,
+    P: FnMut(&mut DefaultEditor, bool) -> Option<DirtyPolicy>,
+    T: FnOnce() -> bool,
+{
     let Some(input) = normalized_input(line) else {
         return ReplAction::Continue;
     };
     let _ = rl.add_history_entry(input);
-    handle_step(pipeline.ask(input, &handoff_dir()))
+    let dir = handoff_dir();
+    let step = ask(input, &dir);
+    let (summary, changes, stash_available) = match step {
+        Step::NeedsDirtyChoice {
+            summary,
+            changes,
+            stash_available,
+        } => (summary, changes, stash_available),
+        other => return handle_step(other),
+    };
+    if !stdin_is_terminal() {
+        let fatal = match apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+            Err(step) => step,
+            Ok(()) => Step::Retry,
+        };
+        return handle_step(fatal);
+    }
+    let _ = status::shared().stdout_log(&summary);
+    let Some(choice) = prompt_choice(rl, stash_available) else {
+        return ReplAction::Continue;
+    };
+    let next = match apply_dirty_choice(choice, &changes) {
+        Ok(()) => ask(input, &dir),
+        Err(step) => step,
+    };
+    handle_step(next)
+}
+
+/// Add one nonblank trimmed line to history and hand it to the pipeline once.
+/// A dirty working tree asks at the REPL's own prompt before anything runs;
+/// without a terminal the abort path silently keeps today's fatal failure.
+fn handle_line(rl: &mut DefaultEditor, pipeline: &mut Pipeline, line: &str) -> ReplAction {
+    let pipeline = RefCell::new(pipeline);
+    handle_line_with(
+        rl,
+        line,
+        handoff_dir,
+        |input, dir| pipeline.borrow_mut().ask(input, dir),
+        |choice, changes| pipeline.borrow_mut().apply_dirty_choice(choice, changes),
+        prompt_dirty_choice,
+        || std::io::stdin().is_terminal(),
+    )
 }
 
 /// Log the one fatal line a failed step maps to and exit, or keep going for a
@@ -341,7 +504,8 @@ fn run_repl(rl: &mut DefaultEditor, pipeline: &mut Pipeline) {
 }
 
 /// The one usage line printed for any unsupported command-line form.
-const CLI_USAGE: &str = "Usage: ejaj [--metrics [ejaj-dir]] [--diagnose [path]]";
+const CLI_USAGE: &str =
+    "Usage: ejaj [--dirty=stash|continue|abort] [--metrics [ejaj-dir]] [--diagnose [path]]";
 
 /// The accepted command-line flag for the offline metrics request.
 const METRICS_FLAG: &str = "--metrics";
@@ -349,11 +513,15 @@ const METRICS_FLAG: &str = "--metrics";
 /// The accepted command-line flag for the read-only diagnostic request.
 const DIAGNOSE_FLAG: &str = "--diagnose";
 
+/// The accepted command-line prefix for the interactive dirty-tree policy.
+const DIRTY_FLAG_PREFIX: &str = "--dirty=";
+
 /// What the command line asks the process to do.
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
-    /// No arguments: the ordinary interactive startup.
-    Interactive,
+    /// The interactive startup, with an optional explicit dirty-tree policy
+    /// supplied by `--dirty=<policy>`.
+    Interactive(Option<DirtyPolicy>),
     /// An offline metrics request. The optional directory is the corpus to
     /// scan; no directory selects the project's own `.ejaj` directory.
     Metrics(Option<PathBuf>),
@@ -377,14 +545,15 @@ impl CliUsageError {
 /// Classify the process arguments without reading the environment, loading
 /// `.env`, resolving the project root or changing the working directory.
 ///
-/// Exactly five forms are accepted: no arguments, `--metrics`,
-/// `--metrics <dir>`, `--diagnose`, and `--diagnose <path>`. A directory or
-/// path is used as supplied -- relative paths stay relative to the process
-/// working directory -- and is never required to be UTF-8. Anything else is a
-/// usage error.
+/// The interactive forms are no arguments and exactly one
+/// `--dirty=<stash|continue|abort>` argument with its exact lowercase value.
+/// The offline forms are `--metrics`, `--metrics <dir>`, `--diagnose`, and
+/// `--diagnose <path>`. A directory or path is used as supplied -- relative
+/// paths stay relative to the process working directory -- and is never
+/// required to be UTF-8. Anything else is a usage error.
 fn parse_cli_args(args: &[OsString]) -> Result<CliAction, CliUsageError> {
     match args {
-        [] => Ok(CliAction::Interactive),
+        [] => Ok(CliAction::Interactive(None)),
         [flag] if flag == OsStr::new(METRICS_FLAG) => Ok(CliAction::Metrics(None)),
         [flag, directory] if flag == OsStr::new(METRICS_FLAG) && !is_flag(directory) => {
             Ok(CliAction::Metrics(Some(PathBuf::from(directory))))
@@ -393,7 +562,23 @@ fn parse_cli_args(args: &[OsString]) -> Result<CliAction, CliUsageError> {
         [flag, path] if flag == OsStr::new(DIAGNOSE_FLAG) && !is_flag(path) => {
             Ok(CliAction::Diagnose(Some(PathBuf::from(path))))
         }
+        [argument] => match dirty_policy_from_argument(argument) {
+            Some(policy) => Ok(CliAction::Interactive(Some(policy))),
+            None => Err(CliUsageError),
+        },
         _ => Err(CliUsageError),
+    }
+}
+
+/// Parse one standalone `--dirty=<stash|continue|abort>` argument. The value
+/// after the first `=` must be one of the exact lowercase policy names.
+fn dirty_policy_from_argument(argument: &OsStr) -> Option<DirtyPolicy> {
+    let value = argument.to_str()?.strip_prefix(DIRTY_FLAG_PREFIX)?;
+    match value {
+        "stash" => Some(DirtyPolicy::Stash),
+        "continue" => Some(DirtyPolicy::Continue),
+        "abort" => Some(DirtyPolicy::Abort),
+        _ => None,
     }
 }
 
@@ -610,7 +795,7 @@ fn run_diagnose(path: Option<PathBuf>) {
 fn main() {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     match parse_cli_args(&args) {
-        Ok(CliAction::Interactive) => start_interactive(),
+        Ok(CliAction::Interactive(dirty_policy)) => start_interactive(dirty_policy),
         Ok(CliAction::Metrics(directory)) => run_metrics(directory),
         Ok(CliAction::Diagnose(path)) => run_diagnose(path),
         Err(error) => {
@@ -623,7 +808,7 @@ fn main() {
 /// The ordinary startup, in its established order: load dotenv, resolve and
 /// report provider configuration, enter the project root, then run the
 /// interactive loop.
-fn start_interactive() {
+fn start_interactive(dirty_policy: Option<DirtyPolicy>) {
     load_dotenv();
 
     let config = configured();
@@ -657,6 +842,9 @@ fn start_interactive() {
     // repository, but that fallback is a best-effort root, not a statement that
     // a non-repository directory is valid: the preflight refuses one.
     let mut pipeline = Pipeline::new(&config, &scope, &root);
+    if let Some(policy) = dirty_policy {
+        pipeline = pipeline.with_dirty_policy(policy);
+    }
 
     // A real line editor and the one Enter mapping from repl_keybindings.
     let mut rl = line_editor();
@@ -751,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn when_formatting_given_each_fatal_pipeline_outcome_then_returns_the_expected_error() {
+    fn when_formatting_given_each_fatal_pipeline_outcome_then_returns_expected_error() {
         let cases = [
             (
                 Step::WriteFailed {
@@ -796,6 +984,16 @@ mod tests {
                 "unexpected fatal message for {expected:?}"
             );
         }
+
+        assert_eq!(
+            fatal_message(&Step::NeedsDirtyChoice {
+                summary: "untracked (1):\n?? left-behind.txt".to_string(),
+                changes: "?? left-behind.txt\n".to_string(),
+                stash_available: true,
+            }),
+            None,
+            "a dirty-choice step is never fatal by itself"
+        );
     }
 
     #[test]
@@ -809,6 +1007,133 @@ mod tests {
             fatal_message(&Step::Complete),
             None,
             "completion exits without a fatal line"
+        );
+    }
+
+    #[test]
+    fn when_finishing_given_a_dirty_choice_step_then_has_no_fatal_message() {
+        assert_eq!(
+            fatal_message(&Step::NeedsDirtyChoice {
+                summary: "untracked (1):\n?? left-behind.txt".to_string(),
+                changes: "?? left-behind.txt\n".to_string(),
+                stash_available: false,
+            }),
+            None,
+            "an askable dirty choice continues without a fatal line"
+        );
+    }
+
+    #[test]
+    fn when_answering_dirty_prompt_given_accepted_spellings_then_returns_choice() {
+        let cases = [
+            ("s", DirtyPolicy::Stash),
+            ("  S  ", DirtyPolicy::Stash),
+            ("stash", DirtyPolicy::Stash),
+            ("STASH", DirtyPolicy::Stash),
+            ("  StAsH\t", DirtyPolicy::Stash),
+            ("c", DirtyPolicy::Continue),
+            ("\tC\n", DirtyPolicy::Continue),
+            ("continue", DirtyPolicy::Continue),
+            ("Continue", DirtyPolicy::Continue),
+            ("  CONTINUE  ", DirtyPolicy::Continue),
+            ("a", DirtyPolicy::Abort),
+            (" A ", DirtyPolicy::Abort),
+            ("abort", DirtyPolicy::Abort),
+            ("AbOrT", DirtyPolicy::Abort),
+            ("  abort\t", DirtyPolicy::Abort),
+        ];
+
+        for (line, expected) in cases {
+            assert_eq!(
+                parse_dirty_answer(line, true),
+                DirtyAnswer::Choice(expected),
+                "answer {line:?} must select {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn when_answering_dirty_prompt_given_unrecognized_or_unavailable_stash_then_reprompts() {
+        for line in ["", "   ", "x", "save", "stash!", "continue now", "c a"] {
+            assert_eq!(
+                parse_dirty_answer(line, true),
+                DirtyAnswer::Unrecognized,
+                "answer {line:?} is not an accepted dirty choice"
+            );
+            assert_eq!(
+                parse_dirty_answer(line, false),
+                DirtyAnswer::Unrecognized,
+                "answer {line:?} stays unrecognized when stash is unavailable"
+            );
+        }
+
+        for line in ["s", " S ", "stash", "STASH"] {
+            assert_eq!(
+                parse_dirty_answer(line, false),
+                DirtyAnswer::StashUnavailable,
+                "answer {line:?} cannot stash without an initial commit"
+            );
+        }
+
+        assert_eq!(
+            parse_dirty_answer("continue", false),
+            DirtyAnswer::Choice(DirtyPolicy::Continue),
+            "continue stays choosable when stash is unavailable"
+        );
+        assert_eq!(
+            parse_dirty_answer("abort", false),
+            DirtyAnswer::Choice(DirtyPolicy::Abort),
+            "abort stays choosable when stash is unavailable"
+        );
+
+        let mut reads = vec![
+            classify_readline(Ok("maybe".to_string())),
+            classify_readline(Ok("continue".to_string())),
+        ]
+        .into_iter();
+        let chosen = drive_dirty_prompt(true, || reads.next().expect("a scripted dirty answer"));
+        assert_eq!(
+            chosen,
+            Some(DirtyPolicy::Continue),
+            "an unrecognized answer re-prompts until a later accepted answer"
+        );
+
+        let mut reads = vec![
+            classify_readline(Ok("stash".to_string())),
+            classify_readline(Ok("abort".to_string())),
+        ]
+        .into_iter();
+        let chosen = drive_dirty_prompt(false, || reads.next().expect("a scripted dirty answer"));
+        assert_eq!(
+            chosen,
+            Some(DirtyPolicy::Abort),
+            "entering stash without an initial commit re-prompts and still accepts abort"
+        );
+    }
+
+    #[test]
+    fn when_prompting_given_eof_error_or_interruption_then_aborts_or_cancels() {
+        let eof = drive_dirty_prompt(true, || classify_readline(Err(ReadlineError::Eof)));
+        assert_eq!(
+            eof,
+            Some(DirtyPolicy::Abort),
+            "end of input at the dirty prompt takes the abort path"
+        );
+
+        let failed = drive_dirty_prompt(false, || {
+            classify_readline(Err(ReadlineError::Io(io::Error::other("broken pipe"))))
+        });
+        assert_eq!(
+            failed,
+            Some(DirtyPolicy::Abort),
+            "a read error at the dirty prompt takes the abort path"
+        );
+
+        let interrupted =
+            drive_dirty_prompt(true, || classify_readline(Err(ReadlineError::Interrupted)));
+        assert_eq!(
+            interrupted, None,
+            "Ctrl-C at the dirty prompt cancels back to plan>> without applying a choice"
         );
     }
 
@@ -867,12 +1192,408 @@ mod tests {
         );
     }
 
+    /// The history entries remembered by a real line editor, observed through
+    /// its public accessor.
+    fn remembered_lines(editor: &DefaultEditor) -> Vec<String> {
+        editor
+            .history()
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn when_a_line_is_submitted_given_blank_input_then_the_prompt_continues_without_asking() {
+        let mut editor = DefaultEditor::new().expect("the test line editor is created");
+        let _ = editor.add_history_entry("previous command");
+        let mut asked: Vec<String> = Vec::new();
+        let mut applied: Vec<(DirtyPolicy, String)> = Vec::new();
+        let mut prompted: Vec<bool> = Vec::new();
+
+        for line in ["", "   ", "\t\n "] {
+            let action = handle_line_with(
+                &mut editor,
+                line,
+                || -> PathBuf {
+                    panic!("blank input {line:?} must not resolve a handoff directory")
+                },
+                |input: &str, _dir: &Path| -> Step {
+                    asked.push(input.to_string());
+                    Step::Retry
+                },
+                |choice: DirtyPolicy, changes: &str| -> Result<(), Step> {
+                    applied.push((choice, changes.to_string()));
+                    Ok(())
+                },
+                |_rl: &mut DefaultEditor, stash_available: bool| -> Option<DirtyPolicy> {
+                    prompted.push(stash_available);
+                    None
+                },
+                || -> bool {
+                    panic!("blank input {line:?} must not check whether stdin is a terminal")
+                },
+            );
+
+            assert_eq!(
+                action,
+                ReplAction::Continue,
+                "blank input {line:?} keeps the prompt"
+            );
+            assert!(
+                asked.is_empty(),
+                "blank input {line:?} must never reach the ask path"
+            );
+            assert!(
+                applied.is_empty(),
+                "blank input {line:?} must never apply a dirty choice"
+            );
+            assert!(
+                prompted.is_empty(),
+                "blank input {line:?} must never prompt for a dirty choice"
+            );
+            assert_eq!(
+                remembered_lines(&editor),
+                vec!["previous command".to_string()],
+                "blank input {line:?} must not enter history"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_line_is_submitted_given_non_dirty_outcome_then_records_trimmed_line_and_applies_outcome()
+     {
+        let dummy_dir = PathBuf::from("/tmp/ejaj-handoff-fixture");
+        let cases = [
+            (Step::Retry, ReplAction::Continue),
+            (Step::Complete, ReplAction::Exit),
+        ];
+
+        for (step, expected) in cases {
+            let mut editor = DefaultEditor::new().expect("the test line editor is created");
+            let mut handoff_calls = 0usize;
+            let mut asks: Vec<(String, PathBuf)> = Vec::new();
+            let mut applied: Vec<(DirtyPolicy, String)> = Vec::new();
+            let mut prompted: Vec<bool> = Vec::new();
+            let mut step = Some(step);
+
+            let action = handle_line_with(
+                &mut editor,
+                "  write a plan  \n",
+                || -> PathBuf {
+                    handoff_calls += 1;
+                    dummy_dir.clone()
+                },
+                |input: &str, dir: &Path| -> Step {
+                    asks.push((input.to_string(), dir.to_path_buf()));
+                    step.take().expect("the ask path runs once")
+                },
+                |choice: DirtyPolicy, changes: &str| -> Result<(), Step> {
+                    applied.push((choice, changes.to_string()));
+                    Ok(())
+                },
+                |_rl: &mut DefaultEditor, stash_available: bool| -> Option<DirtyPolicy> {
+                    prompted.push(stash_available);
+                    None
+                },
+                || -> bool {
+                    panic!("a non-dirty outcome must not check whether stdin is a terminal")
+                },
+            );
+
+            assert_eq!(
+                action, expected,
+                "the pipeline outcome decides whether the prompt continues or exits"
+            );
+            assert_eq!(
+                asks,
+                vec![("write a plan".to_string(), dummy_dir.clone())],
+                "the trimmed line and handoff directory reach the ask path exactly once"
+            );
+            assert_eq!(
+                handoff_calls, 1,
+                "the handoff directory is resolved exactly once"
+            );
+            assert_eq!(
+                remembered_lines(&editor),
+                vec!["write a plan".to_string()],
+                "the trimmed line is the single history entry"
+            );
+            assert!(
+                applied.is_empty(),
+                "a non-dirty outcome must never apply a dirty choice"
+            );
+            assert!(
+                prompted.is_empty(),
+                "a non-dirty outcome must never prompt for a dirty choice"
+            );
+        }
+    }
+
+    fn dirty_choice(summary: &str, changes: &str, stash_available: bool) -> Step {
+        Step::NeedsDirtyChoice {
+            summary: summary.to_string(),
+            changes: changes.to_string(),
+            stash_available,
+        }
+    }
+
+    fn dirty_handoff_dir() -> PathBuf {
+        PathBuf::from("/tmp/ejaj-dirty-tree-fixture")
+    }
+
+    struct DirtyLineRun {
+        action: ReplAction,
+        handoff_calls: usize,
+        asks: Vec<(String, PathBuf)>,
+        applied: Vec<(DirtyPolicy, String)>,
+        prompted: Vec<bool>,
+        history: Vec<String>,
+    }
+
+    fn run_dirty_line(
+        line: &str,
+        steps: Vec<Step>,
+        apply_results: Vec<Result<(), Step>>,
+        prompt_results: Vec<Option<DirtyPolicy>>,
+        stdin_is_terminal: bool,
+    ) -> DirtyLineRun {
+        let mut editor = DefaultEditor::new().expect("the test line editor is created");
+        let mut handoff_calls = 0usize;
+        let mut asks: Vec<(String, PathBuf)> = Vec::new();
+        let mut applied: Vec<(DirtyPolicy, String)> = Vec::new();
+        let mut prompted: Vec<bool> = Vec::new();
+        let mut steps = steps.into_iter();
+        let mut apply_results = apply_results.into_iter();
+        let mut prompt_results = prompt_results.into_iter();
+
+        let action = handle_line_with(
+            &mut editor,
+            line,
+            || {
+                handoff_calls += 1;
+                dirty_handoff_dir()
+            },
+            |input: &str, dir: &Path| {
+                asks.push((input.to_string(), dir.to_path_buf()));
+                steps.next().unwrap_or(Step::Retry)
+            },
+            |choice: DirtyPolicy, changes: &str| {
+                applied.push((choice, changes.to_string()));
+                apply_results.next().unwrap_or(Ok(()))
+            },
+            |_rl: &mut DefaultEditor, stash_available: bool| {
+                prompted.push(stash_available);
+                prompt_results.next().unwrap_or(None)
+            },
+            || stdin_is_terminal,
+        );
+
+        DirtyLineRun {
+            action,
+            handoff_calls,
+            asks,
+            applied,
+            prompted,
+            history: remembered_lines(&editor),
+        }
+    }
+
+    #[test]
+    fn when_a_dirty_tree_needs_a_choice_given_no_terminal_then_aborts_without_prompting() {
+        let summary = "untracked (1):\n?? left-behind.txt";
+        let changes = "?? left-behind.txt\n";
+        let cases = [
+            (true, Err(Step::Retry), ReplAction::Continue),
+            (true, Ok(()), ReplAction::Continue),
+            (false, Err(Step::Complete), ReplAction::Exit),
+        ];
+
+        for (stash_available, apply_result, expected) in cases {
+            let run = run_dirty_line(
+                "  continue the run  \n",
+                vec![dirty_choice(summary, changes, stash_available)],
+                vec![apply_result],
+                Vec::new(),
+                false,
+            );
+
+            assert_eq!(
+                run.action, expected,
+                "the applied outcome decides whether the prompt continues or exits"
+            );
+            assert_eq!(
+                run.asks,
+                vec![("continue the run".to_string(), dirty_handoff_dir())],
+                "the pipeline is asked exactly once with the trimmed input and resolved directory"
+            );
+            assert_eq!(
+                run.applied,
+                vec![(DirtyPolicy::Abort, changes.to_string())],
+                "the non-terminal path aborts once with the exact changes string"
+            );
+            assert!(
+                run.prompted.is_empty(),
+                "a non-terminal stdin must never prompt for a dirty choice"
+            );
+            assert_eq!(
+                run.handoff_calls, 1,
+                "the handoff directory is resolved exactly once"
+            );
+            assert_eq!(
+                run.history,
+                vec!["continue the run".to_string()],
+                "the trimmed line is the single history entry"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_dirty_tree_needs_a_choice_given_terminal_and_no_choice_then_continues_without_applying()
+     {
+        let summary = "untracked (1):\n?? left-behind.txt";
+        let changes = "?? left-behind.txt\n";
+
+        for stash_available in [true, false] {
+            let run = run_dirty_line(
+                "  ship the plan  \n",
+                vec![dirty_choice(summary, changes, stash_available)],
+                Vec::new(),
+                vec![None],
+                true,
+            );
+
+            assert_eq!(
+                run.action,
+                ReplAction::Continue,
+                "cancelling the dirty prompt returns to the prompt"
+            );
+            assert_eq!(
+                run.prompted,
+                vec![stash_available],
+                "the prompt receives the step's stash availability exactly once"
+            );
+            assert!(
+                run.applied.is_empty(),
+                "cancelling the dirty prompt must never apply a choice"
+            );
+            assert_eq!(
+                run.asks,
+                vec![("ship the plan".to_string(), dirty_handoff_dir())],
+                "the pipeline is asked exactly once with the trimmed input and resolved directory"
+            );
+            assert_eq!(
+                run.handoff_calls, 1,
+                "the handoff directory is resolved exactly once"
+            );
+            assert_eq!(
+                run.history,
+                vec!["ship the plan".to_string()],
+                "the trimmed line is the single history entry"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_choice_is_applied_given_success_then_the_pipeline_is_asked_again() {
+        let summary = "untracked (1):\n?? left-behind.txt";
+        let changes = "?? left-behind.txt\n";
+        let cases = [
+            (DirtyPolicy::Continue, Step::Retry, ReplAction::Continue),
+            (DirtyPolicy::Stash, Step::Complete, ReplAction::Exit),
+        ];
+
+        for (choice, second_step, expected) in cases {
+            let run = run_dirty_line(
+                "\t settle the tree \n",
+                vec![dirty_choice(summary, changes, true), second_step],
+                vec![Ok(())],
+                vec![Some(choice)],
+                true,
+            );
+
+            assert_eq!(
+                run.action, expected,
+                "the second pipeline outcome decides whether the prompt continues or exits"
+            );
+            assert_eq!(
+                run.applied,
+                vec![(choice, changes.to_string())],
+                "the chosen policy is applied once with the exact changes string"
+            );
+            assert_eq!(
+                run.asks,
+                vec![
+                    ("settle the tree".to_string(), dirty_handoff_dir()),
+                    ("settle the tree".to_string(), dirty_handoff_dir()),
+                ],
+                "the pipeline is asked exactly twice with the same trimmed input and directory"
+            );
+            assert_eq!(
+                run.prompted,
+                vec![true],
+                "the prompt receives the step's stash availability exactly once"
+            );
+            assert_eq!(
+                run.handoff_calls, 1,
+                "the handoff directory is resolved exactly once"
+            );
+            assert_eq!(
+                run.history,
+                vec!["settle the tree".to_string()],
+                "the re-ask does not add a second history entry"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_choice_is_applied_given_failure_then_the_pipeline_is_not_asked_again() {
+        let summary = "untracked (1):\n?? left-behind.txt";
+        let changes = "?? left-behind.txt\n";
+        let run = run_dirty_line(
+            "  rescue the run  \n",
+            vec![dirty_choice(summary, changes, true)],
+            vec![Err(Step::Retry)],
+            vec![Some(DirtyPolicy::Abort)],
+            true,
+        );
+
+        assert_eq!(
+            run.action,
+            ReplAction::Continue,
+            "the failed application's step decides the next prompt action"
+        );
+        assert_eq!(
+            run.applied,
+            vec![(DirtyPolicy::Abort, changes.to_string())],
+            "the chosen abort policy is applied once with the exact changes string"
+        );
+        assert_eq!(
+            run.prompted,
+            vec![true],
+            "the prompt receives the step's stash availability exactly once"
+        );
+        assert_eq!(
+            run.asks,
+            vec![("rescue the run".to_string(), dirty_handoff_dir())],
+            "a failed application must not ask the pipeline again"
+        );
+        assert_eq!(
+            run.handoff_calls, 1,
+            "the handoff directory is resolved exactly once"
+        );
+        assert_eq!(
+            run.history,
+            vec!["rescue the run".to_string()],
+            "the trimmed line is the single history entry"
+        );
+    }
+
     #[test]
     fn when_cli_arguments_are_parsed_given_supported_forms_then_selects_interactive_or_metrics_action()
      {
         assert_eq!(
             parse_cli_args(&[]),
-            Ok(CliAction::Interactive),
+            Ok(CliAction::Interactive(None)),
             "no arguments keep the interactive startup"
         );
 
@@ -969,7 +1690,7 @@ mod tests {
                 Ok(action) => panic!("{arguments:?} must be rejected, got {action:?}"),
                 Err(error) => assert_eq!(
                     error.message(),
-                    "Usage: ejaj [--metrics [ejaj-dir]] [--diagnose [path]]",
+                    "Usage: ejaj [--dirty=stash|continue|abort] [--metrics [ejaj-dir]] [--diagnose [path]]",
                     "{arguments:?} must carry the combined usage line"
                 ),
             }
@@ -1063,6 +1784,62 @@ mod tests {
     }
 
     #[test]
+    fn when_a_prompt_cycle_reads_given_non_line_outcome_then_selects_continue_or_exit_without_submitting() {
+        let cases = [
+            (ReplRead::Interrupted, ReplAction::Continue),
+            (ReplRead::Eof, ReplAction::Exit),
+            (
+                ReplRead::Failed(ReadlineError::Io(io::Error::other("broken pipe"))),
+                ReplAction::Exit,
+            ),
+        ];
+
+        for (read, expected) in cases {
+            let action = repl_cycle_action(read, |_| {
+                panic!("a non-line outcome must not reach the line handler")
+            });
+            assert_eq!(
+                action, expected,
+                "the prompt cycle must act on the readline outcome without submitting a line"
+            );
+        }
+    }
+
+    #[test]
+    fn when_a_prompt_cycle_reads_given_a_submitted_line_then_passes_it_unchanged_to_the_handler() {
+        for expected_exit in [false, true] {
+            let expected = if expected_exit {
+                ReplAction::Exit
+            } else {
+                ReplAction::Continue
+            };
+            let mut received: Vec<String> = Vec::new();
+
+            let action = repl_cycle_action(
+                ReplRead::Line("  some plan  ".to_string()),
+                |line| {
+                    received.push(line.to_string());
+                    if expected_exit {
+                        ReplAction::Exit
+                    } else {
+                        ReplAction::Continue
+                    }
+                },
+            );
+
+            assert_eq!(
+                received,
+                vec!["  some plan  ".to_string()],
+                "the handler is invoked exactly once with the untrimmed submitted line"
+            );
+            assert_eq!(
+                action, expected,
+                "the handler's returned action passes through unchanged"
+            );
+        }
+    }
+
+    #[test]
     fn when_cli_arguments_are_parsed_given_invalid_forms_then_returns_usage_error() {
         let invalid: &[&[&str]] = &[
             &["prompt.md"],
@@ -1081,7 +1858,60 @@ mod tests {
                 Ok(action) => panic!("{arguments:?} must be rejected, got {action:?}"),
                 Err(error) => assert_eq!(
                     error.message(),
-                    "Usage: ejaj [--metrics [ejaj-dir]] [--diagnose [path]]",
+                    "Usage: ejaj [--dirty=stash|continue|abort] [--metrics [ejaj-dir]] [--diagnose [path]]",
+                    "{arguments:?} must carry the combined usage line"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn when_parsing_cli_given_valid_dirty_switch_then_selects_interactive_policy() {
+        let cases = [
+            ("--dirty=stash", DirtyPolicy::Stash),
+            ("--dirty=continue", DirtyPolicy::Continue),
+            ("--dirty=abort", DirtyPolicy::Abort),
+        ];
+
+        for (flag, policy) in cases {
+            assert_eq!(
+                parse_cli_args(&[OsString::from(flag)]),
+                Ok(CliAction::Interactive(Some(policy))),
+                "{flag} alone must select the interactive action carrying its policy"
+            );
+        }
+
+        assert_eq!(
+            parse_cli_args(&[]),
+            Ok(CliAction::Interactive(None)),
+            "no arguments still select interactive with no policy"
+        );
+    }
+
+    #[test]
+    fn when_parsing_cli_given_invalid_dirty_switch_then_returns_usage_error() {
+        let invalid: &[&[&str]] = &[
+            &["--dirty"],
+            &["--dirty="],
+            &["--dirty=bogus"],
+            &["--dirty=Stash"],
+            &["--dirty=Continue"],
+            &["--dirty=ABORT"],
+            &["--dirty=stash", "--metrics"],
+            &["--metrics", "--dirty=stash"],
+            &["--dirty=stash", "--diagnose"],
+            &["--diagnose", "--dirty=stash"],
+            &["--dirty=stash", "extra"],
+            &["--dirty=stash", "--dirty=abort"],
+        ];
+
+        for &arguments in invalid {
+            let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+            match parse_cli_args(&arguments) {
+                Ok(action) => panic!("{arguments:?} must be rejected, got {action:?}"),
+                Err(error) => assert_eq!(
+                    error.message(),
+                    "Usage: ejaj [--dirty=stash|continue|abort] [--metrics [ejaj-dir]] [--diagnose [path]]",
                     "{arguments:?} must carry the combined usage line"
                 ),
             }

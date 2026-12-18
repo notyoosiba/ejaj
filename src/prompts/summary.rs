@@ -104,3 +104,26 @@ pub fn summary_correction(reason: &str) -> String {
         "Your previous answer was rejected by the summary format check:\n\n{reason}\n\nReturn only the corrected summary: the header line, one blank line and a non-empty body, every body line at most 72 characters, and any footer as the final block after one blank line. Every footer line must be one of `BREAKING CHANGE: <description>`, `Fixes #N`, `Closes #N` or `Co-authored-by: <name> <email>`: a `Refs:` footer is never accepted. Include no generated ticket id anywhere in the summary -- neither an original ticket id nor a review fix ticket id -- and refer to ticket work by title and status instead. Keep every fact about the run exactly as you already described it. The harness does not wrap, normalize or otherwise repair the rejected answer for you, so write the corrected summary yourself and end your turn with that text alone -- no preamble, no explanation, no Markdown fence and no tool call."
     )
 }
+
+/// The section appended to a continued run's summary kickoff naming the
+/// pre-existing visible paths the run's commit carries. An empty list returns an
+/// empty string, so every other policy leaves the kickoff byte-for-byte as it
+/// was. At most 200 paths are listed one per line; any overflow becomes a
+/// `+N more` line before the exact instruction paragraph.
+pub fn preexisting_changes_section(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    let mut section = String::from("## Pre-existing changes\n\n");
+    for path in paths.iter().take(200) {
+        section.push_str(path);
+        section.push('\n');
+    }
+    if paths.len() > 200 {
+        section.push_str(&format!("+{} more\n", paths.len() - 200));
+    }
+    section.push_str(
+        "\nThese changes were present in the working tree before the run started and are included in the run's commit alongside the run's own work. Mention them in the summary as pre-existing changes the commit carries; describe the run's own work as usual.\n",
+    );
+    section
+}

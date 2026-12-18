@@ -22,7 +22,9 @@ pub use diagnose::{DIAGNOSE_SYSTEM_PROMPT, diagnostic_kickoff};
 pub use plan::{CLARIFICATION_KICKOFF_MARKER, PLAN_SYSTEM_PROMPT, clarification_kickoff};
 pub use review::{REVIEW_KICKOFF_PROMPT, REVIEW_SYSTEM_PROMPT};
 pub use spec::{SPEC_KICKOFF_PROMPT, SPEC_SYSTEM_PROMPT};
-pub use summary::{SUMMARY_KICKOFF_PROMPT, SUMMARY_SYSTEM_PROMPT, summary_correction};
+pub use summary::{
+    SUMMARY_KICKOFF_PROMPT, SUMMARY_SYSTEM_PROMPT, preexisting_changes_section, summary_correction,
+};
 pub use tickets::{TICKETS_KICKOFF_PROMPT, TICKETS_REPAIR_KICKOFF_PROMPT, TICKETS_SYSTEM_PROMPT};
 pub use triage::{TRIAGE_KICKOFF_PROMPT, TRIAGE_SYSTEM_PROMPT};
 
