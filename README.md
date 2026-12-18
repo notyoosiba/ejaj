@@ -149,7 +149,25 @@ The application stops startup with an error and exit status 1.
 Run `cargo run`. The program opens the `plan>>` prompt. Enter a request and
 answer the plan interview. Ctrl-C abandons the current input line. Ctrl-D exits.
 
-A run needs a Git repository with a clean working tree before the agents start.
+A run needs a Git repository. It does not need a clean working tree.
+If the working tree is not clean, the application shows the changes at the
+`dirty>>` prompt before the agents start. Answer `stash`, `continue`, or
+`abort` at that prompt. `stash` saves the changes in a stash entry that is
+named `ejaj preflight stash`. The run pops that entry back when the run
+finishes safely. If the run stops with a dirty tree, the entry stays in the
+stash list and the application tells you how to restore it. `continue` lets
+the run start with the changes in place. `abort` stops the run. The run
+makes no run directory and no metrics file for an aborted run.
+
+You can also give the policy on the command line:
+
+```sh
+cargo run -- --dirty=stash|continue|abort
+```
+
+Select one value only: `stash`, `continue`, or `abort`. The command-line
+policy applies at the first dirty encounter, so the application does not
+show the `dirty>>` prompt for that run.
 Ignored files, such as files under `.ejaj/`, do not stop the run.
 
 ### Workflow
@@ -171,9 +189,9 @@ plan>> -> Plan -> Spec -> Tickets -> Triage -> Queue <-> Review -> Summary -> Gi
                                    |
                                    +--> Invalid config / key ----> [ exit 1 ]
                                    v
-                    [ Git preflight: clean working tree ]
+                    [ Git preflight: dirty-tree policy ]
                                    |
-                                   +--> Dirty tree / Git error --> [ exit 1 ]
+                                   +--> Unreadable tree / abort --> [ exit 1 ]
                                    v
       +----------------> [ 1. Plan interview (plan>>) ]
       |                            |

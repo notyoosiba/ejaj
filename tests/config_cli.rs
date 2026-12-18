@@ -836,8 +836,7 @@ fn when_metrics_are_requested_given_missing_credentials_then_prints_the_report()
         default.stdout
     );
     assert!(
-        default.stdout.ends_with("- Loop elapsed: 0 ms\n")
-            && !default.stdout.ends_with("\n\n"),
+        default.stdout.ends_with("- Loop elapsed: 0 ms\n") && !default.stdout.ends_with("\n\n"),
         "the report must end with exactly one final newline\nstdout:\n{}",
         default.stdout
     );
@@ -877,8 +876,7 @@ fn when_metrics_are_requested_given_missing_credentials_then_prints_the_report()
         explicit.stdout
     );
     assert!(
-        explicit.stdout.ends_with("- Loop elapsed: 0 ms\n")
-            && !explicit.stdout.ends_with("\n\n"),
+        explicit.stdout.ends_with("- Loop elapsed: 0 ms\n") && !explicit.stdout.ends_with("\n\n"),
         "the explicit report must end with exactly one final newline\nstdout:\n{}",
         explicit.stdout
     );
@@ -909,7 +907,7 @@ fn when_metrics_are_requested_given_missing_credentials_then_prints_the_report()
 /// form prints exactly one usage diagnostic to stderr, prints no report and
 /// exits with status 1.
 #[test]
-fn when_unknown_arguments_are_supplied_given_metrics_cli_then_prints_one_usage_error() {
+fn when_running_given_unsupported_arguments_then_prints_new_usage_line_and_exits() {
     let cases: &[&[&str]] = &[
         &["prompt.md"],
         &["--unknown"],
@@ -917,13 +915,22 @@ fn when_unknown_arguments_are_supplied_given_metrics_cli_then_prints_one_usage_e
         &["--metrics", "--verbose"],
         &["--metrics", "-"],
         &["--metrics", "corpus", "extra"],
+        &["--dirty"],
+        &["--dirty="],
+        &["--dirty=bogus"],
+        &["--dirty=Stash"],
+        &["--dirty=stash", "--metrics"],
+        &["--metrics", "--dirty=stash"],
+        &["--dirty=stash", "--diagnose"],
+        &["--diagnose", "--dirty=stash"],
     ];
 
     for &args in cases {
         let run = start_with_args(&[], args);
         let error = assert_one_error(&run);
         assert_eq!(
-            error, "[ERROR] Usage: ejaj [--metrics [ejaj-dir]] [--diagnose [path]]",
+            error,
+            "[ERROR] Usage: ejaj [--dirty=stash|continue|abort] [--metrics [ejaj-dir]] [--diagnose [path]]",
             "wrong usage diagnostic for {args:?}"
         );
         assert!(

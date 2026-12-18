@@ -138,6 +138,19 @@ impl SummaryOutcome {
     }
 }
 
+/// How a run handled a dirty working tree before the agents started, in the
+/// stable wire vocabulary. A clean-start run omits the field entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DirtyHandling {
+    /// The run continued over the pre-existing changes.
+    Continued,
+    /// The preflight stash was popped back after the run.
+    StashedRestored,
+    /// The preflight stash was left in the stash list.
+    StashedLeft,
+}
+
 /// One run's complete, versioned metrics document.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RunMetrics {
@@ -184,6 +197,10 @@ pub struct RunMetrics {
     /// The run-level estimated cost, when at least one used role was priced.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
+    /// How a dirty working tree before the run started was handled, when it
+    /// was handled at all: a clean-start run omits the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_handling: Option<DirtyHandling>,
 }
 
 impl RunMetrics {
@@ -2354,6 +2371,9 @@ struct CorpusAccumulator {
     summary_outcomes: BTreeMap<String, u64>,
     rejection_categories: BTreeMap<String, u64>,
     friction: LoopFrictionAccumulator,
+    dirty_continued: u64,
+    dirty_stashed_restored: u64,
+    dirty_stashed_left: u64,
 }
 
 impl CorpusAccumulator {
@@ -2374,6 +2394,18 @@ impl CorpusAccumulator {
             mode.completed = mode.completed.saturating_add(1);
         }
         bump(&mut self.terminal_outcomes, terminal_label(metrics));
+        match metrics.dirty_handling {
+            Some(DirtyHandling::Continued) => {
+                self.dirty_continued = self.dirty_continued.saturating_add(1);
+            }
+            Some(DirtyHandling::StashedRestored) => {
+                self.dirty_stashed_restored = self.dirty_stashed_restored.saturating_add(1);
+            }
+            Some(DirtyHandling::StashedLeft) => {
+                self.dirty_stashed_left = self.dirty_stashed_left.saturating_add(1);
+            }
+            None => {}
+        }
         if let Some(cost) = metrics.estimated_cost_usd {
             self.priced_runs = self.priced_runs.saturating_add(1);
             self.estimated_cost_usd += cost;
@@ -2583,6 +2615,7 @@ impl CorpusAccumulator {
         self.render_transition_gate(&mut lines);
         self.render_review_and_summary(&mut lines);
         self.render_friction(&mut lines);
+        self.render_dirty_handling(&mut lines);
         let mut report = lines.join("\n");
         report.push('\n');
         report
@@ -2768,6 +2801,26 @@ impl CorpusAccumulator {
         for (category, candidates) in &self.rejection_categories {
             lines.push(format!("| {category} | {candidates} |"));
         }
+    }
+
+    /// Render dirty-handling counts only when at least one analyzed run
+    /// carries the field, so a corpus with no such run renders unchanged.
+    fn render_dirty_handling(&self, lines: &mut Vec<String>) {
+        if self.dirty_continued == 0
+            && self.dirty_stashed_restored == 0
+            && self.dirty_stashed_left == 0
+        {
+            return;
+        }
+        push_heading(lines, "## Dirty Handling");
+        lines.push("| Handling | Runs |".to_string());
+        lines.push("| --- | --- |".to_string());
+        lines.push(format!("| continued | {} |", self.dirty_continued));
+        lines.push(format!(
+            "| stashed-restored | {} |",
+            self.dirty_stashed_restored
+        ));
+        lines.push(format!("| stashed-left | {} |", self.dirty_stashed_left));
     }
 
     /// Render the queue loop and tool-friction totals.
@@ -3606,6 +3659,7 @@ mod tests {
             http_requests: 7,
             http_retries: 2,
             estimated_cost_usd: Some(0.5),
+            dirty_handling: None,
         };
 
         let value = serde_json::to_value(&metrics).unwrap();
@@ -9927,6 +9981,104 @@ mod tests {
             assert!(
                 has_line(&report, &format!("| {label} | 1 |")),
                 "expected summary rejection row for {label}: {report}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Contract: a pre-change version-2 metrics document without the additive
+    /// dirty-handling field still decodes, with no dirty handling.
+    #[test]
+    fn when_reading_metrics_given_version_two_without_dirty_handling_then_decodes_with_none() {
+        let document = r#"{
+            "schema_version": 2,
+            "mode": "mid",
+            "provider_models": {},
+            "terminal_outcome": "complete",
+            "elapsed_ms": 1234,
+            "plan_interview": {"turns": 0, "elapsed_ms": 0},
+            "http_requests": 0,
+            "http_retries": 0,
+            "queue_rounds": [],
+            "transition_gate": {"runs": 0, "failures": 0, "elapsed_ms": 0},
+            "review_rounds": [],
+            "provider_roles": []
+        }"#;
+        let metrics: RunMetrics = serde_json::from_str(document)
+            .expect("a pre-change version-2 document must still decode");
+        assert_eq!(metrics.schema_version, 2);
+        assert_eq!(metrics.dirty_handling, None);
+    }
+
+    /// Edge-case table: dirty-handling counts appear together only when at
+    /// least one analyzed run carries the field; a corpus with none adds no
+    /// dirty-handling heading or labels.
+    #[test]
+    fn when_rendering_scorecard_given_dirty_handling_counts_then_shows_them_only_when_present() {
+        let root = scratch_dir("scorecard-dirty-handling");
+
+        let with_counts = root.join("with-counts");
+        let mut continued = base_session("mid", TerminalOutcome::Complete, 100);
+        continued.dirty_handling = Some(DirtyHandling::Continued);
+        let mut restored = base_session("mid", TerminalOutcome::Complete, 100);
+        restored.dirty_handling = Some(DirtyHandling::StashedRestored);
+        let mut left = base_session("mid", TerminalOutcome::Complete, 100);
+        left.dirty_handling = Some(DirtyHandling::StashedLeft);
+        write_session_metrics(&with_counts, "a-continued", &continued);
+        write_session_metrics(&with_counts, "b-restored", &restored);
+        write_session_metrics(&with_counts, "c-left", &left);
+        let report = render_corpus_report(&with_counts).expect("the corpus renders");
+        let section = report_section(&report, "## Dirty Handling");
+        assert!(
+            has_line(section, "| continued | 1 |"),
+            "expected the continued count: {section}"
+        );
+        assert!(
+            has_line(section, "| stashed-restored | 1 |"),
+            "expected the stashed-restored count: {section}"
+        );
+        assert!(
+            has_line(section, "| stashed-left | 1 |"),
+            "expected the stashed-left count: {section}"
+        );
+
+        let one_label = root.join("one-label");
+        let mut only_restored = base_session("mid", TerminalOutcome::Complete, 100);
+        only_restored.dirty_handling = Some(DirtyHandling::StashedRestored);
+        write_session_metrics(&one_label, "a-restored", &only_restored);
+        let single = render_corpus_report(&one_label).expect("the corpus renders");
+        let single_section = report_section(&single, "## Dirty Handling");
+        for line in [
+            "| continued | 0 |",
+            "| stashed-restored | 1 |",
+            "| stashed-left | 0 |",
+        ] {
+            assert!(
+                has_line(single_section, line),
+                "expected {line:?} in the dirty-handling table: {single_section}"
+            );
+        }
+
+        let without = root.join("without-counts");
+        write_session_metrics(
+            &without,
+            "a-plain",
+            &base_session("mid", TerminalOutcome::Complete, 100),
+        );
+        let plain = render_corpus_report(&without).expect("the corpus renders");
+        assert_eq!(
+            plain.lines().next(),
+            Some("1 runs analyzed, 0 metrics files skipped")
+        );
+        assert!(
+            !plain.contains("## Dirty Handling"),
+            "a corpus with no dirty-handling run adds no section: {plain}"
+        );
+        for label in ["continued", "stashed-restored", "stashed-left"] {
+            assert!(
+                !plain.contains(label),
+                "a corpus with no dirty-handling run adds no {label} label: {plain}"
             );
         }
 

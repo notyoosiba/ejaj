@@ -124,7 +124,14 @@ pub(crate) fn summarize_in(
     invocation: InvocationContext<'_>,
 ) -> Outcome {
     summarize_with_metrics_in(
-        config, scope, outcome, report, review, ticket_ids, invocation,
+        config,
+        scope,
+        outcome,
+        report,
+        review,
+        ticket_ids,
+        &[],
+        invocation,
     )
     .outcome
 }
@@ -145,6 +152,7 @@ pub(crate) fn summarize_with_metrics_in(
     report: &str,
     review: &str,
     ticket_ids: &[String],
+    preexisting_paths: &[String],
     invocation: InvocationContext<'_>,
 ) -> SummaryAttempt {
     let mut metrics = crate::metrics::SummaryMetrics::default();
@@ -154,7 +162,7 @@ pub(crate) fn summarize_with_metrics_in(
             Message::user(format!(
                 "{}{}",
                 prompts::SUMMARY_KICKOFF_PROMPT,
-                kickoff(outcome, report, review)
+                kickoff(outcome, report, review, preexisting_paths)
             )),
         ];
         summary_pass_with_metrics(&mut messages, config, ticket_ids, invocation, &mut metrics)
@@ -303,11 +311,18 @@ fn absent_answer_reason() -> String {
 /// The payload the pass is handed after the kickoff: the queue's own outcome,
 /// then the report it wrote. Each half falls back to a named placeholder, so an
 /// empty half is visible to the agent instead of silently vanishing.
-fn kickoff(outcome: &str, report: &str, review: &str) -> String {
+fn kickoff(outcome: &str, report: &str, review: &str, preexisting_paths: &[String]) -> String {
     let outcome = non_empty_or(outcome, "(the queue reported no outcome)");
     let report = non_empty_or(report, "(the queue wrote no report)");
     let review = non_empty_or(review, "(no review report was written)");
-    format!("## Outcome\n\n{outcome}\n\n## Report\n\n{report}\n\n## Review\n\n{review}\n")
+    let mut message =
+        format!("## Outcome\n\n{outcome}\n\n## Report\n\n{report}\n\n## Review\n\n{review}\n");
+    let disclosure = prompts::preexisting_changes_section(preexisting_paths);
+    if !disclosure.is_empty() {
+        message.push('\n');
+        message.push_str(&disclosure);
+    }
+    message
 }
 
 /// `text` when it carries something, `fallback` when it is only whitespace.
@@ -1014,10 +1029,10 @@ mod tests {
     #[test]
     fn the_kickoff_payload_carries_the_outcome_and_the_report() {
         assert_eq!(
-            kickoff("resolved", "# Report\n", "# Review report\n"),
+            kickoff("resolved", "# Report\n", "# Review report\n", &[]),
             "## Outcome\n\nresolved\n\n## Report\n\n# Report\n\n## Review\n\n# Review report\n"
         );
-        let placeholders = kickoff("  ", "   ", " ");
+        let placeholders = kickoff("  ", "   ", " ", &[]);
         assert!(placeholders.contains("no outcome"), "{placeholders}");
         assert!(placeholders.contains("no report"), "{placeholders}");
         assert!(placeholders.contains("no review report"), "{placeholders}");
@@ -1124,6 +1139,7 @@ mod tests {
             "resolved: every ticket completed",
             "# Report\n",
             "# Review report\n",
+            &[],
             &[],
             InvocationContext::default(),
         )
@@ -1327,6 +1343,7 @@ mod tests {
             "resolved: every ticket completed",
             "# Report\n",
             "# Review report\n",
+            &[],
             &[],
             InvocationContext::default(),
         );

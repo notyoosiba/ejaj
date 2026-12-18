@@ -21,7 +21,7 @@ mod metrics_lifecycle_tests;
 use ejaj::Config;
 use ejaj::api::{CallError, Outgoing, RawResponse, Transport};
 use ejaj::loops::plan::{Outcome as PlanOutcome, Session};
-use ejaj::pipeline::{Pipeline, Step};
+use ejaj::pipeline::{DirtyPolicy, Pipeline, Step};
 use ejaj::plan_document::{Plan, PlanDecision};
 use ejaj::specification::Specification;
 use ejaj::tickets::TicketSet;
@@ -276,6 +276,11 @@ fn run_the_pipeline(config: &Config) {
         // bodies, their gates and the code agent's steps all come from the
         // recorded model, so either terminal step is acceptable.
         Step::Retry => false,
+        // The disposable repository is clean, so the askable dirty-tree step
+        // must never be reached.
+        Step::NeedsDirtyChoice { .. } => {
+            panic!("the disposable repository must not need a dirty-tree choice")
+        }
         Step::WriteFailed { artifact, error } => common::failed(
             "the pipeline run",
             &format!("could not write the {artifact} artifact: {error}"),
@@ -4161,6 +4166,41 @@ fn summary_text_blocks(body: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// The exact instruction paragraph a pre-existing-changes disclosure must end
+/// with, independent of the production prompt constants.
+const PREEXISTING_INSTRUCTION: &str = "These changes were present in the working tree before the run started and are included in the run's commit alongside the run's own work. Mention them in the summary as pre-existing changes the commit carries; describe the run's own work as usual.";
+const PREEXISTING_HEADING: &str = "## Pre-existing changes";
+const SUMMARY_KICKOFF_MARKER: &str = "The ticket queue has finished.";
+
+/// The kickoff user message carried by one recorded summary request.
+fn summary_kickoff(body: &serde_json::Value) -> String {
+    summary_text_blocks(body)
+        .into_iter()
+        .find(|text| text.contains(SUMMARY_KICKOFF_MARKER))
+        .unwrap_or_else(|| panic!("the summary request must carry its kickoff message: {body}"))
+}
+
+/// The pre-existing-changes section of one summary kickoff, if it has one.
+fn preexisting_section(kickoff: &str) -> Option<&str> {
+    kickoff
+        .find(PREEXISTING_HEADING)
+        .map(|start| &kickoff[start..])
+}
+
+/// The path and overflow lines of one disclosure section, after proving the
+/// exact instruction paragraph follows them.
+fn preexisting_path_lines(section: &str) -> Vec<String> {
+    let paragraph = section.find(PREEXISTING_INSTRUCTION).unwrap_or_else(|| {
+        panic!("the disclosure must carry the exact instruction paragraph: {section}")
+    });
+    section[..paragraph]
+        .lines()
+        .skip(1)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// The correction messages one native Anthropic request carries, in wire
 /// order: each is the user turn the pass appends at a correction boundary.
 fn summary_corrections(body: &serde_json::Value) -> Vec<String> {
@@ -5528,11 +5568,152 @@ fn scripted_invocation(
     repository: &common::TempRepo,
     dir: &Path,
 ) -> (Step, Arc<common::ScriptedTransport>) {
+    let (step, _pipeline, transport) = scripted_invocation_with_pipeline(repository, dir);
+    (step, transport)
+}
+
+/// The same scripted invocation, also handing the pipeline back so a dirty-tree
+/// test can apply the recoverable choice on the very instance that asked it.
+fn scripted_invocation_with_pipeline(
+    repository: &common::TempRepo,
+    dir: &Path,
+) -> (Step, Pipeline, Arc<common::ScriptedTransport>) {
     let (config, transport) =
         common::scripted_pipeline_with(common::GateScript::Passing, common::SummaryScript::Summary);
     let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
     let step = pipeline.ask(&common::harmless_plan_request(), dir);
-    (step, transport)
+    (step, pipeline, transport)
+}
+
+/// The three public fields of the recoverable dirty-choice step, or a failure
+/// naming the step that was returned instead.
+fn dirty_choice(step: Step) -> (String, String, bool) {
+    match step {
+        Step::NeedsDirtyChoice {
+            summary,
+            changes,
+            stash_available,
+        } => (summary, changes, stash_available),
+        other => panic!("expected the askable dirty-choice step, got {other:?}"),
+    }
+}
+
+/// Core entry-point behavior: an explicit dirty-tree policy applies at the
+/// first dirty encounter without asking -- abort fails preflight directly,
+/// stash saves the tree and proceeds on the clean tree, and continue admits
+/// every dirty encounter without prompting.
+#[test]
+fn when_starting_given_explicit_policies_then_applies_without_asking() {
+    for policy in [
+        DirtyPolicy::Abort,
+        DirtyPolicy::Stash,
+        DirtyPolicy::Continue,
+    ] {
+        let repository = default_branch_repository();
+        repository.write("tracked.txt", "preexisting work\n");
+        repository.write("left-behind.txt", "untracked work\n");
+        let artifacts = repository.path().to_path_buf();
+        let input = common::harmless_plan_request();
+        let transport = Arc::new(
+            common::ScriptedTransport::new()
+                .with_gate(common::GateScript::Passing)
+                .with_summary(common::SummaryScript::Summary)
+                .with_repeating_handoffs(),
+        );
+        let config = common::scripted_pipeline_with_transport(transport.clone());
+        let mut pipeline =
+            Pipeline::new(&config, common::scope(), repository.path()).with_dirty_policy(policy);
+
+        match policy {
+            DirtyPolicy::Abort => {
+                let step = pipeline.ask(&input, &artifacts);
+                let reason = preflight_reason(&step);
+                assert!(
+                    reason.contains("tracked.txt") && reason.contains("left-behind.txt"),
+                    "explicit abort must carry the full dirty preflight reason: {reason}"
+                );
+                assert!(
+                    reason.contains("clean working tree is required before the agents start"),
+                    "explicit abort must state the clean tree requirement: {reason}"
+                );
+                assert!(
+                    transport.requests.lock().unwrap().is_empty(),
+                    "explicit abort must not reach any agent"
+                );
+                assert!(
+                    !artifacts.join("plan.md").exists(),
+                    "explicit abort must write no artifact"
+                );
+                assert_eq!(
+                    repository.stash_count(),
+                    0,
+                    "explicit abort must not create a stash"
+                );
+                assert_eq!(
+                    repository.status(),
+                    " M tracked.txt\n?? left-behind.txt\n",
+                    "explicit abort must leave the dirty tree untouched"
+                );
+            }
+            DirtyPolicy::Stash => {
+                let step = pipeline.ask(&input, &artifacts);
+                assert!(
+                    matches!(step, Step::Complete),
+                    "explicit stash must proceed on the now-clean tree: {step:?}"
+                );
+                assert_eq!(
+                    repository.stash_count(),
+                    0,
+                    "explicit stash is popped back after the recorded run"
+                );
+                assert_eq!(
+                    fs::read_to_string(repository.path().join("tracked.txt")).unwrap(),
+                    "preexisting work\n",
+                    "the preflight tracked change is restored by the pop"
+                );
+                assert!(
+                    repository.path().join("left-behind.txt").is_file(),
+                    "the preflight untracked change is restored by the pop"
+                );
+                assert!(
+                    !transport.requests.lock().unwrap().is_empty(),
+                    "explicit stash must proceed to the scripted agents"
+                );
+                assert!(
+                    artifacts.join("plan.md").is_file(),
+                    "explicit stash must proceed to write the run's artifacts"
+                );
+            }
+            DirtyPolicy::Continue => {
+                let first = pipeline.ask(&input, &artifacts);
+                assert!(
+                    matches!(first, Step::Complete),
+                    "explicit continue must proceed over the first dirty encounter: {first:?}"
+                );
+                assert_eq!(
+                    transport.requests.lock().unwrap().len(),
+                    8,
+                    "explicit continue's first run must reach every scripted agent"
+                );
+                assert_eq!(
+                    repository.stash_count(),
+                    0,
+                    "explicit continue must not stash the pre-existing changes"
+                );
+                repository.write("tracked.txt", "second dirty encounter\n");
+                let second = pipeline.ask(&input, &artifacts);
+                assert!(
+                    matches!(second, Step::Complete),
+                    "explicit continue must proceed over the next dirty encounter: {second:?}"
+                );
+                assert_eq!(
+                    transport.requests.lock().unwrap().len(),
+                    16,
+                    "explicit continue's second run must reach every scripted agent"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -5592,9 +5773,51 @@ fn when_starting_a_pipeline_given_untracked_changes_then_fails_before_agents() {
     let repository = temp_repository(&dir);
     repository.write("left-behind.txt", "a file no commit knows about\n");
 
-    let (step, transport) = scripted_invocation(&repository, repository.path());
+    let (step, mut pipeline, transport) =
+        scripted_invocation_with_pipeline(&repository, repository.path());
 
-    let reason = preflight_reason(&step);
+    let (summary, changes, stash_available) = dirty_choice(step);
+    assert!(
+        summary.contains("left-behind.txt"),
+        "the askable summary must name the untracked change: {summary}"
+    );
+    assert_eq!(
+        changes, "?? left-behind.txt\n",
+        "the step carries the full untruncated porcelain output"
+    );
+    assert!(
+        !stash_available,
+        "an unborn HEAD has no initial commit to stash"
+    );
+
+    // No LLM request of any phase, and no artifact: the gate is the first
+    // operation of the invocation and asking creates nothing.
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "the dirty choice runs before any agent request"
+    );
+    assert!(
+        transport.urls_called.lock().unwrap().is_empty(),
+        "the dirty choice reaches no endpoint at all"
+    );
+    assert!(
+        !repository.path().join("plan.md").exists(),
+        "an askable dirty tree writes no artifact"
+    );
+
+    let failed = match pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+        Err(step) => step,
+        Ok(()) => panic!("abort must return the fatal preflight failure"),
+    };
+    let reason = preflight_reason(&failed);
+    assert_eq!(
+        reason,
+        format!(
+            "the project root {} has uncommitted changes; a clean working tree is required before the agents start. Commit, stash or discard them -- or ignore files that are not part of the project -- and start again. `git status --porcelain --untracked-files=all` reports:\n?? left-behind.txt",
+            repository.path().display()
+        ),
+        "abort must reproduce the exact strict preflight failure reason"
+    );
     assert!(
         reason.contains("clean working tree is required before the agents start"),
         "the failure must identify the clean tree it needs: {reason}"
@@ -5604,19 +5827,18 @@ fn when_starting_a_pipeline_given_untracked_changes_then_fails_before_agents() {
         "the failure must name the untracked change: {reason}"
     );
 
-    // No LLM request of any phase, and no artifact: the gate is the first
-    // operation of the invocation.
+    // Aborting sends no request and writes no artifact either.
     assert!(
         transport.requests.lock().unwrap().is_empty(),
-        "preflight must run before any agent request"
+        "aborting must not reach any agent request"
     );
     assert!(
         transport.urls_called.lock().unwrap().is_empty(),
-        "preflight must reach no endpoint at all"
+        "aborting must reach no endpoint at all"
     );
     assert!(
         !repository.path().join("plan.md").exists(),
-        "a gated run writes no artifact"
+        "an aborted run writes no artifact"
     );
     assert_eq!(
         repository.status(),
@@ -5633,6 +5855,1058 @@ struct PorcelainCase {
     label: &'static str,
     plant: fn(&common::TempRepo),
     visible: Option<&'static str>,
+}
+
+#[test]
+fn when_starting_a_pipeline_given_many_visible_changes_then_caps_grouped_summary() {
+    let dir = scratch_dir();
+    let repository = temp_repository(&dir);
+    repository.write(".gitignore", "ignored.txt\n.ejaj/\n");
+    for index in 0..67 {
+        repository.write(&format!("unstaged/unstaged-{index:03}.txt"), "baseline\n");
+    }
+    repository.commit_all("baseline");
+
+    for index in 0..67 {
+        repository.write(&format!("staged/staged-{index:03}.txt"), "staged\n");
+        let staged_path = format!("staged/staged-{index:03}.txt");
+        repository.git(&["add", &staged_path]);
+        repository.write(&format!("unstaged/unstaged-{index:03}.txt"), "changed\n");
+        repository.write(
+            &format!("untracked/untracked-{index:03}.txt"),
+            "untracked\n",
+        );
+    }
+    let status = repository.status();
+    assert_eq!(
+        status.lines().count(),
+        201,
+        "the fixture has exactly 201 visible changes: {status}"
+    );
+
+    let artifacts = repository.path().join(".ejaj/many-changes-run");
+    let (step, mut pipeline, transport) =
+        scripted_invocation_with_pipeline(&repository, &artifacts);
+
+    let (summary, changes, stash_available) = dirty_choice(step);
+    assert!(stash_available, "a baselined repository can stash");
+
+    // The full porcelain output is preserved: all 201 entries stay in the step.
+    assert_eq!(
+        changes.lines().count(),
+        201,
+        "the full porcelain output must be untruncated"
+    );
+    assert!(changes.contains("A  staged/staged-066.txt"));
+    assert!(changes.contains(" M unstaged/unstaged-066.txt"));
+    assert!(changes.contains("?? untracked/untracked-066.txt"));
+
+    // The summary shows each non-empty group with its full count (67+67+67 =
+    // 201 visible entries) but only 200 entry lines, then a single +1 more.
+    let summary_lines: Vec<&str> = summary.lines().collect();
+    let staged_lines = summary_lines
+        .iter()
+        .filter(|line| line.starts_with("A  "))
+        .count();
+    let unstaged_lines = summary_lines
+        .iter()
+        .filter(|line| line.starts_with(" M "))
+        .count();
+    let untracked_lines = summary_lines
+        .iter()
+        .filter(|line| line.starts_with("?? "))
+        .count();
+    assert_eq!(staged_lines, 67, "all staged entries fit: {summary}");
+    assert_eq!(unstaged_lines, 67, "all unstaged entries fit: {summary}");
+    assert_eq!(
+        untracked_lines, 66,
+        "the untracked group stops at the 200-entry cap: {summary}"
+    );
+    assert_eq!(
+        staged_lines + unstaged_lines + untracked_lines,
+        200,
+        "the summary renders exactly 200 entry lines"
+    );
+    assert!(summary.contains("staged (67):"), "{summary}");
+    assert!(summary.contains("unstaged (67):"), "{summary}");
+    assert!(summary.contains("untracked (67):"), "{summary}");
+    assert_eq!(
+        summary_lines.last().copied(),
+        Some("+1 more"),
+        "the omitted entry is reported with one +N more line: {summary}"
+    );
+    assert!(
+        !summary.contains("untracked/untracked-066.txt"),
+        "the 201st entry is omitted from the capped summary: {summary}"
+    );
+
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "asking for the dirty choice reaches no agent"
+    );
+    assert!(
+        !artifacts.exists(),
+        "asking for the dirty choice creates no run directory"
+    );
+
+    let failed = match pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+        Err(step) => step,
+        Ok(()) => panic!("abort must return the fatal preflight failure"),
+    };
+    preflight_reason(&failed);
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "aborting the dirty choice reaches no agent"
+    );
+    assert!(
+        !artifacts.exists(),
+        "an aborted run creates no run directory"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn when_starting_a_pipeline_given_unborn_head_dirty_tree_then_marks_stash_unavailable() {
+    let dir = scratch_dir();
+    let repository = temp_repository(&dir);
+    repository.write("first-file.txt", "waiting for the first commit\n");
+    let artifacts = repository.path().join(".ejaj/unborn-run");
+
+    let (step, mut pipeline, transport) =
+        scripted_invocation_with_pipeline(&repository, &artifacts);
+
+    let (summary, changes, stash_available) = dirty_choice(step);
+    assert!(
+        summary.contains("first-file.txt"),
+        "the askable summary must name the dirty file: {summary}"
+    );
+    assert_eq!(
+        changes, "?? first-file.txt\n",
+        "the step carries the untruncated porcelain output"
+    );
+    assert!(
+        !stash_available,
+        "an unborn HEAD has no initial commit, so stashing is unavailable"
+    );
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "an askable unborn dirty tree reaches no agent"
+    );
+    assert!(
+        !artifacts.exists(),
+        "an askable unborn dirty tree creates no run directory"
+    );
+
+    let failed = match pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+        Err(step) => step,
+        Ok(()) => panic!("abort must return the fatal preflight failure"),
+    };
+    let reason = preflight_reason(&failed);
+    assert!(reason.contains("first-file.txt"), "{reason}");
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "aborting reaches no agent"
+    );
+    assert!(
+        !artifacts.exists(),
+        "an aborted unborn dirty tree creates no run directory"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Core entry-point behavior: applying the stash choice on a dirty tree saves
+/// the visible work under the preflight stash, leaves the tree clean, and
+/// lets the very next ask of the same input start the run without a second
+/// dirty-choice prompt; the recorded run pops the entry back at its exit.
+#[test]
+fn when_stashing_given_dirty_tree_then_reasks_on_clean_tree_and_pops_entry_back() {
+    let repository = default_branch_repository();
+    repository.write("tracked.txt", "uncommitted work\n");
+    repository.write("left-behind.txt", "untracked work\n");
+    let artifacts = repository.path().to_path_buf();
+    let (config, transport) =
+        common::scripted_pipeline_with(common::GateScript::Passing, common::SummaryScript::Summary);
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let input = common::harmless_plan_request();
+    let step = pipeline.ask(&input, &artifacts);
+    let (_, changes, stash_available) = dirty_choice(step);
+    assert!(stash_available, "a baselined repository can stash");
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "the dirty tree gates the run before any agent request"
+    );
+
+    pipeline
+        .apply_dirty_choice(DirtyPolicy::Stash, &changes)
+        .expect("stashing a dirty tree succeeds");
+    assert_eq!(
+        repository.status(),
+        "",
+        "stashing leaves the visible tree clean"
+    );
+    assert_eq!(
+        repository.stash_count(),
+        1,
+        "the stash list gains exactly one entry"
+    );
+    let subject = repository.git(&["stash", "list", "--format=%s"]);
+    assert!(
+        subject.contains("ejaj preflight stash"),
+        "the entry is named for the preflight stash: {subject}"
+    );
+    assert!(
+        !subject.contains("ejaj run changes"),
+        "the preflight stash is not the default-branch run stash: {subject}"
+    );
+    let retained_identity = repository.git(&["stash", "list", "--format=%H"]);
+    let retained_identity = retained_identity.trim().to_string();
+    assert_eq!(
+        retained_identity.len(),
+        40,
+        "the retained entry identity is a full object id: {retained_identity:?}"
+    );
+
+    let second = pipeline.ask(&input, &artifacts);
+    assert!(
+        matches!(second, Step::Complete),
+        "re-asking the same input runs to completion after the stash: {second:?}"
+    );
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        8,
+        "the re-asked run reaches every scripted agent"
+    );
+    drop(requests);
+    assert_eq!(
+        repository.stash_count(),
+        0,
+        "the preflight stash entry is popped back after the run"
+    );
+    assert_eq!(
+        fs::read_to_string(repository.path().join("tracked.txt")).unwrap(),
+        "uncommitted work\n",
+        "the preflight tracked change is restored by the pop"
+    );
+    assert!(
+        repository.path().join("left-behind.txt").is_file(),
+        "the preflight untracked change is restored by the pop"
+    );
+    let _ = retained_identity;
+}
+
+/// Unauthorized/forbidden boundary: stashing on an unborn HEAD is refused up
+/// front at the stash stage, naming the initial commit it needs, and leaves
+/// the tree untouched.
+#[test]
+fn when_stashing_given_unborn_head_then_fails_at_stash_stage() {
+    let repository = common::TempRepo::new();
+    repository.write("first-file.txt", "waiting for the first commit\n");
+    let artifacts = repository.path().join(".ejaj/unborn-stash");
+    let (step, mut pipeline, transport) =
+        scripted_invocation_with_pipeline(&repository, &artifacts);
+    let (_, changes, stash_available) = dirty_choice(step);
+    assert!(
+        !stash_available,
+        "an unborn HEAD cannot stash and the prompt must not offer it"
+    );
+
+    let failed = match pipeline.apply_dirty_choice(DirtyPolicy::Stash, &changes) {
+        Err(step) => step,
+        Ok(()) => panic!("stashing on an unborn HEAD must be refused"),
+    };
+    let (stage, reason) = git_failure(&failed);
+    assert_eq!(
+        stage, "stash",
+        "the unborn-head refusal belongs to the stash stage: {reason}"
+    );
+    assert!(
+        reason.contains("stashing needs an initial commit"),
+        "the failure names the initial commit stashing needs: {reason}"
+    );
+    assert_eq!(
+        repository.status(),
+        "?? first-file.txt\n",
+        "the dirty tree is left untouched"
+    );
+    assert_eq!(
+        repository.stash_count(),
+        0,
+        "no stash entry is created on an unborn HEAD"
+    );
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "the refusal reaches no agent request"
+    );
+    assert!(
+        !artifacts.exists(),
+        "the refusal creates no run directory or artifact"
+    );
+}
+
+/// Edge case / .ejaj exclusion: stashing a tree with ordinary and artifact
+/// changes saves only the ordinary work, leaves every artifact change on disk,
+/// keeps artifacts out of the entry, and lets the clean-tree re-ask start.
+#[test]
+fn when_stashing_given_dirty_tree_with_ejaj_changes_then_never_stashes_artifacts() {
+    let repository = repository_without_ejaj_ignore();
+    repository.write("tracked.txt", "ordinary preflight change\n");
+    repository.write("ordinary-new.txt", "untracked ordinary change\n");
+    repository.write(".ejaj/tracked-artifact.md", "modified tracked artifact\n");
+    repository.write(".ejaj/untracked-artifact.md", "untracked artifact\n");
+    let artifacts = repository.path().join(".ejaj/stash-with-ejaj");
+    let run_command = {
+        let target = repository.path().join("modified.txt");
+        format!("printf 'changed by the run\\n' > '{}'", target.display())
+    };
+    let (config, transport) = common::scripted_pipeline_with_command(
+        common::GateScript::Passing,
+        common::SummaryScript::Summary,
+        run_command,
+    );
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let input = common::harmless_plan_request();
+    let step = pipeline.ask(&input, &artifacts);
+    let (_, changes, stash_available) = dirty_choice(step);
+    assert!(stash_available, "a baselined repository can stash");
+    assert!(
+        !changes.contains(".ejaj"),
+        "the status read excludes artifact changes: {changes}"
+    );
+
+    pipeline
+        .apply_dirty_choice(DirtyPolicy::Stash, &changes)
+        .expect("stashing a dirty tree with artifacts succeeds");
+    assert_eq!(
+        fs::read_to_string(repository.path().join("tracked.txt")).unwrap(),
+        "baseline\n",
+        "the ordinary tracked change is stashed"
+    );
+    assert!(
+        !repository.path().join("ordinary-new.txt").exists(),
+        "the ordinary untracked change is stashed"
+    );
+    assert_eq!(
+        fs::read_to_string(repository.path().join(".ejaj/tracked-artifact.md")).unwrap(),
+        "modified tracked artifact\n",
+        "the tracked artifact change stays on disk"
+    );
+    assert!(
+        repository
+            .path()
+            .join(".ejaj/untracked-artifact.md")
+            .is_file(),
+        "the untracked artifact stays on disk"
+    );
+    assert_eq!(
+        repository.stash_count(),
+        1,
+        "the stash list gains exactly one entry"
+    );
+    let subject = repository.git(&["stash", "list", "--format=%s"]);
+    assert!(
+        subject.contains("ejaj preflight stash"),
+        "the entry is named for the preflight stash: {subject}"
+    );
+    let stashed_paths = repository.git(&[
+        "stash",
+        "show",
+        "--include-untracked",
+        "--name-only",
+        "stash@{0}",
+    ]);
+    let stashed_paths: Vec<String> = stashed_paths.lines().map(str::to_string).collect();
+    assert!(
+        stashed_paths.iter().any(|path| path == "tracked.txt"),
+        "the ordinary tracked change is in the entry: {stashed_paths:?}"
+    );
+    assert!(
+        stashed_paths.iter().any(|path| path == "ordinary-new.txt"),
+        "the ordinary untracked change is in the entry: {stashed_paths:?}"
+    );
+    assert_no_artifact_paths(&stashed_paths, "the preflight stash");
+    assert!(
+        repository.status().contains(".ejaj/tracked-artifact.md"),
+        "the artifact change remains visible to ordinary Git status"
+    );
+
+    let second = pipeline.ask(&input, &artifacts);
+    assert!(
+        matches!(second, Step::Complete),
+        "the artifact changes do not block the clean-tree re-ask: {second:?}"
+    );
+    assert!(
+        !transport.requests.lock().unwrap().is_empty(),
+        "the re-asked run reaches the scripted agents"
+    );
+    assert_eq!(
+        repository.stash_count(),
+        0,
+        "the preflight stash is popped back after the run"
+    );
+    assert_eq!(
+        fs::read_to_string(repository.path().join("tracked.txt")).unwrap(),
+        "ordinary preflight change\n",
+        "the preflight tracked change is restored by the pop"
+    );
+    assert!(
+        repository.path().join("ordinary-new.txt").is_file(),
+        "the preflight untracked change is restored by the pop"
+    );
+    assert_eq!(
+        fs::read_to_string(repository.path().join(".ejaj/tracked-artifact.md")).unwrap(),
+        "modified tracked artifact\n",
+        "the run leaves the tracked artifact change on disk"
+    );
+    assert!(
+        repository
+            .path()
+            .join(".ejaj/untracked-artifact.md")
+            .is_file(),
+        "the run leaves the untracked artifact on disk"
+    );
+}
+
+/// Contract and invariant: a refused preflight stash is a fatal stash-stage
+/// failure phrased for the preflight before the run starts, never with the
+/// default-branch finalizer's wording or run-stash message.
+#[test]
+fn when_stashing_given_refused_stash_transaction_then_fails_at_stash_stage_before_run_starts() {
+    let repository = default_branch_repository();
+    repository.write("tracked.txt", "uncommitted work\n");
+    let hook = "#!/bin/sh\n\
+                state=\"$1\"\n\
+                while read -r old new ref; do\n\
+                  case \"$ref\" in\n\
+                    refs/stash*)\n\
+                      if [ \"$state\" = prepared ]; then\n\
+                        echo 'the stash ref transaction is refused' >&2\n\
+                        exit 1\n\
+                      fi\n\
+                      ;;\n\
+                  esac\n\
+                done\n\
+                exit 0\n";
+    repository.install_hook("reference-transaction", hook);
+    let artifacts = repository.path().join(".ejaj/refused-preflight-stash");
+    let (step, mut pipeline, _transport) =
+        scripted_invocation_with_pipeline(&repository, &artifacts);
+    let (_, changes, stash_available) = dirty_choice(step);
+    assert!(stash_available, "a baselined repository can stash");
+
+    let failed = match pipeline.apply_dirty_choice(DirtyPolicy::Stash, &changes) {
+        Err(step) => step,
+        Ok(()) => panic!("a refused stash transaction must fail"),
+    };
+    let (stage, reason) = git_failure(&failed);
+    assert_eq!(
+        stage, "stash",
+        "the refused preflight stash fails at the stash stage: {reason}"
+    );
+    let expected_prefix = format!(
+        "'git stash push --include-untracked --quiet --message ejaj preflight stash -- . :(exclude).ejaj' failed in {} (",
+        repository.path().display()
+    );
+    assert!(
+        reason.starts_with(&expected_prefix),
+        "the preflight stash names its own message and path exclusion: {reason}"
+    );
+    assert!(
+        reason.contains(") while trying to save the run's visible changes before the run starts: "),
+        "the preflight stash is phrased before the run starts: {reason}"
+    );
+    assert!(
+        !reason.contains("default branch"),
+        "the preflight stash never mentions default-branch switching: {reason}"
+    );
+    assert!(
+        !reason.contains("ejaj run changes"),
+        "the preflight stash never uses the finalize route's message: {reason}"
+    );
+    assert_eq!(
+        repository.status(),
+        " M tracked.txt\n",
+        "the refused stash leaves the dirty tree untouched"
+    );
+    assert_eq!(
+        repository.stash_count(),
+        0,
+        "the refused stash creates no entry"
+    );
+}
+
+/// Core entry-point behavior: choosing continue admits the current dirty tree
+/// for this run and following runs of the same episode, so re-asking the same
+/// input starts the run with agent requests and no second dirty choice.
+#[test]
+fn when_continuing_given_dirty_tree_then_reasks_and_starts_without_second_choice() {
+    let repository = default_branch_repository();
+    repository.write("tracked.txt", "preexisting work\n");
+    let artifacts = repository.path().join(".ejaj/continue-run");
+    let (config, transport) =
+        common::scripted_pipeline_with(common::GateScript::Passing, common::SummaryScript::Summary);
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let input = common::harmless_plan_request();
+
+    let step = pipeline.ask(&input, &artifacts);
+    let (summary, changes, stash_available) = dirty_choice(step);
+    assert!(
+        summary.contains("tracked.txt"),
+        "the dirty-choice summary names the pre-existing change: {summary}"
+    );
+    assert!(stash_available, "a baselined repository can offer stashing");
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "the first ask stops at the dirty choice before any agent request"
+    );
+
+    pipeline
+        .apply_dirty_choice(DirtyPolicy::Continue, &changes)
+        .expect("continuing over a dirty tree succeeds");
+    assert_eq!(
+        repository.status(),
+        " M tracked.txt\n",
+        "continuing leaves the admitted pre-existing change on disk"
+    );
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "applying continue records no agent request by itself"
+    );
+
+    let second = pipeline.ask(&input, &artifacts);
+    assert!(
+        matches!(second, Step::Complete),
+        "the re-ask starts over the admitted dirty tree with no second choice: {second:?}"
+    );
+    assert!(
+        !transport.requests.lock().unwrap().is_empty(),
+        "the re-asked run reaches the scripted agents"
+    );
+}
+
+/// Edge case table: NUL-delimited porcelain capture keeps non-ASCII and spaced
+/// paths verbatim, keeps only a rename's destination, and excludes .ejaj paths
+/// even when the repository ignores none of them.
+#[test]
+fn when_capturing_given_rename_space_and_non_ascii_paths_then_keeps_destination_verbatim() {
+    let repository = common::TempRepo::new();
+    repository.write("rename-source.txt", "renamed content\n");
+    repository.write(".ejaj/tracked-artifact.md", "tracked artifact baseline\n");
+    repository.commit_all("baseline");
+    repository.git(&["mv", "rename-source.txt", "renamed-destination.txt"]);
+    repository.write("space path.txt", "a path with a space\n");
+    repository.write("café-naïve.txt", "a non-ascii path\n");
+    repository.write(".ejaj/tracked-artifact.md", "modified tracked artifact\n");
+    repository.write(".ejaj/untracked-artifact.md", "untracked artifact\n");
+    let artifacts = repository.path().join(".ejaj/capture-run");
+    let (config, transport) =
+        common::scripted_pipeline_with(common::GateScript::Passing, common::SummaryScript::Summary);
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let input = common::harmless_plan_request();
+
+    let step = pipeline.ask(&input, &artifacts);
+    let (_, changes, _) = dirty_choice(step);
+    pipeline
+        .apply_dirty_choice(DirtyPolicy::Continue, &changes)
+        .expect("continuing captures the visible paths");
+    let second = pipeline.ask(&input, &artifacts);
+    assert!(
+        matches!(second, Step::Complete),
+        "the continued run completes over the captured tree: {second:?}"
+    );
+
+    let values = summary_request_values(&transport);
+    assert_eq!(
+        values.len(),
+        1,
+        "the continued run records exactly one summary request"
+    );
+    let kickoff = summary_kickoff(&values[0]);
+    let section = preexisting_section(&kickoff).expect("the continued run discloses its changes");
+    let lines = preexisting_path_lines(section);
+
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| *line == "renamed-destination.txt")
+            .count(),
+        1,
+        "the rename destination is disclosed exactly once: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "space path.txt"),
+        "the path with a space survives verbatim without quoting: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "café-naïve.txt"),
+        "the non-ASCII path survives verbatim without escaping: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("rename-source.txt")),
+        "the rename source path is consumed and discarded: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains(".ejaj")),
+        "no .ejaj path is disclosed even when it is unignored: {lines:?}"
+    );
+}
+
+/// Maximum limit boundary: 201 captured paths disclose exactly 200 path lines
+/// plus one '+1 more' line, while exactly 200 render fully with no overflow.
+#[test]
+fn when_continuing_given_more_than_two_hundred_paths_then_discloses_two_hundred_with_more_line() {
+    for count in [200usize, 201usize] {
+        let repository = common::TempRepo::new();
+        repository.write(".gitignore", ".ejaj/\n");
+        repository.commit_baseline();
+        for index in 0..count {
+            repository.write(
+                &format!("changes/item-{index:03}.txt"),
+                &format!("change {index}\n"),
+            );
+        }
+        repository.write(".ejaj/hidden-artifact.txt", "artifact\n");
+        let artifacts = repository.path().join(".ejaj/disclosure-run");
+        let (config, transport) = common::scripted_pipeline_with(
+            common::GateScript::Passing,
+            common::SummaryScript::Summary,
+        );
+        let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+        let input = common::harmless_plan_request();
+        let step = pipeline.ask(&input, &artifacts);
+        let (_, changes, _) = dirty_choice(step);
+        pipeline
+            .apply_dirty_choice(DirtyPolicy::Continue, &changes)
+            .expect("continuing captures every path");
+        let second = pipeline.ask(&input, &artifacts);
+        assert!(
+            matches!(second, Step::Complete),
+            "count {count}: the continued run completes: {second:?}"
+        );
+
+        let values = summary_request_values(&transport);
+        assert_eq!(values.len(), 1, "count {count}: one summary request");
+        let kickoff = summary_kickoff(&values[0]);
+        let section = preexisting_section(&kickoff).expect("count {count}: disclosure present");
+        let lines = preexisting_path_lines(section);
+        let paths: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.starts_with("changes/"))
+            .collect();
+
+        assert_eq!(
+            paths.len(),
+            200,
+            "count {count}: exactly 200 path lines are disclosed: {lines:?}"
+        );
+        assert_eq!(
+            paths.first().copied(),
+            Some("changes/item-000.txt"),
+            "count {count}: the sorted path list starts at its first item"
+        );
+        assert_eq!(
+            paths.last().copied(),
+            Some("changes/item-199.txt"),
+            "count {count}: the sorted path list ends at its 200th item"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains(".ejaj")),
+            "count {count}: no .ejaj path is disclosed: {lines:?}"
+        );
+        if count == 200 {
+            assert_eq!(
+                lines.len(),
+                200,
+                "exactly 200 paths render fully with no overflow line: {lines:?}"
+            );
+        } else {
+            assert_eq!(
+                lines.len(),
+                201,
+                "201 paths add exactly one overflow line: {lines:?}"
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.as_str() == "+1 more")
+                    .count(),
+                1,
+                "the overflow line is the literal '+1 more': {lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.ends_with("item-200.txt")),
+                "the 201st path is beyond the cap: {lines:?}"
+            );
+        }
+    }
+}
+
+/// Contract and invariant: only a continued run's summary kickoff carries the
+/// pre-existing changes disclosure and exact instruction paragraph, while the
+/// pinned system prompt stays unchanged and clean, stashed and aborted runs add
+/// nothing.
+#[test]
+fn when_summarizing_given_continued_run_then_kickoff_discloses_preexisting_changes() {
+    let input = common::harmless_plan_request();
+    let expected_system = format!(
+        "{}{}",
+        ejaj::prompts::SUMMARY_SYSTEM_PROMPT,
+        common::scope()
+    );
+
+    let continued_repository = default_branch_repository();
+    continued_repository.write("tracked.txt", "preexisting work\n");
+    let continued_artifacts = continued_repository.path().join(".ejaj/summary-continued");
+    let (continued_config, continued_transport) =
+        common::scripted_pipeline_with(common::GateScript::Passing, common::SummaryScript::Summary);
+    let mut continued_pipeline = Pipeline::new(
+        &continued_config,
+        common::scope(),
+        continued_repository.path(),
+    );
+    let step = continued_pipeline.ask(&input, &continued_artifacts);
+    let (_, changes, _) = dirty_choice(step);
+    continued_pipeline
+        .apply_dirty_choice(DirtyPolicy::Continue, &changes)
+        .expect("continuing captures the pre-existing path");
+    let step = continued_pipeline.ask(&input, &continued_artifacts);
+    assert!(
+        matches!(step, Step::Complete),
+        "the continued run completes: {step:?}"
+    );
+    let values = summary_request_values(&continued_transport);
+    assert_eq!(
+        values.len(),
+        1,
+        "the continued run records one summary request"
+    );
+    let body = &values[0];
+    assert_eq!(
+        body["system"],
+        serde_json::json!(expected_system),
+        "the pinned summary system prompt bytes stay unchanged"
+    );
+    let kickoff = summary_kickoff(body);
+    let section = preexisting_section(&kickoff)
+        .expect("the continued run's kickoff carries the pre-existing section");
+    assert!(
+        section.contains(PREEXISTING_INSTRUCTION),
+        "the section ends with the exact instruction paragraph: {section}"
+    );
+    assert_eq!(
+        preexisting_path_lines(section),
+        vec!["tracked.txt".to_string()],
+        "the disclosure names the captured path one per line"
+    );
+
+    let clean_repository = default_branch_repository();
+    let (clean_config, clean_transport) =
+        common::scripted_pipeline_with(common::GateScript::Passing, common::SummaryScript::Summary);
+    let mut clean_pipeline = Pipeline::new(&clean_config, common::scope(), clean_repository.path());
+    let step = clean_pipeline.ask(&input, clean_repository.path());
+    assert!(
+        matches!(step, Step::Complete),
+        "the clean run completes: {step:?}"
+    );
+    let clean_values = summary_request_values(&clean_transport);
+    assert_eq!(
+        clean_values.len(),
+        1,
+        "the clean run records one summary request"
+    );
+    assert_eq!(
+        clean_values[0]["system"],
+        serde_json::json!(expected_system),
+        "the clean run's pinned system prompt is unchanged"
+    );
+    let clean_kickoff = summary_kickoff(&clean_values[0]);
+    assert!(
+        !clean_kickoff.contains(PREEXISTING_HEADING),
+        "a clean run's kickoff carries no pre-existing section: {clean_kickoff}"
+    );
+    assert!(
+        !clean_kickoff.contains(PREEXISTING_INSTRUCTION),
+        "a clean run's kickoff carries no pre-existing instruction paragraph"
+    );
+
+    let stashed_repository = default_branch_repository();
+    stashed_repository.write("tracked.txt", "preexisting work\n");
+    let (stashed_config, stashed_transport) =
+        common::scripted_pipeline_with(common::GateScript::Passing, common::SummaryScript::Summary);
+    let mut stashed_pipeline =
+        Pipeline::new(&stashed_config, common::scope(), stashed_repository.path());
+    let step = stashed_pipeline.ask(&input, stashed_repository.path());
+    let (_, changes, _) = dirty_choice(step);
+    stashed_pipeline
+        .apply_dirty_choice(DirtyPolicy::Stash, &changes)
+        .expect("stashing the dirty tree succeeds");
+    let step = stashed_pipeline.ask(&input, stashed_repository.path());
+    assert!(
+        matches!(step, Step::Complete),
+        "the stashed run completes: {step:?}"
+    );
+    let stashed_values = summary_request_values(&stashed_transport);
+    assert_eq!(
+        stashed_values.len(),
+        1,
+        "the stashed run records one summary request"
+    );
+    let stashed_kickoff = summary_kickoff(&stashed_values[0]);
+    assert!(
+        !stashed_kickoff.contains(PREEXISTING_HEADING),
+        "a stashed run never discloses its stashed changes: {stashed_kickoff}"
+    );
+    assert!(
+        !stashed_kickoff.contains(PREEXISTING_INSTRUCTION),
+        "a stashed run's kickoff carries no pre-existing instruction paragraph"
+    );
+
+    let aborted_repository = default_branch_repository();
+    aborted_repository.write("tracked.txt", "preexisting work\n");
+    let (aborted_config, aborted_transport) =
+        common::scripted_pipeline_with(common::GateScript::Passing, common::SummaryScript::Summary);
+    let mut aborted_pipeline =
+        Pipeline::new(&aborted_config, common::scope(), aborted_repository.path());
+    let step = aborted_pipeline.ask(&input, aborted_repository.path());
+    let (_, changes, _) = dirty_choice(step);
+    match aborted_pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+        Err(Step::GitFailed { stage, .. }) => assert_eq!(stage, "preflight"),
+        other => panic!("abort must return the fatal preflight failure, got {other:?}"),
+    }
+    assert!(
+        aborted_transport.requests.lock().unwrap().is_empty(),
+        "abort records no run and reaches no agent"
+    );
+}
+
+/// Core entry-point behavior: a dirty post-run retry check retains the episode
+/// and its captured paths, so the following ask starts without a new dirty
+/// choice and still discloses only the originally captured paths.
+#[test]
+fn when_episode_persists_given_dirty_retry_then_does_not_reask() {
+    let repository = default_branch_repository();
+    repository.write("tracked.txt", "preexisting work\n");
+    let artifacts = repository.path().to_path_buf();
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_gate(common::GateScript::Failing)
+            .with_summary(common::SummaryScript::Summary)
+            .with_repeating_handoffs(),
+    );
+    let config = common::scripted_pipeline_with_transport(transport.clone());
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let input = common::harmless_plan_request();
+
+    let step = pipeline.ask(&input, &artifacts);
+    let (_, changes, _) = dirty_choice(step);
+    pipeline
+        .apply_dirty_choice(DirtyPolicy::Continue, &changes)
+        .expect("continuing captures the pre-existing path");
+
+    let first = pipeline.ask(&input, &artifacts);
+    assert!(
+        matches!(first, Step::Retry),
+        "the failing queue leaves the dirty tree behind for a retry: {first:?}"
+    );
+    let requests_after_first = transport.requests.lock().unwrap().len();
+    assert!(
+        requests_after_first > 0,
+        "the continued run reaches the scripted agents"
+    );
+    assert!(
+        repository.status().contains("tracked.txt"),
+        "the post-run retry check still sees the pre-existing change: {}",
+        repository.status()
+    );
+
+    let second = pipeline.ask(&input, &artifacts);
+    assert!(
+        matches!(second, Step::Retry),
+        "the dirty episode persists so the following ask starts without a second dirty choice: {second:?}"
+    );
+    assert!(
+        transport.requests.lock().unwrap().len() > requests_after_first,
+        "the following run also reaches the scripted agents"
+    );
+
+    let values = summary_request_values(&transport);
+    assert_eq!(
+        values.len(),
+        2,
+        "each dirty-retry run records exactly one summary request"
+    );
+    for (index, body) in values.iter().enumerate() {
+        let kickoff = summary_kickoff(body);
+        let section = preexisting_section(&kickoff).unwrap_or_else(|| {
+            panic!(
+                "run {} must retain its pre-existing disclosure: {kickoff}",
+                index + 1
+            )
+        });
+        let lines = preexisting_path_lines(section);
+        assert!(
+            lines.iter().any(|line| line == "tracked.txt"),
+            "run {}: the originally captured path is retained: {lines:?}",
+            index + 1
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line == "plan.md" || line.contains(".ejaj")),
+            "run {}: only the originally captured paths are disclosed: {lines:?}",
+            index + 1
+        );
+    }
+}
+
+/// Boundary and clearing behavior: a completed run, a clean strict preflight
+/// and a clean post-run retry check each end the episode so a later dirty state
+/// asks again, while an empty captured list adds no disclosure section.
+#[test]
+fn when_episode_ends_given_clean_tree_or_completed_run_then_asks_again_on_next_dirty() {
+    let input = common::harmless_plan_request();
+
+    // A completed run clears the episode.
+    let completed_repository = default_branch_repository();
+    completed_repository.write("tracked.txt", "preexisting work\n");
+    let completed_transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_gate(common::GateScript::Passing)
+            .with_summary(common::SummaryScript::Summary)
+            .with_repeating_handoffs(),
+    );
+    let completed_config = common::scripted_pipeline_with_transport(completed_transport);
+    let mut completed_pipeline = Pipeline::new(
+        &completed_config,
+        common::scope(),
+        completed_repository.path(),
+    );
+    let step = completed_pipeline.ask(&input, completed_repository.path());
+    let (_, changes, _) = dirty_choice(step);
+    completed_pipeline
+        .apply_dirty_choice(DirtyPolicy::Continue, &changes)
+        .expect("continuing captures the pre-existing path");
+    let completed = completed_pipeline.ask(&input, completed_repository.path());
+    assert!(
+        matches!(completed, Step::Complete),
+        "the continued run completes and commits the episode: {completed:?}"
+    );
+    completed_repository.write("tracked.txt", "a later dirty change\n");
+    let later = completed_pipeline.ask(&input, completed_repository.path());
+    let (later_summary, _, _) = dirty_choice(later);
+    assert!(
+        later_summary.contains("tracked.txt"),
+        "the later dirty state asks again for the new change: {later_summary}"
+    );
+
+    // A clean strict preflight clears the episode before any run finishes.
+    let clean_repository = default_branch_repository();
+    clean_repository.write("tracked.txt", "preexisting work\n");
+    let clean_artifacts = clean_repository.path().join(".ejaj/clean-preflight");
+    let clean_transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_spec(common::HandoffScript::Turns(&[
+                common::HandoffReply::TurnEnd,
+            ]))
+            .with_repeating_handoffs(),
+    );
+    let clean_config = common::scripted_pipeline_with_transport(clean_transport);
+    let mut clean_pipeline = Pipeline::new(&clean_config, common::scope(), clean_repository.path());
+    let step = clean_pipeline.ask(&input, &clean_artifacts);
+    let (_, changes, _) = dirty_choice(step);
+    clean_pipeline
+        .apply_dirty_choice(DirtyPolicy::Continue, &changes)
+        .expect("continuing captures the pre-existing path");
+    clean_repository.git(&["checkout", "--", "tracked.txt"]);
+    assert_eq!(
+        clean_repository.status(),
+        "",
+        "the admitted change is gone before the next ask"
+    );
+    let clean_run = clean_pipeline.ask(&input, &clean_artifacts);
+    assert!(
+        matches!(clean_run, Step::Retry),
+        "the clean run stops at the unhanded-off spec without finishing: {clean_run:?}"
+    );
+    clean_repository.write("tracked.txt", "a later dirty change\n");
+    let later = clean_pipeline.ask(&input, &clean_artifacts);
+    let _ = dirty_choice(later);
+
+    // A clean post-run retry check clears the episode and its captured paths.
+    let retry_repository = default_branch_repository();
+    retry_repository.write("tracked.txt", "preexisting work\n");
+    let tracked_path = retry_repository.path().join("tracked.txt");
+    let retry_artifacts = retry_repository.path().join(".ejaj/clean-retry");
+    let retry_transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_gate(common::GateScript::Failing)
+            .with_summary(common::SummaryScript::Summary)
+            .with_bash_command(format!("git checkout -- '{}'", tracked_path.display()))
+            .with_repeating_handoffs(),
+    );
+    let retry_config = common::scripted_pipeline_with_transport(retry_transport.clone());
+    let mut retry_pipeline = Pipeline::new(&retry_config, common::scope(), retry_repository.path());
+    let step = retry_pipeline.ask(&input, &retry_artifacts);
+    let (_, changes, _) = dirty_choice(step);
+    retry_pipeline
+        .apply_dirty_choice(DirtyPolicy::Continue, &changes)
+        .expect("continuing captures the pre-existing path");
+    let retried = retry_pipeline.ask(&input, &retry_artifacts);
+    assert!(
+        matches!(retried, Step::Retry),
+        "the failing queue retries after restoring the tree: {retried:?}"
+    );
+    assert_eq!(
+        retry_repository.status(),
+        "",
+        "the run's own work leaves the visible tree clean before the post-run check"
+    );
+    let retry_values = summary_request_values(&retry_transport);
+    assert_eq!(
+        retry_values.len(),
+        1,
+        "the clean-retry run is summarised once"
+    );
+    let retry_kickoff = summary_kickoff(&retry_values[0]);
+    assert!(
+        preexisting_section(&retry_kickoff).is_some(),
+        "the run itself still disclosed the paths captured before it started"
+    );
+    retry_repository.write("tracked.txt", "a later dirty change\n");
+    let later = retry_pipeline.ask(&input, &retry_artifacts);
+    let _ = dirty_choice(later);
+
+    // An empty captured list adds no disclosure section.
+    let empty_repository = default_branch_repository();
+    let (empty_config, empty_transport) =
+        common::scripted_pipeline_with(common::GateScript::Passing, common::SummaryScript::Summary);
+    let mut empty_pipeline = Pipeline::new(&empty_config, common::scope(), empty_repository.path());
+    empty_pipeline
+        .apply_dirty_choice(DirtyPolicy::Continue, "")
+        .expect("continuing with no visible paths succeeds");
+    let step = empty_pipeline.ask(&input, empty_repository.path());
+    assert!(
+        matches!(step, Step::Complete),
+        "the clean run with an empty captured list completes: {step:?}"
+    );
+    let empty_values = summary_request_values(&empty_transport);
+    assert_eq!(
+        empty_values.len(),
+        1,
+        "the clean run records one summary request"
+    );
+    let empty_kickoff = summary_kickoff(&empty_values[0]);
+    assert!(
+        !empty_kickoff.contains(PREEXISTING_HEADING),
+        "an empty captured list adds no pre-existing section: {empty_kickoff}"
+    );
+    assert!(
+        !empty_kickoff.contains(PREEXISTING_INSTRUCTION),
+        "an empty captured list adds no pre-existing instruction paragraph"
+    );
 }
 
 #[test]
@@ -5679,7 +6953,8 @@ fn when_starting_a_pipeline_given_visible_staged_unstaged_and_untracked_changes_
         (case.plant)(&repository);
         let status = repository.status();
 
-        let (step, transport) = scripted_invocation(&repository, repository.path());
+        let (step, mut pipeline, transport) =
+            scripted_invocation_with_pipeline(&repository, repository.path());
 
         match case.visible {
             Some(path) => {
@@ -5688,10 +6963,20 @@ fn when_starting_a_pipeline_given_visible_staged_unstaged_and_untracked_changes_
                     "{}: the planted change must be visible to Git: {status:?}",
                     case.label
                 );
-                let reason = preflight_reason(&step);
+                let (summary, changes, stash_available) = dirty_choice(step);
                 assert!(
-                    reason.contains(path),
-                    "{}: the failure must name the visible change: {reason}",
+                    summary.contains(path),
+                    "{}: the askable summary must name the visible change: {summary}",
+                    case.label
+                );
+                assert!(
+                    changes.contains(path),
+                    "{}: the step must carry the full porcelain output: {changes}",
+                    case.label
+                );
+                assert!(
+                    stash_available,
+                    "{}: a baselined repository has an initial commit to stash",
                     case.label
                 );
                 assert!(
@@ -5700,8 +6985,39 @@ fn when_starting_a_pipeline_given_visible_staged_unstaged_and_untracked_changes_
                     case.label
                 );
                 assert!(
+                    transport.urls_called.lock().unwrap().is_empty(),
+                    "{}: the dirty choice reaches no endpoint at all",
+                    case.label
+                );
+                assert!(
                     !repository.path().join("plan.md").exists(),
-                    "{}: a gated run writes no artifact",
+                    "{}: an asked run writes no artifact",
+                    case.label
+                );
+
+                let failed = match pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+                    Err(step) => step,
+                    Ok(()) => panic!("{}: abort must fail preflight", case.label),
+                };
+                let reason = preflight_reason(&failed);
+                assert!(
+                    reason.contains(path),
+                    "{}: the abort failure must name the visible change: {reason}",
+                    case.label
+                );
+                assert!(
+                    transport.requests.lock().unwrap().is_empty(),
+                    "{}: aborting the dirty choice reaches no agent request",
+                    case.label
+                );
+                assert!(
+                    transport.urls_called.lock().unwrap().is_empty(),
+                    "{}: aborting the dirty choice reaches no endpoint",
+                    case.label
+                );
+                assert!(
+                    !repository.path().join("plan.md").exists(),
+                    "{}: an aborted run writes no artifact",
                     case.label
                 );
             }
@@ -5746,11 +7062,50 @@ fn when_rejecting_a_dirty_repository_given_pending_changes_then_preserves_reposi
     );
     assert_eq!(repository.staged(), "", "nothing is staged before the run");
 
-    let (step, _transport) = scripted_invocation(&repository, repository.path());
-    preflight_reason(&step);
+    let (step, mut pipeline, transport) =
+        scripted_invocation_with_pipeline(&repository, repository.path());
+
+    let (summary, changes, stash_available) = dirty_choice(step);
+    assert!(
+        summary.contains("tracked.txt") && summary.contains("fresh.txt"),
+        "the askable summary must name both pending changes: {summary}"
+    );
+    assert_eq!(
+        changes, before,
+        "the step carries the full untruncated porcelain output"
+    );
+    assert!(stash_available, "a baselined repository can stash");
+    assert_eq!(
+        repository.status(),
+        before,
+        "asking must leave the dirty repository exactly as dirty"
+    );
+    assert_eq!(repository.staged(), "", "asking must stage nothing");
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "asking the dirty choice reaches no agent request"
+    );
+    assert!(
+        transport.urls_called.lock().unwrap().is_empty(),
+        "asking the dirty choice reaches no endpoint"
+    );
+    assert!(
+        !repository.path().join("plan.md").exists(),
+        "asking the dirty choice writes no artifact"
+    );
+
+    let failed = match pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+        Err(step) => step,
+        Ok(()) => panic!("abort must return the fatal preflight failure"),
+    };
+    let reason = preflight_reason(&failed);
+    assert!(
+        reason.contains("tracked.txt") && reason.contains("fresh.txt"),
+        "the abort failure must name both pending changes: {reason}"
+    );
 
     // The check is read-only: it neither stages the pending work nor changes,
-    // hides or restores a byte of it.
+    // hides or restores a byte of it, before or after aborting.
     assert_eq!(
         repository.status(),
         before,
@@ -5766,6 +7121,18 @@ fn when_rejecting_a_dirty_repository_given_pending_changes_then_preserves_reposi
         fs::read_to_string(repository.path().join("fresh.txt")).unwrap(),
         "unfinished work\n",
         "the untracked file survives the check"
+    );
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "aborting the dirty choice reaches no agent request"
+    );
+    assert!(
+        transport.urls_called.lock().unwrap().is_empty(),
+        "aborting the dirty choice reaches no endpoint"
+    );
+    assert!(
+        !repository.path().join("plan.md").exists(),
+        "aborting the dirty choice writes no artifact"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -5864,12 +7231,47 @@ fn when_starting_a_pipeline_given_changes_from_a_prior_incomplete_run_then_fails
         "the source fixture carries the edit made by each retry attempt"
     );
 
-    // The next invocation is a fresh pipeline over the same root, and it is
-    // gated at the preflight -- before the plan agent and before any artifact
-    // of its own.
+    // The next invocation is a fresh pipeline over the same root. It asks for
+    // a dirty-tree choice first, and aborting reproduces the fatal preflight
+    // at the gate -- before the plan agent and before any artifact of its own.
     let gated_run = repository.path().join(".ejaj/gated-run");
-    let (second, second_transport) = scripted_invocation(&repository, &gated_run);
-    let reason = preflight_reason(&second);
+    let (second, mut second_pipeline, second_transport) =
+        scripted_invocation_with_pipeline(&repository, &gated_run);
+    let (summary, changes, stash_available) = dirty_choice(second);
+    assert!(
+        summary.contains("src/fixture.rs"),
+        "the askable summary must name the prior run's change: {summary}"
+    );
+    assert_eq!(
+        changes, " M src/fixture.rs\n",
+        "the step carries the full untruncated porcelain output"
+    );
+    assert!(
+        stash_available,
+        "a baselined repository can stash the prior run's change"
+    );
+    assert!(
+        second_transport.requests.lock().unwrap().is_empty(),
+        "asking the gated invocation must make no request at all"
+    );
+    assert!(
+        second_transport.urls_called.lock().unwrap().is_empty(),
+        "asking the gated invocation must reach no endpoint at all"
+    );
+    assert!(
+        !gated_run.exists(),
+        "asking the gated invocation must create no run directory"
+    );
+    assert!(
+        !gated_run.join("plan.md").exists(),
+        "asking the gated invocation must write no artifact"
+    );
+
+    let failed = match second_pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+        Err(step) => step,
+        Ok(()) => panic!("abort must return the fatal preflight failure"),
+    };
+    let reason = preflight_reason(&failed);
     assert!(
         reason.contains("clean working tree is required before the agents start"),
         "the next invocation must demand a clean tree: {reason}"
@@ -5880,15 +7282,19 @@ fn when_starting_a_pipeline_given_changes_from_a_prior_incomplete_run_then_fails
     );
     assert!(
         second_transport.requests.lock().unwrap().is_empty(),
-        "the gated invocation must make no request at all"
+        "the aborted invocation must make no request at all"
     );
     assert!(
         second_transport.urls_called.lock().unwrap().is_empty(),
-        "the gated invocation must reach no endpoint at all"
+        "the aborted invocation must reach no endpoint at all"
+    );
+    assert!(
+        !gated_run.exists(),
+        "the aborted invocation must create no run directory"
     );
     assert!(
         !gated_run.join("plan.md").exists(),
-        "the gated invocation must write no artifact"
+        "the aborted invocation must write no artifact"
     );
     assert_eq!(
         repository.status(),
@@ -9437,7 +10843,8 @@ fn run_phase_timing_case(case: &str) {
                 "an empty outcome starts no further review"
             );
         }
-        // The preflight refuses the run before any agent or artifact.
+        // The preflight asks for a dirty-tree choice before any agent or
+        // artifact, and aborting reproduces the fatal preflight failure.
         "preflight-failure" => {
             let (config, transport) = common::scripted_pipeline_with(
                 common::GateScript::Passing,
@@ -9451,7 +10858,34 @@ fn run_phase_timing_case(case: &str) {
             let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
             let step = pipeline.ask(&common::harmless_plan_request(), &dir);
 
-            match &step {
+            let (summary, changes, stash_available) = dirty_choice(step);
+            assert!(
+                summary.contains("left-behind.txt"),
+                "the summary must name the dirty file: {summary}"
+            );
+            assert!(
+                changes.contains("left-behind.txt"),
+                "the porcelain output must name the dirty file: {changes}"
+            );
+            assert!(stash_available, "a baselined repository can stash");
+            assert!(
+                transport.requests.lock().unwrap().is_empty(),
+                "asking the dirty choice reaches no agent"
+            );
+            assert!(
+                transport.urls_called.lock().unwrap().is_empty(),
+                "asking the dirty choice reaches no endpoint"
+            );
+            assert!(
+                !dir.join("plan.md").exists(),
+                "asking the dirty choice writes no artifact"
+            );
+
+            let failed = match pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+                Err(step) => step,
+                Ok(()) => panic!("abort must return the fatal preflight failure"),
+            };
+            match &failed {
                 Step::GitFailed { stage, .. } => assert_eq!(
                     *stage, "preflight",
                     "the gate is the first operation of the invocation"
@@ -9460,11 +10894,15 @@ fn run_phase_timing_case(case: &str) {
             }
             assert!(
                 transport.requests.lock().unwrap().is_empty(),
-                "a gated run reaches no agent"
+                "an aborted run reaches no agent"
+            );
+            assert!(
+                transport.urls_called.lock().unwrap().is_empty(),
+                "an aborted run reaches no endpoint"
             );
             assert!(
                 !dir.join("plan.md").exists(),
-                "a gated run writes no artifact"
+                "an aborted run writes no artifact"
             );
             let _ = fs::remove_dir_all(&dir);
         }
@@ -11231,6 +12669,69 @@ fn when_finalizing_given_git_operation_failure_then_preserves_existing_stage_and
         );
         assert!(artifacts.join("change-summary.md").is_file());
     }
+}
+
+/// Contract and invariant: after stacking the preflight stash onto the shared
+/// stash-push machinery, the finalize route keeps its existing diagnostic
+/// wording byte-for-byte and never mentions the preflight phrasing.
+#[test]
+fn when_finalizing_given_default_branch_route_then_keeps_existing_stash_wording() {
+    let repository = default_branch_repository();
+    let hook = "#!/bin/sh\n\
+                state=\"$1\"\n\
+                while read -r old new ref; do\n\
+                  case \"$ref\" in\n\
+                    refs/stash*)\n\
+                      if [ \"$state\" = prepared ]; then\n\
+                        echo 'the stash ref transaction is refused' >&2\n\
+                        exit 1\n\
+                      fi\n\
+                      ;;\n\
+                  esac\n\
+                done\n\
+                exit 0\n";
+    repository.install_hook("reference-transaction", hook);
+    let artifacts = repository.path().join(".ejaj/finalize-stash-wording");
+    let (config, _transport) = common::scripted_pipeline_with_command(
+        common::GateScript::Passing,
+        common::SummaryScript::Summary,
+        change_tracked_file(&repository),
+    );
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &artifacts);
+
+    let (stage, reason) = git_failure(&step);
+    assert_eq!(
+        stage, "stash",
+        "the locked index fails the finalize stash: {reason}"
+    );
+    let expected_prefix = format!(
+        "'git stash push --include-untracked --quiet --message ejaj run changes -- . :(exclude,glob)[.]ejaj/**' failed in {} (",
+        repository.path().display()
+    );
+    assert!(
+        reason.starts_with(&expected_prefix),
+        "the finalize stash keeps its exact command and message bytes: {reason}"
+    );
+    assert!(
+        reason.contains(
+            ") while trying to save the run's visible changes before switching to the default branch: "
+        ),
+        "the finalize stash keeps its exact purpose clause: {reason}"
+    );
+    assert!(
+        !reason.contains("before the run starts"),
+        "the finalize route never borrows the preflight wording: {reason}"
+    );
+    assert!(
+        !reason.contains("ejaj preflight stash"),
+        "the finalize route never borrows the preflight stash message: {reason}"
+    );
+    assert_eq!(
+        repository.stash_count(),
+        0,
+        "the refused stash transaction creates no entry"
+    );
 }
 
 /// Regression: every non-success termination -- an incomplete queue, an
@@ -14386,6 +15887,17 @@ fn assert_no_artifact_paths(paths: &[String], context: &str) {
     );
 }
 
+/// True when the value read from `metrics.json` at `key` is the literal string
+/// `want`: a metrics document with no dirty handling must omit the key, so the
+/// caller distinguishes a missing key from a present one.
+fn metrics_dirty_handling(metrics_path: &std::path::Path) -> Option<String> {
+    let text = fs::read_to_string(metrics_path).unwrap();
+    let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+    document
+        .get("dirty_handling")
+        .map(|value| value.as_str().unwrap_or("<non-string>").to_string())
+}
+
 /// Core entry-point behavior: a first incomplete invocation leaves its handoffs
 /// beneath .ejaj/, the self-ignore file is removed so those paths are visible
 /// to ordinary Git status, and a second invocation against the same repository
@@ -14514,20 +16026,52 @@ fn when_checking_a_repository_given_ordinary_changes_then_rejects_preflight() {
         );
 
         let artifacts = repository.path().join(".ejaj/ordinary-check");
-        let (step, transport) = scripted_invocation(&repository, &artifacts);
+        let (step, mut pipeline, transport) =
+            scripted_invocation_with_pipeline(&repository, &artifacts);
 
-        let reason = preflight_reason(&step);
+        let (summary, changes, stash_available) = dirty_choice(step);
+        assert!(
+            summary.contains(visible),
+            "{label}: the askable summary must name the ordinary change: {summary}"
+        );
+        assert!(
+            changes.contains(visible),
+            "{label}: the step carries the full porcelain output: {changes}"
+        );
+        assert!(stash_available, "{label}: a baselined repository can stash");
+        assert!(
+            transport.requests.lock().unwrap().is_empty(),
+            "{label}: the ordinary change gates the run before any request"
+        );
+        assert!(
+            transport.urls_called.lock().unwrap().is_empty(),
+            "{label}: the dirty choice reaches no endpoint"
+        );
+        assert!(
+            !artifacts.exists(),
+            "{label}: an asked run creates no run directory or artifact"
+        );
+
+        let failed = match pipeline.apply_dirty_choice(DirtyPolicy::Abort, &changes) {
+            Err(step) => step,
+            Ok(()) => panic!("{label}: abort must fail preflight"),
+        };
+        let reason = preflight_reason(&failed);
         assert!(
             reason.contains(visible),
             "{label}: preflight must name the ordinary change: {reason}"
         );
         assert!(
             transport.requests.lock().unwrap().is_empty(),
-            "{label}: the ordinary change gates the run before any request"
+            "{label}: aborting the ordinary change reaches no request"
         );
         assert!(
-            !artifacts.join("plan.md").exists(),
-            "{label}: a gated run writes no artifact"
+            transport.urls_called.lock().unwrap().is_empty(),
+            "{label}: aborting the ordinary change reaches no endpoint"
+        );
+        assert!(
+            !artifacts.exists(),
+            "{label}: an aborted run creates no run directory or artifact"
         );
     }
 }
@@ -17447,5 +18991,430 @@ fn when_clarification_asked_given_question_then_transcript_retained_without_reru
         Some(false),
         "the resumed plan request is not a clarification re-run"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Core entry-point behavior: a recorded run on a clean-after-finalize tree
+/// pops the preflight stash back, the stash list no longer holds it, the step
+/// stays Complete, and persisted metrics carry the restored outcome.
+#[test]
+fn when_run_completes_given_stashed_preflight_then_pops_stash_back() {
+    let repository = repository_without_ejaj_ignore();
+    // Preflight work lives in a different tracked file from the one the
+    // scripted run changes, so the pop reapplies without conflict.
+    repository.write("modified.txt", "preexisting work\n");
+    let artifacts = repository.path().join(".ejaj/stash-pop-restored");
+    let run_command = {
+        let target = repository.path().join("tracked.txt");
+        format!("printf 'changed by the run\\n' > '{}'", target.display())
+    };
+    let (config, _transport) = common::scripted_pipeline_with_command(
+        common::GateScript::Passing,
+        common::SummaryScript::Summary,
+        run_command,
+    );
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path())
+        .with_dirty_policy(DirtyPolicy::Stash);
+    let step = pipeline.ask(&common::harmless_plan_request(), &artifacts);
+    assert!(
+        matches!(step, Step::Complete),
+        "the recorded run stays complete after the pop: {step:?}"
+    );
+    assert_eq!(
+        repository.stash_count(),
+        0,
+        "the pop drops the preflight stash entry"
+    );
+    assert!(
+        !repository
+            .git(&["stash", "list", "--format=%s"])
+            .contains("ejaj preflight stash"),
+        "the stash list no longer holds the preflight entry"
+    );
+    assert_eq!(
+        fs::read_to_string(repository.path().join("modified.txt")).unwrap(),
+        "preexisting work\n",
+        "the popped change is back on disk"
+    );
+    let metrics_path = artifacts.join("metrics.json");
+    assert!(
+        metrics_path.is_file(),
+        "the recorded run persists its metrics document"
+    );
+    assert_eq!(
+        metrics_dirty_handling(&metrics_path),
+        Some("stashed-restored".to_string()),
+        "a popped stash records the restored outcome"
+    );
+    let raw = fs::read_to_string(&metrics_path).unwrap();
+    let document: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        document["schema_version"], 2,
+        "the schema version stays 2: {raw}"
+    );
+}
+
+/// Edge-case table: a run that recorded nothing and left its own uncommitted
+/// changes leaves the entry in place under its message, and the step is
+/// unchanged; the unreadable-status variant likewise leaves the entry.
+#[test]
+fn when_run_leaves_changes_given_stashed_preflight_then_leaves_entry_and_records_left() {
+    let repository = repository_without_ejaj_ignore();
+    repository.write("modified.txt", "preexisting work\n");
+    let artifacts = repository.path().join(".ejaj/stash-pop-left");
+    let run_command = {
+        let target = repository.path().join("tracked.txt");
+        format!("printf 'changed by the run\\n' > '{}'", target.display())
+    };
+    let (config, _transport) = common::scripted_pipeline_with_command(
+        common::GateScript::Failing,
+        common::SummaryScript::Summary,
+        run_command,
+    );
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path())
+        .with_dirty_policy(DirtyPolicy::Stash);
+    let step = pipeline.ask(&common::harmless_plan_request(), &artifacts);
+    assert!(
+        matches!(step, Step::Retry),
+        "a nothing-recorded run keeps its retry step: {step:?}"
+    );
+    assert_eq!(
+        repository.stash_count(),
+        1,
+        "the entry is left in the stash list"
+    );
+    assert!(
+        repository
+            .git(&["stash", "list", "--format=%s"])
+            .contains("ejaj preflight stash"),
+        "the left entry still carries its message"
+    );
+    let metrics_path = artifacts.join("metrics.json");
+    assert!(
+        metrics_path.is_file(),
+        "a nothing-recorded finalization still persists metrics"
+    );
+    assert_eq!(
+        metrics_dirty_handling(&metrics_path),
+        Some("stashed-left".to_string()),
+        "a left stash records the left outcome"
+    );
+
+    // Unreadable-status variant: the run's own command hides the .git
+    // directory, so the strict preflight status cannot be read and the entry
+    // is left too.
+    let unreadable = repository_without_ejaj_ignore();
+    unreadable.write("modified.txt", "preexisting work\n");
+    let unreadable_artifacts = unreadable.path().join(".ejaj/stash-pop-unreadable");
+    let hide_git_places = format!(
+        "mv '{}' '{}'",
+        unreadable.path().join(".git").display(),
+        unreadable.path().join(".git-hidden").display()
+    );
+    let (config, _transport) = common::scripted_pipeline_with_command(
+        common::GateScript::Failing,
+        common::SummaryScript::Summary,
+        hide_git_places,
+    );
+    let mut pipeline = Pipeline::new(&config, common::scope(), unreadable.path())
+        .with_dirty_policy(DirtyPolicy::Stash);
+    let step = pipeline.ask(&common::harmless_plan_request(), &unreadable_artifacts);
+    assert!(
+        matches!(step, Step::Retry),
+        "the unreadable-status variant keeps its step: {step:?}"
+    );
+    fs::rename(
+        unreadable.path().join(".git-hidden"),
+        unreadable.path().join(".git"),
+    )
+    .unwrap();
+    assert_eq!(
+        unreadable.stash_count(),
+        1,
+        "an unreadable status leaves the entry"
+    );
+    assert!(
+        unreadable
+            .git(&["stash", "list", "--format=%s"])
+            .contains("ejaj preflight stash"),
+        "the unreadable-status entry still carries its message"
+    );
+    let metrics_path = unreadable_artifacts.join("metrics.json");
+    assert_eq!(
+        metrics_dirty_handling(&metrics_path),
+        Some("stashed-left".to_string()),
+        "an unreadable status records the left outcome"
+    );
+}
+
+/// Contract & invariant: if finalize itself failed, the pop never runs, the
+/// preflight stash is untouched, and the fatal step is unchanged.
+#[test]
+fn when_finalize_fails_given_stashed_preflight_then_pop_never_runs() {
+    let repository = repository_without_ejaj_ignore();
+    repository.write("modified.txt", "preexisting work\n");
+    install_rejecting_hook(&repository);
+    let artifacts = repository.path().join(".ejaj/stash-pop-finalize-failure");
+    let (config, _transport) = common::scripted_pipeline_with_command(
+        common::GateScript::Passing,
+        common::SummaryScript::Summary,
+        change_tracked_file(&repository),
+    );
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path())
+        .with_dirty_policy(DirtyPolicy::Stash);
+    let step = pipeline.ask(&common::harmless_plan_request(), &artifacts);
+    let (stage, reason) = git_failure(&step);
+    assert_eq!(
+        stage, "commit",
+        "the rejected recording commit is the fatal step: {reason}"
+    );
+    assert_eq!(
+        repository.stash_count(),
+        1,
+        "the pop never runs when finalize failed"
+    );
+    assert!(
+        repository
+            .git(&["stash", "list", "--format=%s"])
+            .contains("ejaj preflight stash"),
+        "the preflight entry is untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(repository.path().join("modified.txt")).unwrap(),
+        "before\n",
+        "the preflight work was not popped back"
+    );
+    let metrics_path = artifacts.join("metrics.json");
+    assert_eq!(
+        metrics_dirty_handling(&metrics_path),
+        Some("stashed-left".to_string()),
+        "a finalize failure leaves the stash and records the left outcome"
+    );
+}
+
+/// Core entry-point behavior: a continued run persists the continued outcome,
+/// a clean-start run omits the key entirely, and the schema version stays 2.
+#[test]
+fn when_run_finishes_given_continued_or_clean_start_then_records_handling_or_omits_it() {
+    // Continued: interactive-style choice applied on a dirty tree.
+    let continued = repository_without_ejaj_ignore();
+    continued.write("modified.txt", "preexisting work\n");
+    let continued_artifacts = continued.path().join(".ejaj/dirty-continued");
+    let (config, _transport) = common::scripted_pipeline_with_command(
+        common::GateScript::Passing,
+        common::SummaryScript::Summary,
+        change_tracked_file(&continued),
+    );
+    let mut pipeline = Pipeline::new(&config, common::scope(), continued.path())
+        .with_dirty_policy(DirtyPolicy::Continue);
+    let step = pipeline.ask(&common::harmless_plan_request(), &continued_artifacts);
+    assert!(
+        matches!(step, Step::Complete),
+        "continued run completes: {step:?}"
+    );
+    let metrics_path = continued_artifacts.join("metrics.json");
+    assert_eq!(
+        metrics_dirty_handling(&metrics_path),
+        Some("continued".to_string()),
+        "a continued run records the continued outcome"
+    );
+
+    // Clean start: no dirty tree, no stash, no episode.
+    let clean = repository_without_ejaj_ignore();
+    let clean_artifacts = clean.path().join(".ejaj/clean-start");
+    let (config, _transport) = common::scripted_pipeline_with_command(
+        common::GateScript::Passing,
+        common::SummaryScript::Summary,
+        change_tracked_file(&clean),
+    );
+    let mut pipeline = Pipeline::new(&config, common::scope(), clean.path());
+    let step = pipeline.ask(&common::harmless_plan_request(), &clean_artifacts);
+    assert!(
+        matches!(step, Step::Complete),
+        "clean-start run completes: {step:?}"
+    );
+    let metrics_path = clean_artifacts.join("metrics.json");
+    let raw = fs::read_to_string(&metrics_path).unwrap();
+    assert!(
+        !raw.contains("dirty_handling"),
+        "a clean-start run omits the key entirely: {raw}"
+    );
+    let document: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        document["schema_version"], 2,
+        "the schema version stays 2: {raw}"
+    );
+}
+
+/// Regression: a dirty episode persisted across a dirty retry records the
+/// continued outcome on the following run of that same episode too, not only
+/// on the run whose preflight first chose continue.
+#[test]
+fn when_run_finishes_given_persisted_dirty_episode_then_records_continued_on_following_run() {
+    let repository = default_branch_repository();
+    repository.write("tracked.txt", "preexisting work\n");
+    let first_artifacts = repository.path().join(".ejaj/dirty-episode-first");
+    let second_artifacts = repository.path().join(".ejaj/dirty-episode-second");
+    let transport = Arc::new(
+        common::ScriptedTransport::new()
+            .with_gate(common::GateScript::Failing)
+            .with_summary(common::SummaryScript::Summary)
+            .with_repeating_handoffs(),
+    );
+    let config = common::scripted_pipeline_with_transport(transport);
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path())
+        .with_dirty_policy(DirtyPolicy::Continue);
+    let input = common::harmless_plan_request();
+
+    let first = pipeline.ask(&input, &first_artifacts);
+    assert!(
+        matches!(first, Step::Retry),
+        "the failing queue leaves the dirty episode live for a retry: {first:?}"
+    );
+    let first_metrics = first_artifacts.join("metrics.json");
+    assert_eq!(
+        metrics_dirty_handling(&first_metrics),
+        Some("continued".to_string()),
+        "the run that chose continue records the continued outcome"
+    );
+
+    let second = pipeline.ask(&input, &second_artifacts);
+    assert!(
+        matches!(second, Step::Retry),
+        "the following run continues over the same persisted episode: {second:?}"
+    );
+    let second_metrics = second_artifacts.join("metrics.json");
+    assert_eq!(
+        metrics_dirty_handling(&second_metrics),
+        Some("continued".to_string()),
+        "a following run of the persisted dirty episode also records continued"
+    );
+}
+
+/// Edge case: choosing continue and then cleaning the tree before the next run
+/// lets the strict preflight clear the episode, so the completing run omits
+/// dirty_handling entirely.
+#[test]
+fn when_run_completes_given_tree_cleaned_after_continue_then_omits_dirty_handling() {
+    let repository = default_branch_repository();
+    repository.write("tracked.txt", "preexisting work\n");
+    let artifacts = repository.path().join(".ejaj/continue-then-clean");
+    let (config, _transport) = common::scripted_pipeline_with_command(
+        common::GateScript::Passing,
+        common::SummaryScript::Summary,
+        change_tracked_file(&repository),
+    );
+    let mut pipeline = Pipeline::new(&config, common::scope(), repository.path());
+    let input = common::harmless_plan_request();
+
+    let first = pipeline.ask(&input, &artifacts);
+    let (_, changes, _) = dirty_choice(first);
+    pipeline
+        .apply_dirty_choice(DirtyPolicy::Continue, &changes)
+        .expect("continuing captures the pre-existing change");
+    repository.git(&["checkout", "--", "tracked.txt"]);
+    assert_eq!(
+        repository.status(),
+        "",
+        "the tree is clean after restoring the tracked file"
+    );
+
+    let second = pipeline.ask(&input, &artifacts);
+    assert!(
+        matches!(second, Step::Complete),
+        "the run over the cleaned tree completes: {second:?}"
+    );
+    let metrics_path = artifacts.join("metrics.json");
+    assert!(
+        metrics_path.is_file(),
+        "the completing run persists its metrics document"
+    );
+    assert_eq!(
+        metrics_dirty_handling(&metrics_path),
+        None,
+        "a run after the episode was cleared omits dirty_handling"
+    );
+    let raw = fs::read_to_string(&metrics_path).unwrap();
+    assert!(
+        !raw.contains("dirty_handling"),
+        "the clean-start document omits the key entirely: {raw}"
+    );
+}
+
+/// Regression: a pre-handoff plan retry that pops its preflight stash writes no
+/// metrics document, so that pop outcome must not leak into the next clean run.
+#[test]
+fn when_retrying_given_pre_handoff_pop_then_next_clean_run_omits_dirty_handling() {
+    let plan = common::harmless_plan_fixture();
+    let plan_markdown = plan.to_markdown();
+    let run = handover_run(vec![
+        HandoverReply::silent(),
+        finish_plan_reply(&plan_markdown),
+        HandoverReply::silent(),
+        HandoverReply::silent(),
+    ]);
+    let HandoverRun {
+        pipeline,
+        transport: _transport,
+        artifacts: _outside_artifacts,
+        repository,
+        dir,
+    } = run;
+    let artifacts = repository.path().join(".ejaj/pre-handoff-pop");
+    let mut pipeline = pipeline.with_dirty_policy(DirtyPolicy::Stash);
+    repository.write("modified.txt", "before\n");
+    repository.commit_all("tracked baseline");
+    repository.write("modified.txt", "preexisting work\n");
+    let input = common::harmless_plan_request();
+
+    let first = pipeline.ask(&input, &artifacts);
+    assert!(
+        matches!(first, Step::Retry),
+        "the plan turn end retries before handoff: {first:?}"
+    );
+    assert!(
+        !artifacts.join("metrics.json").exists(),
+        "a pre-handoff retry writes no metrics document"
+    );
+    assert_eq!(
+        repository.stash_count(),
+        0,
+        "the pre-handoff exit popped the preflight stash"
+    );
+    assert_eq!(
+        fs::read_to_string(repository.path().join("modified.txt")).unwrap(),
+        "preexisting work\n",
+        "the pre-handoff pop restored the preexisting work"
+    );
+
+    repository.git(&["checkout", "--", "modified.txt"]);
+    assert_eq!(
+        repository.status(),
+        "",
+        "the tree is clean before the next run"
+    );
+
+    let second = pipeline.ask(&input, &artifacts);
+    assert!(
+        matches!(second, Step::Retry),
+        "the spec turn end retries after handoff: {second:?}"
+    );
+    let metrics_path = artifacts.join("metrics.json");
+    assert!(
+        metrics_path.is_file(),
+        "the post-handoff retry persists its metrics document"
+    );
+    assert_eq!(
+        metrics_dirty_handling(&metrics_path),
+        None,
+        "a pre-handoff pop outcome does not leak into the next clean run"
+    );
+    let raw = fs::read_to_string(&metrics_path).unwrap();
+    assert!(
+        !raw.contains("dirty_handling"),
+        "the next clean run's document omits the key entirely: {raw}"
+    );
+
+    drop(repository);
     let _ = fs::remove_dir_all(&dir);
 }

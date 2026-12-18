@@ -107,6 +107,11 @@ fn run_the_pipeline(config: &Config) {
         // The queue resolved every ticket, or stopped on one: both terminal
         // steps come from the recorded model, so either is acceptable.
         Step::Complete | Step::Retry => {}
+        // The disposable repository is clean, so the askable dirty-tree step
+        // must never be reached.
+        Step::NeedsDirtyChoice { .. } => {
+            panic!("the disposable repository must not need a dirty-tree choice")
+        }
         Step::WriteFailed { artifact, error } => common::failed(
             "the hybrid pipeline run",
             &format!("could not write the {artifact} artifact: {error}"),
