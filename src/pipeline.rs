@@ -1727,12 +1727,14 @@ impl Pipeline {
         let attempt = status::timed("summary pass", || {
             summary::summarize_with_metrics_in(
                 &self.config,
-                &self.scope,
-                &termination_outcome(&run.termination),
-                &run.report,
-                &run.review_markdown,
-                &run.generated_ids,
-                &self.preexisting_paths,
+                summary::SummaryRequest {
+                    scope: &self.scope,
+                    outcome: &termination_outcome(&run.termination),
+                    report: &run.report,
+                    review: &run.review_markdown,
+                    ticket_ids: &run.generated_ids,
+                    preexisting_paths: &self.preexisting_paths,
+                },
                 invocation,
             )
         });
